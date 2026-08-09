@@ -1,0 +1,75 @@
+run_name: pogema_rhcr
+seed: 7
+device: auto
+output_root: runs
+collection:
+  workers: 12
+  progress: true
+pogema:
+  benchmark_root: pogema-benchmark
+algorithm:
+  name: RHCR
+  rhcr:
+    simulation_window: 5
+    planning_window: 10
+    time_limit: 10
+    low_level_planner: SIPP
+    solver: PBS
+experiments:
+  # - name: random
+  #   path: pogema-benchmark/algorithms/experiments/01-random/01-random-lmapf.yaml
+  #   # This benchmark experiment provides the random-map collection.
+  #   grid_search:
+  #     num_agents: [8, 16, 24, 32, 48, 64]
+  # - name: mazes
+  #   path: pogema-benchmark/algorithms/experiments/02-mazes/02-mazes-lmapf.yaml
+  #   # Each experiment owns its map collection; map_names can optionally select
+  #   # a subset of the maps declared by this YAML.
+  #   grid_search:
+  #     # num_agents: [8, 16, 24, 32, 48, 64]
+  #     num_agents: [32]
+  - name: warehouse
+    path: pogema-benchmark/algorithms/experiments/03-warehouse/03-warehouse-lmapf.yaml
+    # Each experiment owns its map collection; map_names can optionally select
+    # a subset of the maps declared by this YAML.
+    grid_search:
+      # num_agents: [8, 16, 24, 32, 48, 64]
+      num_agents: [32, 64, 96, 128, 160, 192]
+data:
+  train_episodes: 30
+  val_episodes: 6
+  test_episodes: 6
+  episode_steps: 96
+  max_segment_len: 8
+  event_min_len: 3
+  patch_radius: 5
+  map_types: [pogema]
+tokenizer:
+  codebook_size: 64
+  embedding_dim: 48
+  hidden_dim: 96
+  batch_size: 192
+  epochs: 24
+  warmup_epochs: 5
+  learning_rate: 0.0005
+  commitment_beta: 0.25
+  diversity_weight: 0.1
+  semantic_weight: 0.5
+  decoder_type: autoregressive
+  continuation_weight: 0.5
+  # Preserve the natural prefix length distribution while mildly upweighting
+  # long prefixes: 0=raw distribution, 1=uniform over lengths 1..max_len.
+  prefix_uniform_length_mix: 0.35
+policy:
+  hidden_dim: 96
+  map_channels: 5
+  batch_size: 192
+  epochs: 25
+  learning_rate: 0.0005
+evaluation:
+  episodes: 6
+  steps: 128
+  top_k: 10
+  # When enabled, save one self-contained SVG animation per evaluated
+  # controller/episode under runs/<run_name>/visualizations/.
+  animation: true

@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import csv
+import json
+from collections import defaultdict
+from pathlib import Path
+
+
+def _mean(rows: list[dict], key: str) -> float:
+    return sum(float(row[key]) for row in rows) / len(rows) if rows else 0.0
+
+
+def _experiment_summary(config: dict) -> list[dict]:
+    """Report the configured experiment/map collections without assuming one agent count."""
+    summaries = []
+    for index, experiment in enumerate(config.get("experiments", [])):
+        if not isinstance(experiment, dict):
+            continue
+        grid_search = experiment.get("grid_search", {})
+        summaries.append({
+            "name": experiment.get("name", f"experiment-{index}"),
+            "path": experiment.get("path"),
+            "map_names": experiment.get("map_names"),
+            "num_agents": grid_search.get("num_agents", []) if isinstance(grid_search, dict) else [],
+        })
+    return summaries
+
+
+def write_report(run_dir: Path, config: dict) -> Path:
+    """Write machine-readable experiment results; no Markdown report is produced."""
+    metrics_dir = run_dir / "metrics"
+    online = json.loads((metrics_dir / "online_summary.json").read_text(encoding="utf-8"))
+    methods = ("event_prefix",)
+    tokenizers = {
+        method: json.loads((metrics_dir / f"tokenizer_{method}.json").read_text(encoding="utf-8"))["test"]
+        for method in methods
+    }
+    policies = {
+        method: json.loads((metrics_dir / f"policy_{method}.json").read_text(encoding="utf-8"))["test"]
+        for method in methods
+    }
+    with (metrics_dir / "online_episodes.csv").open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for row in rows:
+        grouped[(row["controller"], row["map_type"])].append(row)
+    online_by_map = [
+        {
+            "controller": controller,
+            "map_type": map_type,
+            "episodes": len(group),
+            "throughput": _mean(group, "throughput"),
+            "decision_reduction": _mean(group, "decision_reduction"),
+            "fallback_rate": _mean(group, "fallback_rate"),
+        }
+        for (controller, map_type), group in sorted(grouped.items())
+    ]
+
+    data = config.get("data", {})
+    report = {
+        "schema_version": 1,
+        "run_name": config.get("run_name"),
+        "seed": config.get("seed"),
+        "collection": {
+            "algorithm": config.get("algorithm", {}),
+            "experiments": _experiment_summary(config),
+            "episodes_per_combination": {
+                "train": data.get("train_episodes"),
+                "val": data.get("val_episodes"),
+                "test": data.get("test_episodes"),
+            },
+            "episode_steps": data.get("episode_steps"),
+            "max_segment_len": data.get("max_segment_len"),
+        },
+        "tokenizer": tokenizers,
+        "policy": policies,
+        "online": online,
+        "online_by_controller_and_map_type": online_by_map,
+        "source_files": {
+            "online_summary": "metrics/online_summary.json",
+            "online_episodes": "metrics/online_episodes.csv",
+        },
+    }
+    path = run_dir / "experiment_report.json"
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path

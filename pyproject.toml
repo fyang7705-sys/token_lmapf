@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "token-lmapf"
+version = "0.1.0"
+description = "Geometry-conditioned path tokens for MAPF and lifelong MAPF"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.23.5",
+  "PyYAML>=6.0",
+  "torch>=2.1",
+  "matplotlib>=3.7",
+  "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+pogema = ["pogema==1.3.1", "pogema-toolbox==0.1.1"]
+
+[project.scripts]
+token-lmapf = "token_lmapf.cli:main"
+token-lmapf-pogema = "token_lmapf.pogema_benchmark:main"
+token-lmapf-pogema-data = "token_lmapf.pogema_data:main"
+token-lmapf-diagnose = "token_lmapf.diagnostics:main"
+token-lmapf-visualize = "token_lmapf.pogema_visualize:main"
+token-lmapf-policy-scale = "token_lmapf.policy_scale:main"
+
+[tool.setuptools.packages.find]
+include = ["token_lmapf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

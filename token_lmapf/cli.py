@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import shutil
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+import torch
+import yaml
+
+from .evaluation import run_online_evaluation
+from .models import load_tokenizer
+from .reporting import write_report
+from .training import evaluate_tokenizer_checkpoint, policy_supervision_method, resolve_device, train_policy, train_tokenizer
+
+
+TOKENIZER_METHOD = "event_prefix"
+
+
+def load_config(path: Path) -> dict:
+    with path.open("r", encoding="utf-8") as handle:
+        return yaml.safe_load(handle)
+
+
+def run_directory(config: dict) -> Path:
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    return Path(config.get("output_root", "runs")) / f"{config['run_name']}_{timestamp}"
+
+
+def snapshot(config_path: Path, config: dict, run_dir: Path) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(config_path, run_dir / "config.yaml")
+    try:
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
+    except (OSError, subprocess.CalledProcessError):
+        revision, dirty = "unknown", True
+    manifest = {
+        "git_revision": revision,
+        "git_dirty": dirty,
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda_available": torch.cuda.is_available(),
+        "cuda_device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "config": config,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def generate(config: dict, run_dir: Path) -> dict:
+    map_types = set(config["data"].get("map_types", ()))
+    if map_types != {"pogema"}:
+        raise ValueError("expert collection is POGEMA/RHCR-only; set data.map_types to [pogema]")
+    from .pogema_data import generate_pogema_dataset
+
+    return generate_pogema_dataset(config, run_dir / "data")
+
+
+def train_tokenizers(config: dict, run_dir: Path, device: torch.device) -> dict:
+    return {TOKENIZER_METHOD: train_tokenizer(run_dir / "data", run_dir, TOKENIZER_METHOD, config["data"], config["tokenizer"], device, int(config["seed"]))[1]}
+
+
+def train_policies(config: dict, run_dir: Path, device: torch.device) -> dict:
+    tokenizer = load_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
+    return {
+        TOKENIZER_METHOD: train_policy(
+            tokenizer,
+            run_dir / "data",
+            run_dir,
+            TOKENIZER_METHOD,
+            config["data"],
+            config["policy"],
+            device,
+            int(config["seed"]),
+            source_method=policy_supervision_method(TOKENIZER_METHOD),
+        )[1]
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Token-LMAPF reproducible pipeline")
+    parser.add_argument(
+        "command",
+        choices=["generate", "train-tokenizer", "train-policy", "evaluate-offline", "evaluate", "all", "doctor"],
+    )
+    parser.add_argument("--run-dir", type=Path, default=None)
+    parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
+    snapshot(args.config, config, run_dir)
+    device = resolve_device(config.get("device", "auto"))
+    if args.command == "doctor":
+        print(json.dumps({"device": str(device), "cuda": torch.cuda.is_available(), "run_dir": str(run_dir)}, indent=2))
+        return
+    if args.command in ("generate", "all"):
+        print(json.dumps({"data": generate(config, run_dir)}, indent=2))
+    if args.command in ("train-tokenizer", "all"):
+        results = train_tokenizers(config, run_dir, device)
+        print(json.dumps({"tokenizers": {key: value["test"] for key, value in results.items()}}, indent=2))
+    if args.command in ("train-policy", "all"):
+        results = train_policies(config, run_dir, device)
+        print(json.dumps({"policies": {key: value["test"] for key, value in results.items()}}, indent=2))
+    if args.command == "evaluate-offline":
+        results = {
+            TOKENIZER_METHOD: evaluate_tokenizer_checkpoint(
+                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                run_dir / "data",
+                run_dir,
+                TOKENIZER_METHOD,
+                int(config["data"]["max_segment_len"]),
+                int(config["tokenizer"]["batch_size"]),
+                device,
+                int(config["seed"]),
+            )
+        }
+        print(json.dumps({"offline_recheck": results}, indent=2))
+    if args.command in ("evaluate", "all"):
+        online = run_online_evaluation(run_dir, config, device)
+        report = write_report(run_dir, config)
+        print(json.dumps({"online": online, "report": str(report)}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

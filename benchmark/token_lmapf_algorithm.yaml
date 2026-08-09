@@ -1,0 +1,10 @@
+# Merge this entry under `algorithms:` in a pogema-benchmark experiment YAML.
+Token-LMAPF:
+  name: TokenLMAPF
+  tokenizer_path: runs/validation_seed7/models/tokenizer_event.pt
+  policy_path: runs/validation_seed7/models/policy_event.pt
+  patch_radius: 5
+  top_k: 10
+  length_bonus: 0.15
+  device: auto
+  parallel_backend: sequential
