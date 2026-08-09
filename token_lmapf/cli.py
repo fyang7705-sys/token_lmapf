@@ -32,7 +32,9 @@ def run_directory(config: dict) -> Path:
 
 def snapshot(config_path: Path, config: dict, run_dir: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(config_path, run_dir / "config.yaml")
+    destination = run_dir / "config.yaml"
+    if config_path.resolve() != destination.resolve():
+        shutil.copy2(config_path, destination)
     try:
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())

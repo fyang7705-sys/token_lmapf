@@ -297,7 +297,9 @@ class TokenPolicy(nn.Module):
             dynamic = torch.zeros((patch.shape[0], 2, patch.shape[-2], patch.shape[-1]), device=patch.device)
         if executing is None:
             executing = torch.zeros((patch.shape[0], 1), device=patch.device)
-        if self.config.map_channels == 5:
+        if self.config.map_channels == 3:
+            map_input = torch.cat([patch, dynamic], dim=1)
+        elif self.config.map_channels == 5:
             if route is None:
                 route = torch.zeros_like(patch)
             if distance is None:

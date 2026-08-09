@@ -2,126 +2,185 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import yaml
 from tqdm.auto import tqdm
 
-from .data import read_jsonl
-from .constants import action_from_positions
-from .models import load_policy, load_tokenizer
-from .simulation import AtomicGreedyController, LearnedTokenController, simulate_episode
+def _native_jobs(config: dict):
+    """Yield held-out benchmark scenarios using the same split rule as collection."""
+    from .pogema_data import collection_experiments
+
+    count = int(config["evaluation"]["episodes"])
+    start_offset = int(config["data"]["train_episodes"]) + int(config["data"]["val_episodes"])
+    for experiment in collection_experiments(config):
+        raw = yaml.safe_load(experiment["path"].read_text(encoding="utf-8"))
+        maps = yaml.safe_load((experiment["path"].parent / "maps.yaml").read_text(encoding="utf-8"))
+        scenarios = list(raw["scenarios"].values())
+        if experiment["map_names"] is not None:
+            scenarios = [scenario for scenario in scenarios if scenario["map_name"] in experiment["map_names"]]
+        first = experiment["scenario_offset"] + start_offset
+        selected = scenarios[first : first + count]
+        if len(selected) != count:
+            raise ValueError(
+                f"not enough held-out scenarios for {experiment['name']}: requested {count}, found {len(selected)}"
+            )
+        for num_agents in experiment["num_agents"]:
+            for relative_index, scenario in enumerate(selected):
+                yield experiment["name"], maps, first + relative_index, scenario, int(num_agents)
 
 
-def _mean(rows: list[dict], key: str) -> float:
-    return float(np.mean([float(row[key]) for row in rows])) if rows else 0.0
-
-
-def _write_pogema_animations(run_dir: Path, traces: list[tuple[dict, str, list[dict]]], patch_radius: int) -> list[str]:
-    """Replay evaluator actions through POGEMA's AnimationMonitor and save native SVGs."""
-    from pogema import AnimationConfig, AnimationMonitor, GridConfig, pogema_v0
-
-    output = run_dir / "visualizations"
-    output.mkdir(parents=True, exist_ok=True)
-    animation_radius = max(2, int(patch_radius))
-    paths = []
-    for episode, controller, trace in traces:
-        if len(trace) < 2:
-            continue
-        safe_episode = str(episode["episode_id"]).replace("/", "_").replace("\\", "_")
-        path = output / f"{controller}-{safe_episode}.svg"
-        initial = trace[0]
-        static_map = np.asarray(episode["static_map"], dtype=np.uint8)
-        # Pydantic validates agents_xy before its map validator derives size.
-        # Explicitly pass the true map extent so benchmark coordinates on maps
-        # larger than POGEMA's default size cannot be rejected as out of bounds.
-        map_size = int(max(static_map.shape))
-        environment = AnimationMonitor(
-            pogema_v0(grid_config=GridConfig(
-                size=map_size,
-                map=static_map.tolist(),
-                agents_xy=initial["positions"],
-                targets_xy=initial["goals"],
-                num_agents=len(initial["positions"]),
-                max_episode_steps=len(trace) - 1,
-                obs_radius=animation_radius,
-                observation_type="POMAPF",
-                collision_system="soft",
-                on_target="nothing",
-            )),
-            AnimationConfig(save_every_idx_episode=None),
-        )
-        environment.reset()
-        for previous, current in zip(trace[:-1], trace[1:]):
-            actions = [action_from_positions(tuple(start), tuple(end)) for start, end in zip(previous["positions"], current["positions"])]
-            environment.step(actions)
-            environment.unwrapped.grid.finishes_xy = [
-                (int(goal[0]) + animation_radius, int(goal[1]) + animation_radius)
-                for goal in current["goals"]
-            ]
-        environment.save_animation(str(path), AnimationConfig(save_every_idx_episode=None))
-        paths.append(str(path.relative_to(run_dir)))
-    return paths
-
-
-def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> dict:
-    data_dir = run_dir / "data"
-    episodes = read_jsonl(data_dir / "episodes_test.jsonl")[: int(config["evaluation"]["episodes"])]
-    patch_radius = int(config["data"]["patch_radius"])
-    top_k = int(config["evaluation"]["top_k"])
-    controllers = [AtomicGreedyController()]
-    method = "event_prefix"
-    tokenizer = load_tokenizer(str(run_dir / "models" / f"tokenizer_{method}.pt"), device)
-    policy = load_policy(str(run_dir / "models" / f"policy_{method}.pt"), device)
-    controllers.append(LearnedTokenController(f"token_{method}", tokenizer, policy, patch_radius, top_k, device))
-    animation = bool(config["evaluation"].get("animation", False))
-    traces: list[tuple[dict, str, list[dict]]] = []
-    rows = []
-    for controller in controllers:
-        for episode in tqdm(episodes, desc=f"Simulate {controller.name}", unit="episode", leave=False):
-            trace: list[dict[str, list[list[int]]]] | None = [] if animation else None
-            rows.append(simulate_episode(episode, controller, int(config["evaluation"]["steps"]), trace))
-            if trace is not None:
-                traces.append((episode, controller.name, trace))
-    metrics_dir = run_dir / "metrics"
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-    columns = list(rows[0]) if rows else []
-    with (metrics_dir / "online_episodes.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
+def _native_summary(rows: list[dict], requested_steps: int) -> dict:
     grouped: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
-        grouped[str(row["controller"])].append(row)
-    keys = ["throughput", "collisions", "decisions_per_agent_step", "decision_reduction", "fallback_rate", "mean_committed_length", "interruptions", "safety_interventions"]
-    summary = {
-        name: (
-            {key: _mean(group, key) for key in keys}
-            | {f"{key}_std": float(np.std([float(row[key]) for row in group])) for key in keys}
-            | {"episodes": len(group)}
-        )
-        for name, group in grouped.items()
-    }
-    (metrics_dir / "online_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    if animation:
-        paths = _write_pogema_animations(run_dir, traces, patch_radius)
-        (metrics_dir / "online_animations.json").write_text(json.dumps({"svgs": paths}, indent=2), encoding="utf-8")
-    _plot_summary(summary, metrics_dir / "online_summary.png")
+        grouped[row["controller"]].append(row)
+    summary = {}
+    for controller, group in grouped.items():
+        throughputs = [float(row["metrics"].get("avg_throughput", 0.0)) for row in group]
+        runtimes = [float(row["metrics"].get("runtime", 0.0)) for row in group]
+        token_decisions = [float(row["metrics"].get("token_decisions", 0.0)) for row in group]
+        def metric_mean(key: str) -> float:
+            return float(np.mean([float(row["metrics"].get(key, 0.0)) for row in group])) if group else 0.0
+        decision_reductions = [
+            1.0 - decisions / max(requested_steps * int(row["num_agents"]), 1)
+            for row, decisions in zip(group, token_decisions)
+        ]
+        summary[controller] = {
+            "throughput": float(np.mean(throughputs)) if throughputs else 0.0,
+            "throughput_std": float(np.std(throughputs)) if throughputs else 0.0,
+            "runtime": float(np.mean(runtimes)) if runtimes else 0.0,
+            "runtime_std": float(np.std(runtimes)) if runtimes else 0.0,
+            "decision_reduction": float(np.mean(decision_reductions)) if decision_reductions else 0.0,
+            "fallback_rate": metric_mean("token_fallback_rate"),
+            "mean_committed_length": metric_mean("token_avg_length"),
+            "interruptions": metric_mean("token_interruptions"),
+            "safety_interventions": metric_mean("token_shielded_agents"),
+            "episodes": len(group),
+            "backend": "pogema-benchmark-native",
+        }
     return summary
 
 
-def _plot_summary(summary: dict, path: Path) -> None:
-    names = list(summary)
-    fig, axes = plt.subplots(1, 3, figsize=(11, 3.2))
-    panels = [("throughput", "Tasks / step"), ("decision_reduction", "Decision reduction"), ("fallback_rate", "Fallback rate")]
-    for axis, (metric, title) in zip(axes, panels):
-        axis.bar(names, [summary[name][metric] for name in names], color=["#777777", "#2878b5", "#9b59b6"][: len(names)])
-        axis.set_title(title)
-        axis.tick_params(axis="x", rotation=20)
-        axis.grid(axis="y", alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(path, dpi=180)
-    plt.close(fig)
+def _native_animation_path(run_dir: Path, controller: str, experiment: str, scenario_index: int, num_agents: int, map_name: str) -> Path:
+    safe_controller = re.sub(r"[^A-Za-z0-9_.-]+", "_", controller)
+    safe_map = re.sub(r"[^A-Za-z0-9_.-]+", "_", map_name)
+    return run_dir / "visualizations" / f"{safe_controller}-{experiment}-{scenario_index:03d}-a{num_agents}-{safe_map}.svg"
+
+
+def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> dict:
+    """Evaluate RHCR and Token-LMAPF in the native POGEMA benchmark environment."""
+    from pogema import AnimationConfig
+
+    from .pogema_benchmark import _load_benchmark, _map_size, run_controller, wrap_global_guidance
+    from .pogema_data import _register_maps_once, build_expert
+    from .pogema_integration import TokenLMAPFConfig, TokenLMAPFInference
+
+    benchmark_root = Path(config.get("pogema", {}).get("benchmark_root", "pogema-benchmark"))
+    create_env_base, Environment, registry = _load_benchmark(benchmark_root)
+    method = "event_prefix"
+    evaluation = config["evaluation"]
+    steps = int(evaluation["steps"])
+    patch_radius = int(config["data"]["patch_radius"])
+    animation = bool(evaluation.get("animation", False))
+    if animation:
+        (run_dir / "visualizations").mkdir(parents=True, exist_ok=True)
+
+    def make_token_controller():
+        return TokenLMAPFInference(TokenLMAPFConfig(
+            name="TokenLMAPF",
+            tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
+            policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
+            patch_radius=patch_radius,
+            top_k=int(evaluation["top_k"]),
+            device=str(device),
+            parallel_backend="sequential",
+        ))
+
+    # The policy weights are immutable; reuse the loaded controller across
+    # environments.  ``after_reset`` resets all episode-local reservations and
+    # counters, while avoiding a costly checkpoint reload for every scenario.
+    token_controller = make_token_controller()
+    controller_factories = [("RHCR", lambda: build_expert(config)[1]), (f"Token-{method}", lambda: token_controller)]
+    rows: list[dict] = []
+    animations: list[str] = []
+    jobs = list(_native_jobs(config))
+    progress = tqdm(total=len(jobs) * len(controller_factories), desc="Native POGEMA evaluation", unit="controller-scenario")
+    for experiment, maps, scenario_index, scenario, num_agents in jobs:
+        _register_maps_once(registry, maps)
+        starts = scenario["agents_xy"][:num_agents]
+        target_streams = scenario["targets_xy"][:num_agents]
+        targets = [stream[0] for stream in target_streams]
+        possible_targets = sorted({tuple(position) for stream in target_streams for position in stream})
+        for controller_name, factory in controller_factories:
+            env_config = Environment(
+                name="Environment",
+                size=_map_size(maps[scenario["map_name"]]),
+                map_name=scenario["map_name"],
+                agents_xy=starts,
+                targets_xy=targets,
+                possible_targets_xy=possible_targets,
+                num_agents=num_agents,
+                max_episode_steps=steps,
+                obs_radius=patch_radius,
+                observation_type="POMAPF",
+                collision_system="soft",
+                on_target="restart",
+                seed=int(scenario.get("seed", config["seed"])),
+                with_animation=animation,
+            )
+            env = wrap_global_guidance(create_env_base(env_config))
+            metrics, execution = run_controller(env, factory(), steps)
+            row = {
+                "controller": controller_name,
+                "experiment": experiment,
+                "scenario_index": scenario_index,
+                "map_name": scenario["map_name"],
+                "map_type": experiment,
+                "num_agents": num_agents,
+                "metrics": metrics,
+                "execution": execution,
+            }
+            rows.append(row)
+            if animation:
+                path = _native_animation_path(run_dir, controller_name, experiment, scenario_index, num_agents, scenario["map_name"])
+                env.save_animation(str(path), AnimationConfig(save_every_idx_episode=None))
+                animations.append(str(path.relative_to(run_dir)))
+            progress.update(1)
+    progress.close()
+    metrics_dir = run_dir / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    (metrics_dir / "online_native_episodes.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    flat_rows = [
+        {
+            "controller": row["controller"],
+            "episode_id": f"{row['experiment']}:{row['scenario_index']}:{row['num_agents']}:{row['map_name']}",
+            "map_type": row["map_type"],
+            "experiment": row["experiment"],
+            "scenario_index": row["scenario_index"],
+            "map_name": row["map_name"],
+            "num_agents": row["num_agents"],
+            "throughput": float(row["metrics"].get("avg_throughput", 0.0)),
+            "runtime": float(row["metrics"].get("runtime", 0.0)),
+            "decisions_per_agent_step": float(row["metrics"].get("token_decisions", 0.0)) / max(steps * row["num_agents"], 1),
+            "decision_reduction": 1.0 - float(row["metrics"].get("token_decisions", 0.0)) / max(steps * row["num_agents"], 1),
+            "fallback_rate": float(row["metrics"].get("token_fallback_rate", 0.0)),
+            "mean_committed_length": float(row["metrics"].get("token_avg_length", 0.0)),
+            "interruptions": float(row["metrics"].get("token_interruptions", 0.0)),
+            "safety_interventions": float(row["metrics"].get("token_shielded_agents", 0.0)),
+        }
+        for row in rows
+    ]
+    columns = list(flat_rows[0]) if flat_rows else []
+    with (metrics_dir / "online_episodes.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(flat_rows)
+    summary = _native_summary(rows, steps)
+    (metrics_dir / "online_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if animation:
+        (metrics_dir / "online_animations.json").write_text(json.dumps({"svgs": animations}, indent=2), encoding="utf-8")
+    return summary

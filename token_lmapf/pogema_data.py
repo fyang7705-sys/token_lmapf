@@ -17,8 +17,18 @@ from .data import DataConfig, iter_jsonl, read_jsonl, segment_episode, segment_e
 
 
 def parse_map(text: str) -> np.ndarray:
-    lines = [line for line in text.splitlines() if line]
-    return np.asarray([[0 if char in ".GSPT_0" else 1 for char in line] for line in lines], dtype=np.uint8)
+    """Parse benchmark map text with POGEMA's own symbol semantics.
+
+    POGEMA benchmark maps use more than ``.`` and ``#``: warehouse maps use
+    ``!``, ``@`` and ``$`` as traversable cells with sampling annotations.
+    Reimplementing this mapping caused the whole warehouse map to be encoded
+    as obstacles.  Delegate to GridConfig so offline features and the native
+    environment always share one definition of traversability.
+    """
+    from pogema import GridConfig
+
+    obstacles, *_ = GridConfig.str_map_to_list(text, free=0, obstacle=1)
+    return np.asarray(obstacles, dtype=np.uint8)
 
 
 def collection_experiments(config: dict) -> list[dict]:
@@ -134,6 +144,22 @@ def _register_maps_once(registry, maps: dict) -> None:
         registry.register_maps(unseen)
 
 
+def _validate_scenario_positions(grid: np.ndarray, scenario: dict, num_agents: int) -> None:
+    """Fail fast if offline map features disagree with POGEMA scenario coordinates."""
+    checks = []
+    for agent, start in enumerate(scenario["agents_xy"][:num_agents]):
+        checks.append((f"agent {agent} start", start))
+    for agent, stream in enumerate(scenario["targets_xy"][:num_agents]):
+        checks.append((f"agent {agent} initial target", stream[0]))
+    for label, raw in checks:
+        position = tuple(int(value) for value in raw)
+        if not (0 <= position[0] < grid.shape[0] and 0 <= position[1] < grid.shape[1]) or int(grid[position]) != 0:
+            raise ValueError(
+                f"POGEMA-parsed static map marks {label} at {position} as blocked; "
+                "check map parsing and benchmark map registration"
+            )
+
+
 def collect_episode(
     create_env_base,
     Environment,
@@ -146,6 +172,7 @@ def collect_episode(
     experiment_name: str = "pogema",
 ) -> dict:
     grid = parse_map(maps[scenario["map_name"]])
+    _validate_scenario_positions(grid, scenario, cfg.num_agents)
     streams = scenario["targets_xy"][: cfg.num_agents]
     env_config = Environment(
         name="Environment",
@@ -466,6 +493,7 @@ def generate_pogema_dataset(
     metadata_config.pop("num_agents", None)
     metadata = {
         "backend": "pogema-benchmark",
+        "map_parser": "pogema.GridConfig.str_map_to_list",
         "algorithm": expert_name,
         "collection": {"workers": workers, "progress": show_progress},
         "experiments": [

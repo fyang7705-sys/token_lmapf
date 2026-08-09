@@ -20,7 +20,10 @@ def neighbors(grid: np.ndarray, pos: tuple[int, int]) -> list[tuple[int, int]]:
 
 def extract_patch(grid: np.ndarray, center: tuple[int, int], radius: int, pad: int = 1) -> np.ndarray:
     size = 2 * radius + 1
-    out = np.full((size, size), pad, dtype=np.uint8)
+    # ``grid`` is usually a uint8 obstacle map, but route and distance fields
+    # are float32.  Forcing every patch to uint8 silently destroys distance
+    # deltas (and turns negative values into 255), so preserve the input dtype.
+    out = np.full((size, size), pad, dtype=grid.dtype)
     x0, y0 = center
     x1, x2 = max(0, x0 - radius), min(grid.shape[0], x0 + radius + 1)
     y1, y2 = max(0, y0 - radius), min(grid.shape[1], y0 + radius + 1)

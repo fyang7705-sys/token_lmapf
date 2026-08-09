@@ -104,8 +104,11 @@ def _load_benchmark(benchmark_root: Path):
 
 
 def _map_size(map_text: str) -> int:
-    lines = [line for line in map_text.splitlines() if line]
-    return max(len(lines), max(map(len, lines)))
+    # Keep the Environment size calculation aligned with the parser used for
+    # offline collection, including POGEMA's warehouse-specific symbols.
+    from .pogema_data import parse_map
+
+    return int(max(parse_map(map_text).shape))
 
 
 def run_controller(env, controller, max_steps: int) -> tuple[dict, dict]:
@@ -116,6 +119,7 @@ def run_controller(env, controller, max_steps: int) -> tuple[dict, dict]:
     proposed_obstacle_hits = 0
     proposed_vertex_conflicts = 0
     proposed_edge_swaps = 0
+    completed_steps = 0
     for _ in range(max_steps):
         actions = controller.act(observations, rewards, dones, info)
         actual_positions = [tuple(position) for position in env.unwrapped.grid.get_agents_xy()]
@@ -130,17 +134,21 @@ def run_controller(env, controller, max_steps: int) -> tuple[dict, dict]:
         observations, rewards, terminated, truncated, info = env.step(actions)
         action_reverts += sum(before != after for before, after in zip(intended, actions))
         dones = [bool(a or b) for a, b in zip(terminated, truncated)]
+        if hasattr(controller, "after_step"):
+            controller.after_step(dones)
+        completed_steps += 1
         if all(dones):
             break
     runtime = time.perf_counter() - start
     metrics = dict(info[0].get("metrics", {})) if isinstance(info, list) and info else {}
     metrics.setdefault("runtime", runtime)
-    metrics.update(controller.get_additional_info())
+    if hasattr(controller, "get_additional_info"):
+        metrics.update(controller.get_additional_info())
     metrics["environment_action_reverts"] = float(action_reverts)
     metrics["proposed_obstacle_hits"] = float(proposed_obstacle_hits)
     metrics["proposed_vertex_conflicts"] = float(proposed_vertex_conflicts)
     metrics["proposed_edge_swaps"] = float(proposed_edge_swaps)
-    return metrics, {"steps": controller.clock}
+    return metrics, {"steps": int(getattr(controller, "clock", completed_steps))}
 
 
 def _mean_std_ci(values: list[float]) -> tuple[float, float, float]:

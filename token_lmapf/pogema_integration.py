@@ -86,6 +86,18 @@ class TokenLMAPFInference:
         self.positions = []
         self.origins = []
         for obs in observations:
+            if {"global_xy", "global_target_xy"}.issubset(obs):
+                # The benchmark wrapper supplies the authoritative global
+                # frame.  Keep reservations in this shared frame; assigning a
+                # private translated frame per agent prevents inter-agent
+                # reservations from ever meeting.
+                position = tuple(int(v) for v in obs["global_xy"])
+                goal = tuple(int(v) for v in obs["global_target_xy"])
+                self.origins.append((0, 0))
+                self.positions.append(position)
+                self.target_streams.append([goal])
+                self.target_indices.append(0)
+                continue
             relative_goal = tuple(int(v) for v in obs["target_xy"])
             relative_position = tuple(int(v) for v in obs.get("xy", (0, 0)))
             if "global_lifelong_targets_xy" in obs:
@@ -106,6 +118,11 @@ class TokenLMAPFInference:
                 self.target_indices.append(0)
 
     def _synchronize(self, agent: int, obs: dict) -> tuple[tuple[int, int], tuple[int, int]]:
+        if {"global_xy", "global_target_xy"}.issubset(obs):
+            return (
+                tuple(int(v) for v in obs["global_xy"]),
+                tuple(int(v) for v in obs["global_target_xy"]),
+            )
         origin = self.origins[agent]
         relative_position = tuple(int(v) for v in obs.get("xy", (0, 0)))
         relative_goal = tuple(int(v) for v in obs["target_xy"])

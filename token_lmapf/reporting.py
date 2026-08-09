@@ -80,6 +80,7 @@ def write_report(run_dir: Path, config: dict) -> Path:
         "source_files": {
             "online_summary": "metrics/online_summary.json",
             "online_episodes": "metrics/online_episodes.csv",
+            "online_native_episodes": "metrics/online_native_episodes.json",
         },
     }
     path = run_dir / "experiment_report.json"
