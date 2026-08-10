@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from .constants import ACTION_TO_DELTA, WAIT, apply_action
-from .geometry import distance_field, distance_patch_from_field, route_patch_from_field
+from .geometry import distance_field, distance_patch_from_field, route_patch_from_successors, route_successor_field
 from .models import load_policy, load_tokenizer
 from .reservation import ReservationTable
 
@@ -63,6 +63,12 @@ class TokenLMAPFInference:
         # key, and it avoids repeatedly unrolling the autoregressive decoder
         # for common corridor/corner geometries.
         self._decoded_token_cache: dict[tuple[bytes, int], list[int]] = {}
+        # Persist static-map guidance across episode resets. The controller is
+        # reused by native POGEMA evaluation, while the byte key prevents
+        # fields from one map ever being applied to another.
+        self._map_guidance_cache: dict[
+            tuple[tuple[int, int], bytes], tuple[dict[tuple[int, int], np.ndarray], dict[tuple[int, int], np.ndarray]]
+        ] = {}
         self.reset_states()
 
     def reset_states(self) -> None:
@@ -87,11 +93,17 @@ class TokenLMAPFInference:
         self.shielded_agents = 0
         self.global_guidance_uses = 0
         self.global_distance_fields: dict[tuple[int, int], np.ndarray] = {}
+        self.global_route_successors: dict[tuple[int, int], np.ndarray] = {}
         self.global_distance_field_cache_misses = 0
+        self.global_guidance_precomputed = 0
         self.committed_field_progress: list[float] = []
         self.regressing_commitments = 0
         self.decoder_cache_hits = 0
         self.decoder_cache_misses = 0
+        # These counters make it explicit that temporal Transformer inputs
+        # come from feature cache records, not by re-encoding old patches.
+        self.history_feature_cache_reads = 0
+        self.history_feature_cache_writes = 0
         self.histories: list[deque[dict]] = []
         self.active_tokens: list[dict | None] = []
 
@@ -120,7 +132,8 @@ class TokenLMAPFInference:
                 goal = tuple(int(v) for v in obs["global_target_xy"])
                 self.origins.append((0, 0))
                 self.positions.append(position)
-                self.target_streams.append([goal])
+                stream = [tuple(int(v) for v in target) for target in obs.get("global_lifelong_targets_xy", [goal])]
+                self.target_streams.append(stream or [goal])
                 self.target_indices.append(0)
                 continue
             relative_goal = tuple(int(v) for v in obs["target_xy"])
@@ -141,6 +154,32 @@ class TokenLMAPFInference:
                 self.positions.append((origin[0] + relative_position[0], origin[1] + relative_position[1]))
                 self.target_streams.append([])
                 self.target_indices.append(0)
+        # POGEMA exposes the complete static map and lifelong target streams.
+        # Build all goal-conditioned fields before the first decision, so a
+        # target switch never triggers a BFS in the control loop.
+        for obs in observations:
+            if "global_obstacles" not in obs:
+                continue
+            grid = np.asarray(obs["global_obstacles"], dtype=np.uint8)
+            targets = {goal for stream in self.target_streams for goal in stream}
+            if "global_target_xy" in obs:
+                targets.add(tuple(int(v) for v in obs["global_target_xy"]))
+            self._precompute_guidance(grid, targets)
+            break
+
+    def _precompute_guidance(self, grid: np.ndarray, targets: set[tuple[int, int]]) -> None:
+        map_key = (tuple(int(value) for value in grid.shape), grid.tobytes())
+        fields, successors = self._map_guidance_cache.setdefault(map_key, ({}, {}))
+        self.global_distance_fields = fields
+        self.global_route_successors = successors
+        for goal in targets:
+            if goal in fields:
+                continue
+            field = distance_field(grid, goal)
+            fields[goal] = field
+            successors[goal] = route_successor_field(grid, field)
+            self.global_distance_field_cache_misses += 1
+            self.global_guidance_precomputed += 1
 
     def _synchronize(self, agent: int, obs: dict) -> tuple[tuple[int, int], tuple[int, int]]:
         if {"global_xy", "global_target_xy"}.issubset(obs):
@@ -225,10 +264,12 @@ class TokenLMAPFInference:
             goal = tuple(int(v) for v in obs["global_target_xy"])
             field = self.global_distance_fields.get(goal)
             if field is None:
-                field = distance_field(grid, goal)
-                self.global_distance_fields[goal] = field
-                self.global_distance_field_cache_misses += 1
-            route = route_patch_from_field(grid, field, start, self.cfg.patch_radius)
+                # Compatibility fallback for environments without a complete
+                # target stream. Normal POGEMA evaluation prewarms all goals.
+                self._precompute_guidance(grid, {goal})
+                field = self.global_distance_fields[goal]
+            successor = self.global_route_successors[goal]
+            route = route_patch_from_successors(successor, start, self.cfg.patch_radius)
             distance = distance_patch_from_field(field, start, self.cfg.patch_radius)
             if route.shape == patch_shape and distance.shape == patch_shape:
                 self.global_guidance_uses += 1
@@ -282,7 +323,12 @@ class TokenLMAPFInference:
         return float(start_distance - end_distance)
 
     def _history_batch(self, agents: list[int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Materialize cached completed-token history for one batched policy call."""
+        """Materialize cached completed-token history for one batched policy call.
+
+        ``record['feature']`` is the prior decision's CNN summary.  In
+        particular, no historical obstacle/dynamic patch is passed through
+        :meth:`TokenPolicy.encode_map` on this online path.
+        """
         count = len(agents)
         length = self.policy.config.history_length
         hidden = self.policy.config.hidden_dim
@@ -292,6 +338,7 @@ class TokenLMAPFInference:
         mask = torch.ones((count, length), device=self.device, dtype=torch.bool)
         for row, agent in enumerate(agents):
             records = list(self.histories[agent])[-length:]
+            self.history_feature_cache_reads += len(records)
             first = length - len(records)
             for offset, record in enumerate(records):
                 slot = first + offset
@@ -325,6 +372,7 @@ class TokenLMAPFInference:
             self.histories[agent].append(
                 {"feature": active["feature"], "code": active["code"], "metadata": metadata}
             )
+            self.history_feature_cache_writes += 1
         self.active_tokens[agent] = None
 
     @torch.no_grad()
@@ -522,11 +570,15 @@ class TokenLMAPFInference:
             "token_wait_rejections": float(self.wait_rejections),
             "token_shielded_agents": float(self.shielded_agents),
             "token_global_guidance_uses": float(self.global_guidance_uses),
+            "token_guidance_precomputed": float(self.global_guidance_precomputed),
             "token_distance_field_cache_misses": float(self.global_distance_field_cache_misses),
             "token_mean_committed_field_progress": float(np.mean(self.committed_field_progress)) if self.committed_field_progress else 0.0,
             "token_regressing_commitments": float(self.regressing_commitments),
             "token_decoder_cache_hits": float(self.decoder_cache_hits),
             "token_decoder_cache_misses": float(self.decoder_cache_misses),
+            "token_history_feature_cache_reads": float(self.history_feature_cache_reads),
+            "token_history_feature_cache_writes": float(self.history_feature_cache_writes),
+            "token_history_feature_cache_size": float(sum(len(history) for history in self.histories)),
         }
 
 

@@ -95,12 +95,72 @@ def distance_patch(grid: np.ndarray, start: tuple[int, int], goal: tuple[int, in
 def distance_patch_from_field(field: np.ndarray, start: tuple[int, int], radius: int, clip: int = 20) -> np.ndarray:
     """Project a precomputed global distance field into MAPF-GPT-style local deltas."""
     current = int(field[start])
-    guidance = np.ones(field.shape, dtype=np.float32)
-    reachable = field < np.iinfo(np.int32).max
-    if reachable[start]:
-        delta = np.clip(field.astype(np.int64) - current, -clip, clip).astype(np.float32) / float(clip)
-        guidance[reachable] = delta[reachable]
-    return extract_patch(guidance, start, radius, pad=1).astype(np.float32)
+    limit = np.iinfo(np.int32).max
+    # Only an 11x11 patch is consumed by the policy. Constructing a full-map
+    # float guidance array for every decision dominated online allocation time.
+    local = extract_patch(field, start, radius, pad=limit)
+    guidance = np.ones(local.shape, dtype=np.float32)
+    if current < limit:
+        reachable = local < limit
+        guidance[reachable] = np.clip(local[reachable].astype(np.int64) - current, -clip, clip).astype(np.float32) / float(clip)
+    return guidance
+
+
+def route_successor_field(grid: np.ndarray, field: np.ndarray) -> np.ndarray:
+    """Cache one deterministic shortest-path successor for every free cell.
+
+    The returned array stores absolute grid coordinates. It is computed once
+    per ``(static map, goal)`` and lets online route patches follow a route
+    without repeatedly enumerating grid neighbours.
+    """
+    rows, cols = grid.shape
+    limit = np.iinfo(np.int32).max
+    successor = np.full((rows, cols, 2), -1, dtype=np.int32)
+    # Candidate order is lexicographic coordinate order for ties, matching
+    # ``min(candidates, key=(field, point))`` in the former route tracer.
+    # Axis 0: up, left, right, down.
+    candidates = np.full((4, rows, cols), limit, dtype=np.int32)
+    candidates[0, 1:, :] = field[:-1, :]
+    candidates[1, :, 1:] = field[:, :-1]
+    candidates[2, :, :-1] = field[:, 1:]
+    candidates[3, :-1, :] = field[1:, :]
+    best_direction = candidates.argmin(axis=0)
+    best_distance = candidates.min(axis=0)
+    valid = (field > 0) & (field < limit) & (best_distance < field)
+    x, y = np.indices((rows, cols), dtype=np.int32)
+    delta_x = np.asarray([-1, 0, 0, 1], dtype=np.int32)
+    delta_y = np.asarray([0, -1, 1, 0], dtype=np.int32)
+    successor[..., 0][valid] = x[valid] + delta_x[best_direction[valid]]
+    successor[..., 1][valid] = y[valid] + delta_y[best_direction[valid]]
+    goal = field == 0
+    successor[..., 0][goal] = x[goal]
+    successor[..., 1][goal] = y[goal]
+    return successor
+
+
+def route_patch_from_successors(successor: np.ndarray, start: tuple[int, int], radius: int) -> np.ndarray:
+    """Build the local binary route channel from a cached successor field."""
+    size = 2 * radius + 1
+    route = np.zeros((size, size), dtype=np.float32)
+    rows, cols = successor.shape[:2]
+    current = start
+    seen: set[tuple[int, int]] = set()
+    # A shortest path cannot need more than the number of grid cells; the
+    # guard also makes malformed successor maps harmless.
+    for _ in range(rows * cols):
+        x, y = current
+        if not (0 <= x < rows and 0 <= y < cols) or current in seen:
+            break
+        seen.add(current)
+        local_x, local_y = x - start[0] + radius, y - start[1] + radius
+        if not (0 <= local_x < size and 0 <= local_y < size):
+            break
+        route[local_x, local_y] = 1.0
+        nxt = tuple(int(value) for value in successor[x, y])
+        if nxt == (-1, -1) or nxt == current:
+            break
+        current = nxt
+    return route
 
 
 def route_patch_from_field(grid: np.ndarray, field: np.ndarray, start: tuple[int, int], radius: int) -> np.ndarray:
