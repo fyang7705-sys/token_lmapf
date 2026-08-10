@@ -369,8 +369,18 @@ def policy_metrics(model: TokenPolicy, loader: DataLoader, device: torch.device,
     correct1 = correct5 = total = loss_sum = 0
     batches = tqdm(loader, desc=desc, unit="batch", leave=False) if desc else loader
     for batch in batches:
-        patch, goal, dynamic, route, distance, labels = _move(batch, device, ("patch", "goal_delta", "dynamic", "route", "distance", "token"))
-        logits = model(patch, goal, dynamic, route, distance)
+        patch, goal, dynamic, route, distance, history_patches, history_codes, history_metadata, history_mask, labels = _move(
+            batch,
+            device,
+            ("patch", "goal_delta", "dynamic", "route", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
+        )
+        logits = model(
+            patch, goal, dynamic, route, distance,
+            history_patches=history_patches,
+            history_codes=history_codes,
+            history_metadata=history_metadata,
+            history_mask=history_mask,
+        )
         loss_sum += float(nn.functional.cross_entropy(logits, labels, reduction="sum"))
         correct1 += int((logits.argmax(-1) == labels).sum())
         k = min(5, logits.shape[-1])
@@ -408,7 +418,12 @@ def train_policy(
     segments = {split: SegmentDataset(data_dir / f"segments_{source_method}_{split}.jsonl", max_len) for split in ("train", "val", "test")}
     batch_size = int(train_cfg["batch_size"])
     labels = {split: encode_labels(tokenizer, dataset, batch_size, device) for split, dataset in segments.items()}
-    datasets = {split: TokenPolicyDataset(segments[split], labels[split]) for split in segments}
+    history_length = int(train_cfg.get("history_length", 4))
+    map_channels = int(train_cfg.get("map_channels", 3))
+    datasets = {
+        split: TokenPolicyDataset(segments[split], labels[split], history_length=history_length, map_channels=map_channels)
+        for split in segments
+    }
     loaders = {
         "train": _loader(datasets["train"], batch_size, True, seed + 1),
         "val": _loader(datasets["val"], batch_size, False, seed + 1),
@@ -417,7 +432,12 @@ def train_policy(
     config = PolicyConfig(
         codebook_size=tokenizer.config.codebook_size,
         hidden_dim=int(train_cfg["hidden_dim"]),
-        map_channels=int(train_cfg.get("map_channels", 3)),
+        map_channels=map_channels,
+        history_length=history_length,
+        num_heads=int(train_cfg.get("num_heads", 4)),
+        num_layers=int(train_cfg.get("num_layers", 2)),
+        feedforward_dim=int(train_cfg.get("feedforward_dim", int(train_cfg["hidden_dim"]) * 4)),
+        dropout=float(train_cfg.get("dropout", 0.1)),
     )
     model = TokenPolicy(config).to(device)
     label_counts = torch.bincount(labels["train"], minlength=config.codebook_size).float().to(device)
@@ -432,9 +452,20 @@ def train_policy(
         model.train()
         loss_sum = total = 0
         for batch in tqdm(loaders["train"], desc=f"  epoch {epoch} train", unit="batch", leave=False):
-            patch, goal, dynamic, route, distance, target = _move(batch, device, ("patch", "goal_delta", "dynamic", "route", "distance", "token"))
+            patch, goal, dynamic, route, distance, history_patches, history_codes, history_metadata, history_mask, target = _move(
+                batch,
+                device,
+                ("patch", "goal_delta", "dynamic", "route", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
+            )
             optimizer.zero_grad(set_to_none=True)
-            loss = nn.functional.cross_entropy(model(patch, goal, dynamic, route, distance), target, weight=policy_weights)
+            logits = model(
+                patch, goal, dynamic, route, distance,
+                history_patches=history_patches,
+                history_codes=history_codes,
+                history_metadata=history_metadata,
+                history_mask=history_mask,
+            )
+            loss = nn.functional.cross_entropy(logits, target, weight=policy_weights)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
@@ -450,6 +481,8 @@ def train_policy(
     model.load_state_dict(checkpoint["state_dict"])
     result = {
         "method": method,
+        "architecture": "spatial_temporal_transformer",
+        "history_length": history_length,
         "supervision_method": source_method,
         "best_val_loss": best_loss,
         "test": policy_metrics(model, loaders["test"], device, desc=f"Test policy [{method}]"),

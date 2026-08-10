@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 from typing import Literal
 
@@ -91,6 +92,8 @@ class TokenLMAPFInference:
         self.regressing_commitments = 0
         self.decoder_cache_hits = 0
         self.decoder_cache_misses = 0
+        self.histories: list[deque[dict]] = []
+        self.active_tokens: list[dict | None] = []
 
     def after_reset(self) -> None:
         pass
@@ -100,6 +103,8 @@ class TokenLMAPFInference:
 
     def _initialize(self, observations: list[dict]) -> None:
         self.queues = [[] for _ in observations]
+        self.histories = [deque(maxlen=self.policy.config.history_length) for _ in observations]
+        self.active_tokens = [None for _ in observations]
         self.goals = [None for _ in observations]
         self.target_streams = []
         self.target_indices = []
@@ -276,22 +281,76 @@ class TokenLMAPFInference:
             return 0.0
         return float(start_distance - end_distance)
 
-    @torch.no_grad()
-    def _candidates_batch(self, observations: list[dict], agents: list[int]) -> dict[int, list[tuple[int, list[int]]]]:
-        """Score/decode all newly idle agents in one inference batch.
+    def _history_batch(self, agents: list[int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Materialize cached completed-token history for one batched policy call."""
+        count = len(agents)
+        length = self.policy.config.history_length
+        hidden = self.policy.config.hidden_dim
+        features = torch.zeros((count, length, hidden), device=self.device)
+        codes = torch.zeros((count, length), device=self.device, dtype=torch.long)
+        metadata = torch.zeros((count, length, 6), device=self.device)
+        mask = torch.ones((count, length), device=self.device, dtype=torch.bool)
+        for row, agent in enumerate(agents):
+            records = list(self.histories[agent])[-length:]
+            first = length - len(records)
+            for offset, record in enumerate(records):
+                slot = first + offset
+                features[row, slot] = record["feature"]
+                codes[row, slot] = int(record["code"])
+                metadata[row, slot] = record["metadata"]
+                mask[row, slot] = False
+        return features, codes, metadata, mask
 
-        The previous implementation called the CNN and autoregressive decoder
-        once per agent.  In a POGEMA step this creates many tiny CPU kernels;
-        batching preserves exactly the same token policy while substantially
-        reducing planning overhead.
-        """
+    def _finalize_active_token(self, agent: int, discard: bool = False) -> None:
+        active = self.active_tokens[agent]
+        if active is None:
+            return
+        if not discard:
+            planned = max(1, int(active["planned_length"]))
+            executed = int(active["executed_length"])
+            status = active["status"]
+            # planned progress is available immediately at commitment time;
+            # it is a stable proxy when a shield interrupts the macro early.
+            metadata = torch.tensor(
+                [
+                    planned / max(1, self.tokenizer.config.max_len),
+                    executed / max(1, self.tokenizer.config.max_len),
+                    float(active["progress"]) / max(1, self.tokenizer.config.max_len),
+                    float(status == "completed"),
+                    float(status == "interrupted"),
+                    float(status in {"fallback", "shielded"}),
+                ],
+                device=self.device,
+            )
+            self.histories[agent].append(
+                {"feature": active["feature"], "code": active["code"], "metadata": metadata}
+            )
+        self.active_tokens[agent] = None
+
+    @torch.no_grad()
+    def _candidates_batch(
+        self, observations: list[dict], agents: list[int]
+    ) -> tuple[dict[int, list[tuple[int, list[int]]]], dict[int, torch.Tensor]]:
+        """Score/decode all newly idle agents in one inference batch."""
         prepared = [self._candidate_input(observations[agent], agent) for agent in agents]
         patches = torch.cat([item[0] for item in prepared], dim=0)
         goals = torch.cat([item[1] for item in prepared], dim=0)
         dynamics = torch.cat([item[2] for item in prepared], dim=0)
         routes = torch.cat([item[3] for item in prepared], dim=0)
         distances = torch.cat([item[4] for item in prepared], dim=0)
-        logits = self.policy(patches, goals, dynamics, routes, distances)
+        history_features, history_codes, history_metadata, history_mask = self._history_batch(agents)
+        logits, summaries = self.policy.forward_with_cached_history(
+            patches,
+            goals,
+            dynamics,
+            routes,
+            distances,
+            history_features,
+            history_codes,
+            history_metadata,
+            history_mask,
+            return_summary=True,
+        )
         log_probs = torch.log_softmax(logits, dim=-1)
         count = min(self.cfg.top_k, logits.shape[-1])
         top_codes = logits.topk(count, dim=-1).indices
@@ -337,7 +396,7 @@ class TokenLMAPFInference:
                 candidates.append((score, int(code), actions))
             candidates.sort(reverse=True, key=lambda item: item[0])
             output[agent] = [(code, actions) for _, code, actions in candidates]
-        return output
+        return output, {agent: summaries[row].detach() for row, agent in enumerate(agents)}
 
     def act(self, observations, rewards=None, dones=None, info=None, skip_agents=None):
         if not self.queues or observations[0].get("after_reset", False):
@@ -352,11 +411,22 @@ class TokenLMAPFInference:
                 self.position_mismatches += 1
             if self.goals[agent] is not None and observed_goal != self.goals[agent]:
                 self.goal_changes += 1
+                # Route/distance features are goal-conditioned. Old token
+                # history is deliberately not reused across lifelong targets.
+                self.histories[agent].clear()
+                self._finalize_active_token(agent, discard=True)
             if self.queues[agent] and (observed_goal != self.goals[agent] or actual_position != predicted_position):
                 self.queues[agent].clear()
                 self.reservations.release(agent, self.clock + 1)
                 self.interruptions += 1
+                if self.active_tokens[agent] is not None:
+                    self.active_tokens[agent]["status"] = "interrupted"
             self.goals[agent] = observed_goal
+        # A token that consumed its final primitive action on the previous
+        # environment step becomes history before the next policy query.
+        for agent in range(len(observations)):
+            if self.active_tokens[agent] is not None and not self.queues[agent]:
+                self._finalize_active_token(agent)
         # An unplanned agent may stay put, so it blocks every future point of
         # a candidate macro.  Once an agent has committed to leave on this
         # tick, its current cell can be followed into; reservations then check
@@ -364,12 +434,14 @@ class TokenLMAPFInference:
         # corridors instead of conservatively serialising every agent.
         blocked_positions = set(self.positions)
         idle_agents = [agent for agent in range(len(observations)) if not self.queues[agent]]
-        candidate_sets = self._candidates_batch(observations, idle_agents) if idle_agents else {}
+        candidate_sets, summaries = self._candidates_batch(observations, idle_agents) if idle_agents else ({}, {})
         for agent in idle_agents:
             obs = observations[agent]
             self.decisions += 1
             chosen: list[int] | None = None
-            for _, actions in candidate_sets[agent]:
+            chosen_code: int | None = None
+            status = "completed"
+            for code, actions in candidate_sets[agent]:
                 if not actions or all(action == WAIT for action in actions):
                     self.wait_rejections += 1
                     continue
@@ -383,19 +455,33 @@ class TokenLMAPFInference:
                     continue
                 if self.reservations.conflict(agent, self.clock, path) is None:
                     chosen = actions
+                    chosen_code = code
                     break
                 self.reservation_rejections += 1
             if chosen is None:
                 self.fallbacks += 1
                 chosen = [self._fallback(obs, agent, blocked_positions)]
+                chosen_code = self.policy.config.codebook_size
+                status = "fallback"
             path = [self.positions[agent]]
             for action in chosen:
                 path.append(apply_action(path[-1], action))
             if self.reservations.commit(agent, self.clock, path) is not None:
                 chosen = [WAIT]
+                chosen_code = self.policy.config.codebook_size
+                status = "fallback"
                 path = [self.positions[agent], self.positions[agent]]
                 self.reservations.commit(agent, self.clock, path)
             self.queues[agent] = list(chosen)
+            assert chosen_code is not None
+            self.active_tokens[agent] = {
+                "code": int(chosen_code),
+                "feature": summaries[agent],
+                "planned_length": len(chosen),
+                "executed_length": 0,
+                "progress": self._field_progress(agent, chosen),
+                "status": status,
+            }
             if chosen[0] != WAIT:
                 blocked_positions.discard(self.positions[agent])
             self.committed_lengths.append(len(chosen))
@@ -409,9 +495,15 @@ class TokenLMAPFInference:
             if self.queues[agent]:
                 self.interruptions += 1
             self.queues[agent].clear()
+            if self.active_tokens[agent] is not None:
+                self.active_tokens[agent]["status"] = "shielded"
             self.reservations.release(agent, self.clock + 1)
             path = [self.positions[agent], apply_action(self.positions[agent], actions[agent])]
             self.reservations.commit(agent, self.clock, path)
+        for agent in range(len(actions)):
+            active = self.active_tokens[agent]
+            if active is not None and agent not in shielded:
+                active["executed_length"] += 1
         self.positions = [apply_action(position, action) for position, action in zip(self.positions, actions)]
         self.clock += 1
         return actions

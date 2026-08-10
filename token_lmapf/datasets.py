@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from .constants import ACTION_TO_DELTA
 from .data import SEMANTIC_NAMES, SEMANTIC_TO_ID
 
 
@@ -170,11 +171,62 @@ class SegmentDataset(Dataset):
 
 
 class TokenPolicyDataset(Dataset):
-    def __init__(self, segments: SegmentDataset, labels: torch.Tensor):
+    """Natural Event supervision augmented with strictly causal token history.
+
+    Only compact event metadata is scanned at construction. Dense patches stay
+    in SegmentDataset's indexed JSONL store and are decoded on demand.
+    """
+
+    def __init__(self, segments: SegmentDataset, labels: torch.Tensor, history_length: int = 4, map_channels: int = 5):
         if len(segments) != len(labels):
             raise ValueError("segment and label counts differ")
         self.segments = segments
         self.labels = labels.long().cpu()
+        self.history_length = int(history_length)
+        self.map_channels = int(map_channels)
+        if self.history_length < 0:
+            raise ValueError("history_length must be non-negative")
+        if self.map_channels not in (3, 5):
+            raise ValueError("policy map_channels must be 3 or 5")
+        self.history_indices, self.metadata = self._build_history_index()
+
+    def _build_history_index(self) -> tuple[np.ndarray, np.ndarray]:
+        groups: dict[tuple[str, int], list[tuple[int, int, int, tuple[int, int]]]] = {}
+        metadata = np.zeros((len(self.segments), 6), dtype=np.float32)
+        for index in range(len(self.segments)):
+            record = self.segments.record(index)
+            length = min(int(record.get("length", len(record["actions"]))), self.segments.max_len)
+            goal = tuple(int(value) for value in record["target"])
+            groups.setdefault((str(record["episode_id"]), int(record["agent_id"])), []).append(
+                (int(record["t_start"]), length, index, goal)
+            )
+            dx, dy = (int(value) for value in record["goal_delta"])
+            end_dx, end_dy = dx, dy
+            for action in record["actions"][:length]:
+                step_x, step_y = ACTION_TO_DELTA[int(action)]
+                end_dx -= step_x
+                end_dy -= step_y
+            progress = (abs(dx) + abs(dy) - abs(end_dx) - abs(end_dy)) / max(1, self.segments.max_len)
+            # planned length, executed length, goal progress, completed,
+            # interrupted, fallback-or-shield. Expert Event records complete.
+            metadata[index] = (length / self.segments.max_len, length / self.segments.max_len, progress, 1.0, 0.0, 0.0)
+
+        history = np.full((len(self.segments), self.history_length), -1, dtype=np.int64)
+        for events in groups.values():
+            events.sort(key=lambda item: item[0])
+            valid: list[int] = []
+            previous_end: int | None = None
+            previous_goal: tuple[int, int] | None = None
+            for start, length, index, goal in events:
+                continuous = previous_end == start and previous_goal == goal
+                if not continuous:
+                    valid.clear()
+                if self.history_length:
+                    selected = valid[-self.history_length :]
+                    history[index, self.history_length - len(selected) :] = selected
+                valid.append(index)
+                previous_end, previous_goal = start + length, goal
+        return history, metadata
 
     def __len__(self) -> int:
         return len(self.segments)
@@ -182,4 +234,31 @@ class TokenPolicyDataset(Dataset):
     def __getitem__(self, index: int) -> dict[str, torch.Tensor | str | int]:
         item = self.segments[index]
         item["token"] = self.labels[index]
+        if self.history_length:
+            indices = self.history_indices[index]
+            mask = indices < 0
+            patch_shape = item["patch"].shape[-2:]
+            channels = self.map_channels
+            history_patches = torch.zeros((self.history_length, channels, *patch_shape), dtype=torch.float32)
+            history_codes = torch.zeros(self.history_length, dtype=torch.long)
+            history_metadata = torch.zeros((self.history_length, 6), dtype=torch.float32)
+            for slot, history_index in enumerate(indices.tolist()):
+                if history_index < 0:
+                    continue
+                source = self.segments[int(history_index)]
+                policy_channels = [source["patch"], source["dynamic"]]
+                if channels == 5:
+                    policy_channels.extend([source["route"], source["distance"]])
+                history_patches[slot] = torch.cat(policy_channels, dim=0)
+                history_codes[slot] = self.labels[int(history_index)]
+                history_metadata[slot] = torch.from_numpy(self.metadata[int(history_index)])
+            item["history_patches"] = history_patches
+            item["history_codes"] = history_codes
+            item["history_metadata"] = history_metadata
+            item["history_mask"] = torch.from_numpy(mask)
+        else:
+            item["history_patches"] = torch.zeros((0, self.map_channels, *item["patch"].shape[-2:]), dtype=torch.float32)
+            item["history_codes"] = torch.zeros(0, dtype=torch.long)
+            item["history_metadata"] = torch.zeros((0, 6), dtype=torch.float32)
+            item["history_mask"] = torch.zeros(0, dtype=torch.bool)
         return item

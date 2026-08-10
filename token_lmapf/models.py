@@ -228,41 +228,54 @@ class ConditionalVQVAE(nn.Module):
 
     @torch.no_grad()
     def _decode_autoregressive(self, patch: torch.Tensor, quantized: torch.Tensor, static_safe: bool) -> list[list[int]]:
-        """Greedily decode one action at a time, stopping via the auxiliary head."""
+        """Vectorised autoregressive decode with a static-map hard mask.
+
+        The sequence recurrence is necessarily step-wise, but each step picks
+        legal actions for every candidate in one tensor operation. This avoids
+        per-sample argsort/tolist/Python loops in the top-k decoder path.
+        """
         map_features = self.map_encoder(patch)
         hidden = self.decoder_context(torch.cat([quantized, map_features], dim=-1)).unsqueeze(0)
-        previous = torch.full((patch.shape[0],), BOS, dtype=torch.long, device=patch.device)
-        active = torch.ones(patch.shape[0], dtype=torch.bool, device=patch.device)
-        radius_x, radius_y = patch.shape[-2] // 2, patch.shape[-1] // 2
-        positions = [(radius_x, radius_y) for _ in range(patch.shape[0])]
-        sequences: list[list[int]] = [[] for _ in range(patch.shape[0])]
+        batch, height, width = patch.shape[0], patch.shape[-2], patch.shape[-1]
+        previous = torch.full((batch,), BOS, dtype=torch.long, device=patch.device)
+        active = torch.ones(batch, dtype=torch.bool, device=patch.device)
+        positions = torch.tensor([height // 2, width // 2], device=patch.device, dtype=torch.long).expand(batch, -1).clone()
+        deltas = torch.tensor([ACTION_TO_DELTA[action] for action in range(EOS)], device=patch.device, dtype=torch.long)
+        actions_out = torch.zeros((batch, self.config.max_len), device=patch.device, dtype=torch.long)
+        emitted = torch.zeros((batch, self.config.max_len), device=patch.device, dtype=torch.bool)
+        batch_index = torch.arange(batch, device=patch.device)[:, None]
         for step in range(self.config.max_len):
             embedded = self.decoder_input_embedding(previous) + self.position_embedding.weight[step]
             decoded, hidden = self.decoder_gru(embedded[:, None], hidden)
             action_logits = self.output(decoded[:, 0])
             continue_logits = self.continuation_head(decoded[:, 0]).squeeze(-1)
-            continue_mask = torch.sigmoid(continue_logits) >= 0.5
-            for index in torch.nonzero(active & continue_mask, as_tuple=False).flatten().tolist():
-                selected = int(action_logits[index, :EOS].argmax())
-                if static_safe:
-                    x, y = positions[index]
-                    selected = -1
-                    for candidate in action_logits[index, :EOS].argsort(descending=True).tolist():
-                        dx, dy = ACTION_TO_DELTA[int(candidate)]
-                        nx, ny = x + dx, y + dy
-                        if 0 <= nx < patch.shape[-2] and 0 <= ny < patch.shape[-1] and float(patch[index, 0, nx, ny]) <= 0.5:
-                            selected = int(candidate)
-                            positions[index] = (nx, ny)
-                            break
-                    if selected < 0:
-                        active[index] = False
-                        continue
-                sequences[index].append(selected)
-                previous[index] = selected
-            active &= continue_mask
+            emit = active & (torch.sigmoid(continue_logits) >= 0.5)
+            logits = action_logits[:, :EOS]
+            if static_safe:
+                destinations = positions[:, None, :] + deltas[None, :, :]
+                inside = (
+                    (destinations[..., 0] >= 0)
+                    & (destinations[..., 0] < height)
+                    & (destinations[..., 1] >= 0)
+                    & (destinations[..., 1] < width)
+                )
+                safe_x = destinations[..., 0].clamp(0, height - 1)
+                safe_y = destinations[..., 1].clamp(0, width - 1)
+                free = inside & (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
+                # Waiting preserves the current position and remains legal.
+                free[:, 0] = True
+                logits = logits.masked_fill(~free, -torch.inf)
+            selected = logits.argmax(dim=-1)
+            actions_out[:, step] = selected
+            emitted[:, step] = emit
+            selected_destinations = positions + deltas[selected]
+            positions = torch.where(emit[:, None], selected_destinations, positions)
+            previous = torch.where(emit, selected, previous)
+            active = emit
             if not bool(active.any()):
                 break
-        return sequences
+        lengths = emitted.sum(dim=-1).tolist()
+        return [actions_out[index, : int(length)].tolist() for index, length in enumerate(lengths)]
 
     def checkpoint(self) -> dict:
         return {"config": asdict(self.config), "state_dict": self.state_dict()}
@@ -273,6 +286,11 @@ class PolicyConfig:
     codebook_size: int
     hidden_dim: int = 96
     map_channels: int = 3
+    history_length: int = 4
+    num_heads: int = 4
+    num_layers: int = 2
+    feedforward_dim: int = 384
+    dropout: float = 0.1
 
 
 class TokenPolicy(nn.Module):
@@ -280,9 +298,116 @@ class TokenPolicy(nn.Module):
         super().__init__()
         self.config = config
         h = config.hidden_dim
-        self.map_encoder = MapEncoder(h, channels=config.map_channels)
-        self.vector = nn.Sequential(nn.Linear(3, h // 2), nn.ReLU(), nn.Linear(h // 2, h // 2), nn.ReLU())
-        self.head = nn.Sequential(nn.Linear(h + h // 2, h), nn.ReLU(), nn.Linear(h, config.codebook_size))
+        if h % config.num_heads:
+            raise ValueError("policy hidden_dim must be divisible by num_heads")
+        # A single stride keeps a compact 6x6 spatial token grid for an 11x11
+        # POGEMA patch. Unlike the former pooled MapEncoder, walls, occupancy
+        # and route geometry remain individually addressable by attention.
+        self.map_backbone = nn.Sequential(
+            nn.Conv2d(config.map_channels, 48, 3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(48, h, 3, stride=2, padding=1),
+            nn.ReLU(),
+        )
+        self.row_embedding = nn.Embedding(32, h)
+        self.col_embedding = nn.Embedding(32, h)
+        self.type_embedding = nn.Embedding(4, h)  # map, goal, history, cls
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, h))
+        nn.init.normal_(self.cls_token, std=0.02)
+        self.goal = nn.Sequential(nn.Linear(2, h), nn.ReLU(), nn.Linear(h, h))
+        # codebook_size is reserved for online fallback actions.
+        self.history_code = nn.Embedding(config.codebook_size + 1, h)
+        self.history_meta = nn.Sequential(nn.Linear(6, h), nn.ReLU(), nn.Linear(h, h))
+        self.history_age = nn.Embedding(config.history_length, h)
+        layer = nn.TransformerEncoderLayer(
+            d_model=h,
+            nhead=config.num_heads,
+            dim_feedforward=config.feedforward_dim,
+            dropout=config.dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+        self.transformer = nn.TransformerEncoder(layer, num_layers=config.num_layers, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(h)
+        self.head = nn.Sequential(nn.Linear(h, h), nn.GELU(), nn.Dropout(config.dropout), nn.Linear(h, config.codebook_size))
+
+    def _map_input(
+        self,
+        patch: torch.Tensor,
+        dynamic: torch.Tensor | None,
+        route: torch.Tensor | None,
+        distance: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if dynamic is None:
+            dynamic = torch.zeros((patch.shape[0], 2, patch.shape[-2], patch.shape[-1]), device=patch.device, dtype=patch.dtype)
+        if self.config.map_channels == 3:
+            return torch.cat([patch, dynamic], dim=1)
+        if self.config.map_channels == 5:
+            if route is None:
+                route = torch.zeros_like(patch)
+            if distance is None:
+                distance = torch.zeros_like(patch)
+            return torch.cat([patch, dynamic, route, distance], dim=1)
+        raise ValueError(f"unsupported map_channels={self.config.map_channels}")
+
+    def encode_map(self, map_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return spatial tokens and their pooled summary for history caching."""
+        features = self.map_backbone(map_input)
+        batch, hidden, rows, cols = features.shape
+        tokens = features.flatten(2).transpose(1, 2)
+        row = self.row_embedding(torch.arange(rows, device=features.device))
+        col = self.col_embedding(torch.arange(cols, device=features.device))
+        position = (row[:, None, :] + col[None, :, :]).reshape(1, rows * cols, hidden)
+        tokens = tokens + position + self.type_embedding.weight[0]
+        return tokens, features.mean(dim=(2, 3))
+
+    def _history_tokens(
+        self,
+        features: torch.Tensor,
+        codes: torch.Tensor,
+        metadata: torch.Tensor,
+    ) -> torch.Tensor:
+        # History is oldest -> newest. The relative-age embedding is explicit
+        # because self-attention itself is permutation invariant.
+        history = self.config.history_length
+        if features.shape[1] != history:
+            raise ValueError(f"expected {history} history items, got {features.shape[1]}")
+        ages = self.history_age(torch.arange(history, device=features.device))[None]
+        return features + self.history_code(codes) + self.history_meta(metadata) + ages + self.type_embedding.weight[2]
+
+    def _forward_encoded(
+        self,
+        spatial_tokens: torch.Tensor,
+        current_summary: torch.Tensor,
+        goal_delta: torch.Tensor,
+        history_features: torch.Tensor | None,
+        history_codes: torch.Tensor | None,
+        history_metadata: torch.Tensor | None,
+        history_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        batch = spatial_tokens.shape[0]
+        h = self.config.hidden_dim
+        cls = self.cls_token.expand(batch, -1, -1) + self.type_embedding.weight[3]
+        goal = self.goal(goal_delta).unsqueeze(1) + self.type_embedding.weight[1]
+        history = self.config.history_length
+        if history_features is None:
+            history_features = torch.zeros((batch, history, h), device=spatial_tokens.device, dtype=spatial_tokens.dtype)
+        if history_codes is None:
+            history_codes = torch.zeros((batch, history), device=spatial_tokens.device, dtype=torch.long)
+        if history_metadata is None:
+            history_metadata = torch.zeros((batch, history, 6), device=spatial_tokens.device, dtype=spatial_tokens.dtype)
+        if history_mask is None:
+            history_mask = torch.ones((batch, history), device=spatial_tokens.device, dtype=torch.bool)
+        tokens = torch.cat([cls, spatial_tokens, goal, self._history_tokens(history_features, history_codes, history_metadata)], dim=1)
+        padding = torch.cat(
+            [
+                torch.zeros((batch, 1 + spatial_tokens.shape[1] + 1), device=spatial_tokens.device, dtype=torch.bool),
+                history_mask.bool(),
+            ],
+            dim=1,
+        )
+        encoded = self.transformer(tokens, src_key_padding_mask=padding)
+        return self.head(self.norm(encoded[:, 0]))
 
     def forward(
         self,
@@ -292,24 +417,44 @@ class TokenPolicy(nn.Module):
         route: torch.Tensor | None = None,
         distance: torch.Tensor | None = None,
         executing: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if dynamic is None:
-            dynamic = torch.zeros((patch.shape[0], 2, patch.shape[-2], patch.shape[-1]), device=patch.device)
-        if executing is None:
-            executing = torch.zeros((patch.shape[0], 1), device=patch.device)
-        if self.config.map_channels == 3:
-            map_input = torch.cat([patch, dynamic], dim=1)
-        elif self.config.map_channels == 5:
-            if route is None:
-                route = torch.zeros_like(patch)
-            if distance is None:
-                distance = torch.zeros_like(patch)
-            map_input = torch.cat([patch, dynamic, route, distance], dim=1)
-        else:
-            raise ValueError(f"unsupported map_channels={self.config.map_channels}")
-        map_features = self.map_encoder(map_input)
-        vector = self.vector(torch.cat([goal_delta, executing], dim=-1))
-        return self.head(torch.cat([map_features, vector], dim=-1))
+        history_patches: torch.Tensor | None = None,
+        history_codes: torch.Tensor | None = None,
+        history_metadata: torch.Tensor | None = None,
+        history_mask: torch.Tensor | None = None,
+        return_summary: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        map_input = self._map_input(patch, dynamic, route, distance)
+        spatial, summary = self.encode_map(map_input)
+        history_features = None
+        if history_patches is not None:
+            batch, count, channels, rows, cols = history_patches.shape
+            if channels != self.config.map_channels:
+                raise ValueError(f"history has {channels} channels, expected {self.config.map_channels}")
+            _, history_features = self.encode_map(history_patches.reshape(batch * count, channels, rows, cols))
+            history_features = history_features.reshape(batch, count, -1)
+        logits = self._forward_encoded(
+            spatial, summary, goal_delta, history_features, history_codes, history_metadata, history_mask
+        )
+        return (logits, summary) if return_summary else logits
+
+    def forward_with_cached_history(
+        self,
+        patch: torch.Tensor,
+        goal_delta: torch.Tensor,
+        dynamic: torch.Tensor | None,
+        route: torch.Tensor | None,
+        distance: torch.Tensor | None,
+        history_features: torch.Tensor,
+        history_codes: torch.Tensor,
+        history_metadata: torch.Tensor,
+        history_mask: torch.Tensor,
+        return_summary: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        spatial, summary = self.encode_map(self._map_input(patch, dynamic, route, distance))
+        logits = self._forward_encoded(
+            spatial, summary, goal_delta, history_features, history_codes, history_metadata, history_mask
+        )
+        return (logits, summary) if return_summary else logits
 
     def checkpoint(self) -> dict:
         return {"config": asdict(self.config), "state_dict": self.state_dict()}
