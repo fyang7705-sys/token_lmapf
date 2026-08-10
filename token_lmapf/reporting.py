@@ -31,14 +31,16 @@ def write_report(run_dir: Path, config: dict) -> Path:
     metrics_dir = run_dir / "metrics"
     online = json.loads((metrics_dir / "online_summary.json").read_text(encoding="utf-8"))
     methods = ("event_prefix",)
-    tokenizers = {
-        method: json.loads((metrics_dir / f"tokenizer_{method}.json").read_text(encoding="utf-8"))["test"]
-        for method in methods
-    }
-    policies = {
-        method: json.loads((metrics_dir / f"policy_{method}.json").read_text(encoding="utf-8"))["test"]
-        for method in methods
-    }
+    # ``evaluate --run-dir`` is intentionally usable with externally copied or
+    # pre-trained checkpoints.  In that case online metrics exist but the
+    # optional offline training reports do not; represent that truthfully
+    # instead of making a completed evaluation fail while writing its JSON.
+    def optional_test_metrics(prefix: str, method: str) -> dict | None:
+        path = metrics_dir / f"{prefix}_{method}.json"
+        return json.loads(path.read_text(encoding="utf-8")).get("test") if path.exists() else None
+
+    tokenizers = {method: optional_test_metrics("tokenizer", method) for method in methods}
+    policies = {method: optional_test_metrics("policy", method) for method in methods}
     with (metrics_dir / "online_episodes.csv").open(encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
 

@@ -33,12 +33,16 @@ experiments:
     # Each experiment owns its map collection; map_names can optionally select
     # a subset of the maps declared by this YAML.
     grid_search:
-      # num_agents: [8, 16, 24, 32, 48, 64]
-      num_agents: [32, 64, 96, 128, 160, 192]
+      num_agents: [8]
+    #   # num_agents: [32, 64, 96, 128, 160, 192]
 data:
-  train_episodes: 30
-  val_episodes: 6
-  test_episodes: 6
+  # The initial 30-episode run established a working controller but left the
+  # code policy with only a few thousand natural Event labels.  Use a larger
+  # held-out RHCR corpus before attributing the remaining online gap to the
+  # token representation itself.
+  train_episodes: 80
+  val_episodes: 18
+  test_episodes: 18
   episode_steps: 96
   max_segment_len: 8
   event_min_len: 3
@@ -49,7 +53,7 @@ tokenizer:
   embedding_dim: 48
   hidden_dim: 96
   batch_size: 192
-  epochs: 24
+  epochs: 30
   warmup_epochs: 5
   learning_rate: 0.0005
   commitment_beta: 0.25
@@ -64,12 +68,20 @@ policy:
   hidden_dim: 96
   map_channels: 5
   batch_size: 192
-  epochs: 25
+  epochs: 40
   learning_rate: 0.0005
 evaluation:
   episodes: 6
   steps: 128
+  # Cache static-patch/code decoder outputs, so retaining ten alternatives no
+  # longer repeatedly unrolls identical autoregressive macros.
   top_k: 10
+  # Batched token inference ranks candidates by cached global distance-field
+  # progress, while keeping a small preference for useful long macros.
+  length_bonus: 0.03
+  field_progress_weight: 0.75
+  field_regression_penalty: 1.5
+  inference_threads: 4
   # When enabled, save one self-contained SVG animation per evaluated
   # controller/episode under runs/<run_name>/visualizations/.
   animation: true

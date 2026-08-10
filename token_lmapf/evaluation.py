@@ -96,6 +96,10 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
             patch_radius=patch_radius,
             top_k=int(evaluation["top_k"]),
+            length_bonus=float(evaluation.get("length_bonus", 0.03)),
+            field_progress_weight=float(evaluation.get("field_progress_weight", 0.75)),
+            field_regression_penalty=float(evaluation.get("field_regression_penalty", 1.5)),
+            inference_threads=int(evaluation.get("inference_threads", 1)),
             device=str(device),
             parallel_backend="sequential",
         ))

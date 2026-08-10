@@ -455,5 +455,7 @@ def train_policy(
         "test": policy_metrics(model, loaders["test"], device, desc=f"Test policy [{method}]"),
         "history": history,
     }
-    (run_dir / "metrics" / f"policy_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    metrics_dir = run_dir / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    (metrics_dir / f"policy_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return checkpoint_path, result
