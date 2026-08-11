@@ -31,19 +31,9 @@ class ReservationTable:
         self.terminal_holds: dict[XY, tuple[int, int]] = {}
         self.hold_by_agent: dict[int, tuple[int, XY]] = {}
 
-    def clone(self) -> "ReservationTable":
-        table = ReservationTable()
-        table.vertices = dict(self.vertices)
-        table.vertices_by_cell = {cell: dict(entries) for cell, entries in self.vertices_by_cell.items()}
-        table.edges = dict(self.edges)
-        table.by_agent = {agent: set(entries) for agent, entries in self.by_agent.items()}
-        table.terminal_holds = dict(self.terminal_holds)
-        table.hold_by_agent = dict(self.hold_by_agent)
-        return table
-
     def snapshot(self, agent: int) -> ReservationSnapshot:
         return ReservationSnapshot(
-            entries=tuple(sorted(self.by_agent.get(agent, ()))),
+            entries=tuple(self.by_agent.get(agent, ())),
             hold=self.hold_by_agent.get(agent),
         )
 

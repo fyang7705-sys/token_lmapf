@@ -638,10 +638,39 @@ class TokenLMAPFInference:
         self.pibt_failures += 1
         return False
 
-    def _stage_safe_wait(self, agent: int, observations: list[dict], transaction: PlanningTransaction) -> None:
-        active = self._pibt_active(agent, WAIT, observations)
-        if active is None or not transaction.stage_plan(agent, self.clock, active, "pibt_wait"):
-            raise RuntimeError("no safe PIBT action or terminal WAIT for local conflict")
+    def _stage_component_wait(
+        self,
+        root: int,
+        observations: list[dict],
+        transaction: PlanningTransaction,
+    ) -> bool:
+        """Atomically wait the local reservation dependency component.
+
+        This is the final fallback after local PIBT fails.  An existing plan
+        may enter the root's current cell, so waiting only the root is not
+        reservable.  Withdraw every plan that depends on a component member's
+        current cell, then commit one real WAIT for every member together.
+        """
+        marker = transaction.marker()
+        component: set[int] = set()
+        pending = [root]
+        while pending:
+            agent = pending.pop()
+            if agent in component:
+                continue
+            state = self.states[agent]
+            conflicts = transaction.table.hold_conflicts(agent, self.clock, state.position)
+            component.add(agent)
+            transaction.stage_unplanned(agent, self.clock, "component_wait")
+            pending.extend(conflict.other_agent for conflict in conflicts if conflict.other_agent not in component)
+
+        for agent in sorted(component):
+            active = self._pibt_active(agent, WAIT, observations)
+            if active is None or not transaction.stage_plan(agent, self.clock, active, "component_wait"):
+                transaction.rollback(marker)
+                return False
+        self.local_recovery_sizes.append(len(component))
+        return True
 
     def _commit_transaction(self, transaction: PlanningTransaction) -> None:
         for agent, active in transaction.plans.items():
@@ -668,7 +697,7 @@ class TokenLMAPFInference:
             else:
                 self.wait_commits += 1
                 self.fallbacks += 1
-        self.reservations = transaction.table
+        transaction.commit()
         self.transaction_commits += 1
 
     def act(self, observations, rewards=None, dones=None, info=None, skip_agents=None):
@@ -743,7 +772,8 @@ class TokenLMAPFInference:
                         if candidate.actions and candidate.actions[0] != WAIT
                     )
                     if not self._run_local_pibt(agent, preferred, observations, transaction):
-                        self._stage_safe_wait(agent, observations, transaction)
+                        if not self._stage_component_wait(agent, observations, transaction):
+                            raise RuntimeError("local conflict component has no collision-free WAIT transaction")
             self._commit_transaction(transaction)
 
         actions: list[int] = []

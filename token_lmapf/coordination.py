@@ -57,10 +57,10 @@ class _JournalEntry:
 
 
 class PlanningTransaction:
-    """One-tick reservation transaction with cheap branch markers and rollback."""
+    """In-place reservation transaction with per-agent journal rollback."""
 
     def __init__(self, reservations: ReservationTable):
-        self.table = reservations.clone()
+        self.table = reservations
         self.plans: dict[int, ActiveToken | None] = {}
         self.reasons: dict[int, str] = {}
         self._journal: list[_JournalEntry] = []
@@ -82,6 +82,11 @@ class PlanningTransaction:
 
     def stage_hold(self, agent: int, time: int, position: XY, reason: str) -> list[Conflict]:
         conflicts = self.table.hold_conflicts(agent, time, position)
+        existing_hold = self.table.terminal_holds.get(position)
+        if existing_hold is not None and existing_hold[1] != agent:
+            # force_hold temporarily replaces this cell-level index. Journal
+            # its owner as well so a branch rollback restores the exact table.
+            self._record(existing_hold[1])
         self._record(agent)
         self.table.force_hold(agent, time, position)
         self.plans[agent] = None
@@ -118,3 +123,6 @@ class PlanningTransaction:
                 self.reasons[entry.agent] = entry.reason
             else:
                 self.reasons.pop(entry.agent, None)
+
+    def commit(self) -> None:
+        self._journal.clear()
