@@ -3,13 +3,72 @@ from __future__ import annotations
 import csv
 import json
 import re
+import typing
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import torch
+import typing_extensions
 import yaml
 from tqdm.auto import tqdm
+
+
+def _online_view_rows(rows: list[dict]) -> list[dict]:
+    """Adapt native episode rows to the result schema expected by run_views."""
+    return [
+        {
+            "algorithm": row["controller"],
+            "env_grid_search": {
+                "num_agents": int(row["num_agents"]),
+                "map_name": row["map_name"],
+                "scenario_index": int(row["scenario_index"]),
+            },
+            "metrics": {
+                "avg_throughput": float(row["metrics"].get("avg_throughput", 0.0)),
+                "runtime": float(row["metrics"].get("runtime", 0.0)),
+            },
+        }
+        for row in rows
+    ]
+
+
+def _write_online_views(rows: list[dict], run_dir: Path) -> None:
+    """Plot online throughput and runtime scaling through pogema-toolbox."""
+    if not rows:
+        return
+    # pogema-toolbox 0.1.1 with Pydantic 1.9 cannot resolve the newer
+    # backported Literal used by MultiPlotView. The stdlib Literal is fully
+    # compatible with the unchanged run_views implementation.
+    typing_extensions.Literal = typing.Literal
+    from pogema_toolbox.evaluator import run_views
+
+    agent_counts = sorted({int(row["num_agents"]) for row in rows})
+    common = {
+        "type": "plot",
+        "name": "",
+        "remove_title": True,
+        "x": "num_agents",
+        "by": "algorithm",
+        "width": 3.5,
+        "height": 2.6,
+        "line_width": 2.0,
+        "markers": True,
+        "line_types": True,
+        "ticks": agent_counts,
+        "error_bar": ("ci", 95),
+        "legend_loc": "best",
+        "extension": "pdf",
+    }
+    views = {
+        "results_views": {
+            "online_throughput_by_agents": {**common, "y": "avg_throughput"},
+            # ``runtime`` is run_controller's online timing and excludes the
+            # separately recorded initialization/precompute timing.
+            "online_runtime_by_agents": {**common, "y": "runtime"},
+        }
+    }
+    run_views(_online_view_rows(rows), views, eval_dir=run_dir / "figures")
 
 def _native_jobs(config: dict):
     """Yield held-out benchmark scenarios using the same split rule as collection."""
@@ -195,6 +254,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(flat_rows)
+    _write_online_views(rows, run_dir)
     summary = _native_summary(rows, steps)
     (metrics_dir / "online_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if animation:

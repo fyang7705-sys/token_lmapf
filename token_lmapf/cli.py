@@ -13,7 +13,6 @@ import yaml
 
 from .evaluation import run_online_evaluation
 from .models import load_tokenizer
-from .reporting import write_report
 from .training import evaluate_tokenizer_checkpoint, policy_supervision_method, resolve_device, train_policy, train_tokenizer
 
 
@@ -142,8 +141,7 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps({"offline_recheck": results}, indent=2))
         if command in ("evaluate", "all"):
             online = run_online_evaluation(run_dir, config, device)
-            report = write_report(run_dir, config)
-            print(json.dumps({"online": online, "report": str(report)}, indent=2))
+            print(json.dumps({"online": online}, indent=2))
 
 
 if __name__ == "__main__":
