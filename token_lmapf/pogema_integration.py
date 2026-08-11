@@ -2,15 +2,17 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import time
 from typing import Literal
 
 import numpy as np
 import torch
 
 from .constants import ACTION_TO_DELTA, WAIT, apply_action
+from .coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
 from .geometry import distance_field, distance_patch_from_field, route_patch_from_successors, route_successor_field
 from .models import load_policy, load_tokenizer
-from .reservation import ReservationTable
+from .reservation import Conflict, ReservationTable
 
 try:
     from pogema_toolbox.algorithm_config import AlgoBase
@@ -27,11 +29,6 @@ if Extra is not None:
         policy_path: str
         patch_radius: int = 5
         top_k: int = 8
-        # A small length preference keeps the asynchronous benefit without
-        # letting a long, goal-regressing macro outrank a useful short one.
-        length_bonus: float = 0.03
-        field_progress_weight: float = 0.75
-        field_regression_penalty: float = 1.5
         inference_threads: int = 1
         static_safe_decode: bool = True
         device: str = "auto"
@@ -72,12 +69,9 @@ class TokenLMAPFInference:
         self.reset_states()
 
     def reset_states(self) -> None:
-        self.queues: list[list[int]] = []
-        self.positions: list[tuple[int, int]] = []
+        self.states: list[AgentExecutionState] = []
         self.origins: list[tuple[int, int]] = []
-        self.goals: list[tuple[int, int] | None] = []
         self.target_streams: list[list[tuple[int, int]]] = []
-        self.target_indices: list[int] = []
         self.reservations = ReservationTable()
         self.clock = 0
         self.decisions = 0
@@ -87,15 +81,27 @@ class TokenLMAPFInference:
         self.position_mismatches = 0
         self.goal_changes = 0
         self.static_rejections = 0
-        self.occupancy_rejections = 0
         self.reservation_rejections = 0
-        self.wait_rejections = 0
-        self.shielded_agents = 0
+        self.vertex_conflicts = 0
+        self.edge_conflicts = 0
+        self.pibt_resolutions = 0
+        self.pibt_agents = 0
+        self.pibt_failures = 0
+        self.transaction_commits = 0
+        self.transaction_rollbacks = 0
+        self.full_token_commits = 0
+        self.prefix_commits = 0
+        self.pibt_commits = 0
+        self.wait_commits = 0
+        self.local_recovery_sizes: list[int] = []
+        self.inference_batch_sizes: list[int] = []
         self.global_guidance_uses = 0
         self.global_distance_fields: dict[tuple[int, int], np.ndarray] = {}
         self.global_route_successors: dict[tuple[int, int], np.ndarray] = {}
         self.global_distance_field_cache_misses = 0
         self.global_guidance_precomputed = 0
+        self.guidance_precompute_runtime = 0.0
+        self.initialization_runtime = 0.0
         self.committed_field_progress: list[float] = []
         self.regressing_commitments = 0
         self.decoder_cache_hits = 0
@@ -105,7 +111,8 @@ class TokenLMAPFInference:
         self.history_feature_cache_reads = 0
         self.history_feature_cache_writes = 0
         self.histories: list[deque[dict]] = []
-        self.active_tokens: list[dict | None] = []
+        self.failure_log: list[dict] = []
+        self._prepared_for_first_act = False
 
     def after_reset(self) -> None:
         pass
@@ -113,14 +120,18 @@ class TokenLMAPFInference:
     def after_step(self, dones) -> None:
         pass
 
+    def prepare(self, observations: list[dict]) -> None:
+        """Initialize one episode before online runtime measurement starts."""
+        self.reset_states()
+        start = time.perf_counter()
+        self._initialize(observations)
+        self.initialization_runtime = time.perf_counter() - start
+        self._prepared_for_first_act = True
+
     def _initialize(self, observations: list[dict]) -> None:
-        self.queues = [[] for _ in observations]
         self.histories = [deque(maxlen=self.policy.config.history_length) for _ in observations]
-        self.active_tokens = [None for _ in observations]
-        self.goals = [None for _ in observations]
+        self.states = []
         self.target_streams = []
-        self.target_indices = []
-        self.positions = []
         self.origins = []
         for obs in observations:
             if {"global_xy", "global_target_xy"}.issubset(obs):
@@ -131,10 +142,9 @@ class TokenLMAPFInference:
                 position = tuple(int(v) for v in obs["global_xy"])
                 goal = tuple(int(v) for v in obs["global_target_xy"])
                 self.origins.append((0, 0))
-                self.positions.append(position)
+                self.states.append(AgentExecutionState(position, position, goal, self.clock))
                 stream = [tuple(int(v) for v in target) for target in obs.get("global_lifelong_targets_xy", [goal])]
                 self.target_streams.append(stream or [goal])
-                self.target_indices.append(0)
                 continue
             relative_goal = tuple(int(v) for v in obs["target_xy"])
             relative_position = tuple(int(v) for v in obs.get("xy", (0, 0)))
@@ -143,20 +153,23 @@ class TokenLMAPFInference:
                 first_goal = stream[0]
                 origin = (first_goal[0] - relative_goal[0], first_goal[1] - relative_goal[1])
                 self.origins.append(origin)
-                self.positions.append((origin[0] + relative_position[0], origin[1] + relative_position[1]))
+                position = (origin[0] + relative_position[0], origin[1] + relative_position[1])
+                self.states.append(AgentExecutionState(position, position, first_goal, self.clock))
                 self.target_streams.append(stream)
-                self.target_indices.append(0)
             else:
                 # POMAPF observations are agent-centered. A unique translated
                 # frame is sufficient when global coordinates are unavailable.
-                origin = (len(self.positions) * 10_000, 0)
+                origin = (len(self.states) * 10_000, 0)
                 self.origins.append(origin)
-                self.positions.append((origin[0] + relative_position[0], origin[1] + relative_position[1]))
+                position = (origin[0] + relative_position[0], origin[1] + relative_position[1])
+                goal = (origin[0] + relative_goal[0], origin[1] + relative_goal[1])
+                self.states.append(AgentExecutionState(position, position, goal, self.clock))
                 self.target_streams.append([])
-                self.target_indices.append(0)
-        # POGEMA exposes the complete static map and lifelong target streams.
-        # Build all goal-conditioned fields before the first decision, so a
-        # target switch never triggers a BFS in the control loop.
+        for agent, state in enumerate(self.states):
+            self.reservations.force_hold(agent, self.clock, state.position)
+        # Keep future-target guidance precomputed, but expose this as a
+        # separate initialization phase rather than charging it to online
+        # decision runtime.
         for obs in observations:
             if "global_obstacles" not in obs:
                 continue
@@ -168,6 +181,7 @@ class TokenLMAPFInference:
             break
 
     def _precompute_guidance(self, grid: np.ndarray, targets: set[tuple[int, int]]) -> None:
+        start = time.perf_counter()
         map_key = (tuple(int(value) for value in grid.shape), grid.tobytes())
         fields, successors = self._map_guidance_cache.setdefault(map_key, ({}, {}))
         self.global_distance_fields = fields
@@ -180,6 +194,7 @@ class TokenLMAPFInference:
             successors[goal] = route_successor_field(grid, field)
             self.global_distance_field_cache_misses += 1
             self.global_guidance_precomputed += 1
+        self.guidance_precompute_runtime += time.perf_counter() - start
 
     def _synchronize(self, agent: int, obs: dict) -> tuple[tuple[int, int], tuple[int, int]]:
         if {"global_xy", "global_target_xy"}.issubset(obs):
@@ -194,67 +209,33 @@ class TokenLMAPFInference:
         goal = (origin[0] + relative_goal[0], origin[1] + relative_goal[1])
         return position, goal
 
-    def _local_path(self, obstacles: np.ndarray, actions: list[int]) -> list[tuple[int, int]] | None:
+    def _absolute_path(self, obs: dict, start: tuple[int, int], actions: tuple[int, ...]) -> list[tuple[int, int]] | None:
+        """Expand a variable-length token and reject the first statically illegal atom."""
+        global_grid = np.asarray(obs["global_obstacles"]) if "global_obstacles" in obs else None
+        local_grid = np.asarray(obs["obstacles"])
         radius = self.cfg.patch_radius
-        relative = (0, 0)
-        path = [relative]
+        path = [start]
         for action in actions:
-            relative = apply_action(relative, action)
-            x, y = relative[0] + radius, relative[1] + radius
-            if not (0 <= x < obstacles.shape[0] and 0 <= y < obstacles.shape[1]) or int(obstacles[x, y]) != 0:
+            if action not in ACTION_TO_DELTA:
                 return None
-            path.append(relative)
+            destination = apply_action(path[-1], action)
+            delta = (destination[0] - path[-1][0], destination[1] - path[-1][1])
+            if abs(delta[0]) + abs(delta[1]) > 1:
+                return None
+            if global_grid is not None:
+                if not (
+                    0 <= destination[0] < global_grid.shape[0]
+                    and 0 <= destination[1] < global_grid.shape[1]
+                    and int(global_grid[destination]) == 0
+                ):
+                    return None
+            else:
+                x = destination[0] - start[0] + radius
+                y = destination[1] - start[1] + radius
+                if not (0 <= x < local_grid.shape[0] and 0 <= y < local_grid.shape[1] and int(local_grid[x, y]) == 0):
+                    return None
+            path.append(destination)
         return path
-
-    def _fallback(self, obs: dict, agent: int, blocked_positions: set[tuple[int, int]]) -> int:
-        obstacles = np.asarray(obs["obstacles"])
-        agents = np.asarray(obs["agents"])
-        radius = self.cfg.patch_radius
-        goal = tuple(int(target - current) for target, current in zip(obs["target_xy"], obs.get("xy", (0, 0))))
-        choices = []
-        for action, delta in ACTION_TO_DELTA.items():
-            x, y = radius + delta[0], radius + delta[1]
-            if int(obstacles[x, y]) == 0 and (action == WAIT or int(agents[x, y]) == 0):
-                destination = apply_action(self.positions[agent], action)
-                if action != WAIT and destination in blocked_positions:
-                    continue
-                path = [self.positions[agent], destination]
-                if self.reservations.conflict(agent, self.clock, path) is not None:
-                    continue
-                field = self.global_distance_fields.get(self.goals[agent]) if self.goals[agent] is not None else None
-                if field is not None and 0 <= destination[0] < field.shape[0] and 0 <= destination[1] < field.shape[1]:
-                    distance = int(field[destination])
-                else:
-                    distance = abs(goal[0] - delta[0]) + abs(goal[1] - delta[1])
-                choices.append((distance, action == WAIT, action))
-        return min(choices)[2] if choices else WAIT
-
-    def _shield_actions(self, actions: list[int]) -> tuple[list[int], set[int]]:
-        """Project the joint primitive action onto a vertex/swap-conflict-free set."""
-        projected = list(actions)
-        changed: set[int] = set()
-        for _ in range(len(actions) + 1):
-            destinations = [apply_action(position, action) for position, action in zip(self.positions, projected)]
-            conflicts: set[int] = set()
-            groups: dict[tuple[int, int], list[int]] = {}
-            for agent, destination in enumerate(destinations):
-                groups.setdefault(destination, []).append(agent)
-            for group in groups.values():
-                if len(group) > 1:
-                    conflicts.update(group)
-            for i in range(len(actions)):
-                for j in range(i + 1, len(actions)):
-                    if destinations[i] == self.positions[j] and destinations[j] == self.positions[i] and self.positions[i] != self.positions[j]:
-                        conflicts.update((i, j))
-            if not conflicts:
-                break
-            new_conflicts = {agent for agent in conflicts if projected[agent] != WAIT}
-            if not new_conflicts:
-                break
-            for agent in new_conflicts:
-                projected[agent] = WAIT
-                changed.add(agent)
-        return projected, changed
 
     def _guidance_channels(self, obs: dict, patch_shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
         """Follower route plus MAPF-GPT cost-to-go guidance, projected to local FOV."""
@@ -277,27 +258,38 @@ class TokenLMAPFInference:
         zeros = np.zeros(patch_shape, dtype=np.float32)
         return zeros, zeros
 
-    def _candidate_input(self, obs: dict, agent: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bytes]:
+    def _candidate_input(
+        self,
+        obs: dict,
+        agent: int,
+        reservations: ReservationTable,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bytes]:
         """Prepare one policy observation; policy/decode are batched later."""
         patch_np = np.asarray(obs["obstacles"], dtype=np.float32)
         agents_np = np.asarray(obs["agents"], dtype=np.float32).copy()
         radius = self.cfg.patch_radius
         agents_np[radius, radius] = 0.0
         reservation_channel = np.zeros_like(patch_np)
-        origin = self.positions[agent]
-        for (time, position), owner in self.reservations.vertices.items():
+        origin = self.states[agent].position
+        for (time, position), owner in reservations.vertices.items():
             if owner == agent or time <= self.clock:
                 continue
             x, y = position[0] - origin[0] + radius, position[1] - origin[1] + radius
             if 0 <= x < patch_np.shape[0] and 0 <= y < patch_np.shape[1]:
                 reservation_channel[x, y] = max(reservation_channel[x, y], 1.0 / (time - self.clock))
-        patch = torch.from_numpy(patch_np[None, None]).to(self.device)
-        dynamic = torch.from_numpy(np.stack([agents_np, reservation_channel])[None]).to(self.device)
+        for position, (_, owner) in reservations.terminal_holds.items():
+            if owner == agent:
+                continue
+            x, y = position[0] - origin[0] + radius, position[1] - origin[1] + radius
+            if 0 <= x < patch_np.shape[0] and 0 <= y < patch_np.shape[1]:
+                reservation_channel[x, y] = 1.0
+        patch = torch.from_numpy(patch_np[None, None])
+        dynamic = torch.from_numpy(np.stack([agents_np, reservation_channel])[None])
         route_np, distance_np = self._guidance_channels(obs, patch_np.shape)
-        route = torch.from_numpy(route_np[None, None]).to(self.device)
-        distance = torch.from_numpy(distance_np[None, None]).to(self.device)
+        route = torch.from_numpy(route_np[None, None])
+        distance = torch.from_numpy(distance_np[None, None])
         relative_goal = [float(target - current) for target, current in zip(obs["target_xy"], obs.get("xy", (0, 0)))]
-        goal = torch.tensor([[relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]]], device=self.device).clamp(-2, 2)
+        goal = torch.tensor([[relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]]]).clamp(-2, 2)
         return patch, goal, dynamic, route, distance, patch_np.tobytes()
 
     def _field_progress(self, agent: int, actions: list[int]) -> float:
@@ -306,11 +298,11 @@ class TokenLMAPFInference:
         This is deliberately only a ranking signal.  Dynamic occupancy and the
         reservation table still decide whether a candidate can be committed.
         """
-        goal = self.goals[agent]
-        if goal is None or goal not in self.global_distance_fields:
+        goal = self.states[agent].goal
+        if goal not in self.global_distance_fields:
             return 0.0
         field = self.global_distance_fields[goal]
-        start = self.positions[agent]
+        start = self.states[agent].position
         end = start
         for action in actions:
             end = apply_action(end, action)
@@ -348,44 +340,57 @@ class TokenLMAPFInference:
                 mask[row, slot] = False
         return features, codes, metadata, mask
 
-    def _finalize_active_token(self, agent: int, discard: bool = False) -> None:
-        active = self.active_tokens[agent]
+    def _finalize_active_token(
+        self,
+        agent: int,
+        active: ActiveToken | None = None,
+        discard: bool = False,
+        status: str = "completed",
+    ) -> None:
+        state = self.states[agent]
+        active = active if active is not None else state.active
         if active is None:
             return
-        if not discard:
-            planned = max(1, int(active["planned_length"]))
-            executed = int(active["executed_length"])
-            status = active["status"]
-            # planned progress is available immediately at commitment time;
-            # it is a stable proxy when a shield interrupts the macro early.
+        if (
+            not discard
+            and active.source != "pibt"
+            and active.feature is not None
+            and (active.cursor > 0 or status == "completed")
+        ):
+            planned = max(1, len(active.actions))
+            executed = active.cursor
             metadata = torch.tensor(
                 [
                     planned / max(1, self.tokenizer.config.max_len),
                     executed / max(1, self.tokenizer.config.max_len),
-                    float(active["progress"]) / max(1, self.tokenizer.config.max_len),
+                    active.progress / max(1, self.tokenizer.config.max_len),
                     float(status == "completed"),
                     float(status == "interrupted"),
-                    float(status in {"fallback", "shielded"}),
+                    float(active.source != "policy" or status == "pushed"),
                 ],
                 device=self.device,
             )
             self.histories[agent].append(
-                {"feature": active["feature"], "code": active["code"], "metadata": metadata}
+                {"feature": active.feature, "code": active.code, "metadata": metadata}
             )
             self.history_feature_cache_writes += 1
-        self.active_tokens[agent] = None
+        if state.active is active:
+            state.active = None
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def _candidates_batch(
-        self, observations: list[dict], agents: list[int]
-    ) -> tuple[dict[int, list[tuple[int, list[int]]]], dict[int, torch.Tensor]]:
+        self,
+        observations: list[dict],
+        agents: list[int],
+        reservations: ReservationTable,
+    ) -> tuple[dict[int, list[CandidateToken]], dict[int, torch.Tensor]]:
         """Score/decode all newly idle agents in one inference batch."""
-        prepared = [self._candidate_input(observations[agent], agent) for agent in agents]
-        patches = torch.cat([item[0] for item in prepared], dim=0)
-        goals = torch.cat([item[1] for item in prepared], dim=0)
-        dynamics = torch.cat([item[2] for item in prepared], dim=0)
-        routes = torch.cat([item[3] for item in prepared], dim=0)
-        distances = torch.cat([item[4] for item in prepared], dim=0)
+        prepared = [self._candidate_input(observations[agent], agent, reservations) for agent in agents]
+        patches = torch.cat([item[0] for item in prepared], dim=0).to(self.device)
+        goals = torch.cat([item[1] for item in prepared], dim=0).to(self.device)
+        dynamics = torch.cat([item[2] for item in prepared], dim=0).to(self.device)
+        routes = torch.cat([item[3] for item in prepared], dim=0).to(self.device)
+        distances = torch.cat([item[4] for item in prepared], dim=0).to(self.device)
         history_features, history_codes, history_metadata, history_mask = self._history_batch(agents)
         logits, summaries = self.policy.forward_with_cached_history(
             patches,
@@ -402,10 +407,12 @@ class TokenLMAPFInference:
         log_probs = torch.log_softmax(logits, dim=-1)
         count = min(self.cfg.top_k, logits.shape[-1])
         top_codes = logits.topk(count, dim=-1).indices
+        code_rows = top_codes.cpu().tolist()
+        score_rows = log_probs.gather(1, top_codes).cpu().tolist()
         decoded: list[list[int] | None] = [None] * (len(agents) * count)
         misses: list[int] = []
         for row, (_, _, _, _, _, patch_key) in enumerate(prepared):
-            for rank, code in enumerate(top_codes[row].tolist()):
+            for rank, code in enumerate(code_rows[row]):
                 index = row * count + rank
                 cached = self._decoded_token_cache.get((patch_key, int(code)))
                 if cached is None:
@@ -428,131 +435,326 @@ class TokenLMAPFInference:
                 cached_actions = list(actions)
                 self._decoded_token_cache[(patch_key, code)] = cached_actions
                 decoded[index] = cached_actions
-        output: dict[int, list[tuple[int, list[int]]]] = {}
+        output: dict[int, list[CandidateToken]] = {}
         for row, agent in enumerate(agents):
-            candidates = []
-            for rank, code in enumerate(top_codes[row].tolist()):
+            candidates: list[CandidateToken] = []
+            for rank, code in enumerate(code_rows[row]):
                 actions = decoded[row * count + rank]
-                assert actions is not None
-                progress = self._field_progress(agent, actions)
-                score = (
-                    float(log_probs[row, code])
-                    + self.cfg.length_bonus * max(len(actions) - 1, 0)
-                    + self.cfg.field_progress_weight * max(progress, 0.0)
-                    + self.cfg.field_regression_penalty * min(progress, 0.0)
-                )
-                candidates.append((score, int(code), actions))
-            candidates.sort(reverse=True, key=lambda item: item[0])
-            output[agent] = [(code, actions) for _, code, actions in candidates]
+                if actions is None:
+                    continue
+                candidates.append(CandidateToken(int(code), tuple(actions), float(score_rows[row][rank])))
+            output[agent] = candidates
         return output, {agent: summaries[row].detach() for row, agent in enumerate(agents)}
 
+    def _priority(self, agent: int) -> tuple[int, int]:
+        return self.clock - self.states[agent].task_start_time, -agent
+
+    def _record_conflicts(self, conflicts: list[Conflict]) -> None:
+        self.reservation_rejections += int(bool(conflicts))
+        self.vertex_conflicts += sum(conflict.kind == "vertex" for conflict in conflicts)
+        self.edge_conflicts += sum(conflict.kind == "edge_swap" for conflict in conflicts)
+
+    def _ensure_candidates(
+        self,
+        observations: list[dict],
+        agents: list[int],
+        transaction: PlanningTransaction,
+        candidate_cache: dict[int, list[CandidateToken]],
+        summary_cache: dict[int, torch.Tensor],
+    ) -> None:
+        pending = sorted({agent for agent in agents if agent not in candidate_cache})
+        if not pending:
+            return
+        candidates, summaries = self._candidates_batch(observations, pending, transaction.table)
+        candidate_cache.update(candidates)
+        summary_cache.update(summaries)
+        self.decisions += len(pending)
+        self.inference_batch_sizes.append(len(pending))
+
+    def _active_from_candidate(
+        self,
+        agent: int,
+        candidate: CandidateToken,
+        path: list[tuple[int, int]],
+        feature: torch.Tensor | None,
+    ) -> ActiveToken:
+        actions = list(candidate.actions)
+        return ActiveToken(
+            code=candidate.code,
+            actions=candidate.actions,
+            path=tuple(path),
+            feature=feature,
+            score=candidate.score,
+            source=candidate.source,
+            progress=self._field_progress(agent, actions),
+        )
+
+    def _safe_prefixes(
+        self,
+        agent: int,
+        observations: list[dict],
+        transaction: PlanningTransaction,
+        candidates: list[CandidateToken],
+    ) -> list[CandidateToken]:
+        prefixes: dict[tuple[int, ...], CandidateToken] = {}
+        start = self.states[agent].position
+        for rank, candidate in enumerate(candidates):
+            actions = candidate.actions
+            safe_length = 0
+            for length in range(1, len(actions) + 1):
+                path = self._absolute_path(observations[agent], start, actions[:length])
+                if path is None or transaction.table.conflicts(agent, self.clock, path, hold_end=False):
+                    break
+                safe_length = length
+            for length in range(1, safe_length + 1):
+                prefix = actions[:length]
+                score = candidate.score - rank * 1e-9
+                item = CandidateToken(self.policy.config.codebook_size, prefix, score, "prefix")
+                previous = prefixes.get(prefix)
+                if previous is None or item.score > previous.score:
+                    prefixes[prefix] = item
+
+        def ranking(item: CandidateToken) -> tuple[int, float, float]:
+            return len(item.actions), self._field_progress(agent, list(item.actions)), item.score
+
+        return sorted(prefixes.values(), key=ranking, reverse=True)
+
+    def _commit_root_token(
+        self,
+        agent: int,
+        observations: list[dict],
+        transaction: PlanningTransaction,
+        candidates: list[CandidateToken],
+        feature: torch.Tensor,
+    ) -> bool:
+        """Commit an unblocked Token, then its longest reservable prefix.
+
+        Token candidates never displace other robots.  A conflict is carried
+        by the prefix until it reaches the next atomic action, where the local
+        PIBT resolver takes over.
+        """
+        usable = [
+            candidate
+            for candidate in candidates
+            if candidate.actions and not all(action == WAIT for action in candidate.actions)
+        ]
+        for candidate in usable:
+            path = self._absolute_path(observations[agent], self.states[agent].position, candidate.actions)
+            if path is None:
+                self.static_rejections += 1
+                continue
+            conflicts = transaction.table.conflicts(agent, self.clock, path)
+            self._record_conflicts(conflicts)
+            if not conflicts:
+                active = self._active_from_candidate(agent, candidate, path, feature)
+                if transaction.stage_plan(agent, self.clock, active, transaction.reasons.get(agent, "planned")):
+                    return True
+
+        for candidate in self._safe_prefixes(agent, observations, transaction, usable):
+            path = self._absolute_path(observations[agent], self.states[agent].position, candidate.actions)
+            assert path is not None
+            active = self._active_from_candidate(agent, candidate, path, feature)
+            if transaction.stage_plan(agent, self.clock, active, transaction.reasons.get(agent, "planned")):
+                return True
+        return False
+
+    def _pibt_actions(self, agent: int, preferred: tuple[int, ...] = ()) -> list[int]:
+        ordered = list(dict.fromkeys(
+            action for action in preferred if action in ACTION_TO_DELTA and action != WAIT
+        ))
+        moves = [action for action in ACTION_TO_DELTA if action != WAIT and action not in ordered]
+        moves.sort(key=lambda action: (-self._field_progress(agent, [action]), action))
+        return ordered + moves + [WAIT]
+
+    def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
+        candidate = CandidateToken(
+            self.policy.config.codebook_size,
+            (action,),
+            float(self._field_progress(agent, [action])),
+            "wait" if action == WAIT else "pibt",
+        )
+        path = self._absolute_path(observations[agent], self.states[agent].position, candidate.actions)
+        if path is None:
+            self.static_rejections += 1
+            return None
+        return self._active_from_candidate(agent, candidate, path, None)
+
+    def _run_local_pibt(
+        self,
+        root: int,
+        preferred: tuple[int, ...],
+        observations: list[dict],
+        transaction: PlanningTransaction,
+    ) -> bool:
+        """Resolve one atomic local conflict component with PIBT-style inheritance."""
+        marker = transaction.marker()
+        root_priority = self._priority(root)
+        participants: set[int] = set()
+        assigned: set[int] = set()
+        visiting: set[int] = set()
+
+        def restore(choice_marker: int, old_participants: set[int], old_assigned: set[int]) -> None:
+            transaction.rollback(choice_marker)
+            participants.clear()
+            participants.update(old_participants)
+            assigned.clear()
+            assigned.update(old_assigned)
+
+        def assign(agent: int, choices: tuple[int, ...] = ()) -> bool:
+            if agent in assigned:
+                return True
+            if agent in visiting:
+                return False
+            visiting.add(agent)
+            if agent not in participants:
+                participants.add(agent)
+                transaction.stage_unplanned(agent, self.clock, "pibt")
+            for action in self._pibt_actions(agent, choices):
+                choice_marker = transaction.marker()
+                old_participants, old_assigned = set(participants), set(assigned)
+                active = self._pibt_active(agent, action, observations)
+                if active is None:
+                    continue
+                conflicts = transaction.table.conflicts(agent, self.clock, list(active.path))
+                owners = {conflict.other_agent for conflict in conflicts}
+                if any(owner in visiting or self._priority(owner) >= root_priority for owner in owners):
+                    continue
+                if all(assign(owner) for owner in sorted(owners, key=self._priority, reverse=True)):
+                    conflicts = transaction.table.conflicts(agent, self.clock, list(active.path))
+                    if not conflicts and transaction.stage_plan(agent, self.clock, active, "pibt"):
+                        assigned.add(agent)
+                        visiting.remove(agent)
+                        return True
+                restore(choice_marker, old_participants, old_assigned)
+            visiting.remove(agent)
+            return False
+
+        if assign(root, preferred):
+            self.pibt_resolutions += 1
+            self.pibt_agents += len(participants)
+            self.local_recovery_sizes.append(len(participants))
+            return True
+        transaction.rollback(marker)
+        self.pibt_failures += 1
+        return False
+
+    def _stage_safe_wait(self, agent: int, observations: list[dict], transaction: PlanningTransaction) -> None:
+        active = self._pibt_active(agent, WAIT, observations)
+        if active is None or not transaction.stage_plan(agent, self.clock, active, "pibt_wait"):
+            raise RuntimeError("no safe PIBT action or terminal WAIT for local conflict")
+
+    def _commit_transaction(self, transaction: PlanningTransaction) -> None:
+        for agent, active in transaction.plans.items():
+            state = self.states[agent]
+            previous = state.active
+            reason = transaction.reasons.get(agent, "planned")
+            if previous is not None and previous is not active:
+                self._finalize_active_token(agent, previous, status="interrupted")
+                self.interruptions += 1
+            state.active = active
+            if active is None:
+                continue
+            self.committed_lengths.append(len(active.actions))
+            self.committed_field_progress.append(active.progress)
+            self.regressing_commitments += int(active.progress < 0)
+            if active.source == "policy":
+                self.full_token_commits += 1
+            elif active.source == "prefix":
+                self.prefix_commits += 1
+                self.fallbacks += 1
+            elif active.source == "pibt":
+                self.pibt_commits += 1
+                self.fallbacks += 1
+            else:
+                self.wait_commits += 1
+                self.fallbacks += 1
+        self.reservations = transaction.table
+        self.transaction_commits += 1
+
     def act(self, observations, rewards=None, dones=None, info=None, skip_agents=None):
-        if not self.queues or observations[0].get("after_reset", False):
-            self.reset_states()
-            self._initialize(observations)
+        reset_observation = bool(observations[0].get("after_reset", False))
+        if not self.states or (reset_observation and not self._prepared_for_first_act):
+            self.prepare(observations)
+        self._prepared_for_first_act = False
+
         self.reservations.clear_before(self.clock + 1)
+        events: dict[int, str] = {}
         for agent, obs in enumerate(observations):
-            predicted_position = self.positions[agent]
+            state = self.states[agent]
             actual_position, observed_goal = self._synchronize(agent, obs)
-            self.positions[agent] = actual_position
-            if actual_position != predicted_position:
+            mismatch = actual_position != state.planned_position
+            reward = 0.0 if rewards is None else float(rewards[agent])
+            new_task = observed_goal != state.goal or reward > 0
+            state.position = actual_position
+            state.planned_position = actual_position
+
+            if mismatch:
                 self.position_mismatches += 1
-            if self.goals[agent] is not None and observed_goal != self.goals[agent]:
+                self._finalize_active_token(agent, discard=True)
+                events[agent] = "position_mismatch"
+            if new_task:
                 self.goal_changes += 1
-                # Route/distance features are goal-conditioned. Old token
-                # history is deliberately not reused across lifelong targets.
+                state.goal = observed_goal
+                state.task_start_time = self.clock
                 self.histories[agent].clear()
                 self._finalize_active_token(agent, discard=True)
-            if self.queues[agent] and (observed_goal != self.goals[agent] or actual_position != predicted_position):
-                self.queues[agent].clear()
-                self.reservations.release(agent, self.clock + 1)
-                self.interruptions += 1
-                if self.active_tokens[agent] is not None:
-                    self.active_tokens[agent]["status"] = "interrupted"
-            self.goals[agent] = observed_goal
-        # A token that consumed its final primitive action on the previous
-        # environment step becomes history before the next policy query.
-        for agent in range(len(observations)):
-            if self.active_tokens[agent] is not None and not self.queues[agent]:
-                self._finalize_active_token(agent)
-        # An unplanned agent may stay put, so it blocks every future point of
-        # a candidate macro.  Once an agent has committed to leave on this
-        # tick, its current cell can be followed into; reservations then check
-        # the actual space-time path.  This permits safe convoy movement in
-        # corridors instead of conservatively serialising every agent.
-        blocked_positions = set(self.positions)
-        idle_agents = [agent for agent in range(len(observations)) if not self.queues[agent]]
-        candidate_sets, summaries = self._candidates_batch(observations, idle_agents) if idle_agents else ({}, {})
-        for agent in idle_agents:
-            obs = observations[agent]
-            self.decisions += 1
-            chosen: list[int] | None = None
-            chosen_code: int | None = None
-            status = "completed"
-            for code, actions in candidate_sets[agent]:
-                if not actions or all(action == WAIT for action in actions):
-                    self.wait_rejections += 1
+                events[agent] = "goal_change"
+            else:
+                state.goal = observed_goal
+
+            active = state.active
+            if active is not None and active.finished:
+                self._finalize_active_token(agent, status="completed")
+                events.setdefault(agent, "completed")
+                active = None
+            if active is not None:
+                action = active.next_action
+                if action is None or self._absolute_path(obs, state.position, (action,)) is None:
+                    self._finalize_active_token(agent, status="interrupted")
+                    self.interruptions += 1
+                    events[agent] = "invalid_action"
+            if state.active is None:
+                events.setdefault(agent, "idle")
+
+        if events:
+            transaction = PlanningTransaction(self.reservations)
+            roots = set(events)
+            for agent in roots:
+                state = self.states[agent]
+                transaction.stage_hold(agent, self.clock, state.position, events[agent])
+
+            candidate_cache: dict[int, list[CandidateToken]] = {}
+            summary_cache: dict[int, torch.Tensor] = {}
+            self._ensure_candidates(observations, list(roots), transaction, candidate_cache, summary_cache)
+            for agent in sorted(roots, key=self._priority, reverse=True):
+                if transaction.plans.get(agent) is not None:
                     continue
-                relative_path = self._local_path(np.asarray(obs["obstacles"]), actions)
-                if relative_path is None:
-                    self.static_rejections += 1
-                    continue
-                path = [(self.positions[agent][0] + p[0], self.positions[agent][1] + p[1]) for p in relative_path]
-                if any(p in blocked_positions - {self.positions[agent]} for p in path[1:]):
-                    self.occupancy_rejections += 1
-                    continue
-                if self.reservations.conflict(agent, self.clock, path) is None:
-                    chosen = actions
-                    chosen_code = code
-                    break
-                self.reservation_rejections += 1
-            if chosen is None:
-                self.fallbacks += 1
-                chosen = [self._fallback(obs, agent, blocked_positions)]
-                chosen_code = self.policy.config.codebook_size
-                status = "fallback"
-            path = [self.positions[agent]]
-            for action in chosen:
-                path.append(apply_action(path[-1], action))
-            if self.reservations.commit(agent, self.clock, path) is not None:
-                chosen = [WAIT]
-                chosen_code = self.policy.config.codebook_size
-                status = "fallback"
-                path = [self.positions[agent], self.positions[agent]]
-                self.reservations.commit(agent, self.clock, path)
-            self.queues[agent] = list(chosen)
-            assert chosen_code is not None
-            self.active_tokens[agent] = {
-                "code": int(chosen_code),
-                "feature": summaries[agent],
-                "planned_length": len(chosen),
-                "executed_length": 0,
-                "progress": self._field_progress(agent, chosen),
-                "status": status,
-            }
-            if chosen[0] != WAIT:
-                blocked_positions.discard(self.positions[agent])
-            self.committed_lengths.append(len(chosen))
-            progress = self._field_progress(agent, chosen)
-            self.committed_field_progress.append(progress)
-            self.regressing_commitments += int(progress < 0)
-        actions = [queue.pop(0) for queue in self.queues]
-        actions, shielded = self._shield_actions(actions)
-        self.shielded_agents += len(shielded)
-        for agent in shielded:
-            if self.queues[agent]:
-                self.interruptions += 1
-            self.queues[agent].clear()
-            if self.active_tokens[agent] is not None:
-                self.active_tokens[agent]["status"] = "shielded"
-            self.reservations.release(agent, self.clock + 1)
-            path = [self.positions[agent], apply_action(self.positions[agent], actions[agent])]
-            self.reservations.commit(agent, self.clock, path)
-        for agent in range(len(actions)):
-            active = self.active_tokens[agent]
-            if active is not None and agent not in shielded:
-                active["executed_length"] += 1
-        self.positions = [apply_action(position, action) for position, action in zip(self.positions, actions)]
+                candidates = candidate_cache[agent]
+                if not self._commit_root_token(
+                    agent,
+                    observations,
+                    transaction,
+                    candidates,
+                    summary_cache[agent],
+                ):
+                    preferred = tuple(
+                        candidate.actions[0]
+                        for candidate in candidates
+                        if candidate.actions and candidate.actions[0] != WAIT
+                    )
+                    if not self._run_local_pibt(agent, preferred, observations, transaction):
+                        self._stage_safe_wait(agent, observations, transaction)
+            self._commit_transaction(transaction)
+
+        actions: list[int] = []
+        for state in self.states:
+            active = state.active
+            if active is None or active.next_action is None:
+                raise RuntimeError("transaction committed without a next atomic action")
+            action = active.next_action
+            actions.append(action)
+            state.planned_position = apply_action(state.position, action)
+            active.cursor += 1
         self.clock += 1
         return actions
 
@@ -565,12 +767,25 @@ class TokenLMAPFInference:
             "token_position_mismatches": float(self.position_mismatches),
             "token_goal_changes": float(self.goal_changes),
             "token_static_rejections": float(self.static_rejections),
-            "token_occupancy_rejections": float(self.occupancy_rejections),
             "token_reservation_rejections": float(self.reservation_rejections),
-            "token_wait_rejections": float(self.wait_rejections),
-            "token_shielded_agents": float(self.shielded_agents),
+            "token_vertex_conflicts": float(self.vertex_conflicts),
+            "token_edge_conflicts": float(self.edge_conflicts),
+            "token_pibt_resolutions": float(self.pibt_resolutions),
+            "token_pibt_agents": float(self.pibt_agents),
+            "token_pibt_failures": float(self.pibt_failures),
+            "token_transaction_commits": float(self.transaction_commits),
+            "token_transaction_rollbacks": float(self.transaction_rollbacks),
+            "token_full_commits": float(self.full_token_commits),
+            "token_prefix_commits": float(self.prefix_commits),
+            "token_pibt_commits": float(self.pibt_commits),
+            "token_wait_commits": float(self.wait_commits),
+            "token_mean_local_recovery_size": float(np.mean(self.local_recovery_sizes)) if self.local_recovery_sizes else 0.0,
+            "token_inference_batches": float(len(self.inference_batch_sizes)),
+            "token_mean_inference_batch_size": float(np.mean(self.inference_batch_sizes)) if self.inference_batch_sizes else 0.0,
             "token_global_guidance_uses": float(self.global_guidance_uses),
             "token_guidance_precomputed": float(self.global_guidance_precomputed),
+            "token_initialization_runtime": self.initialization_runtime,
+            "token_guidance_precompute_runtime": self.guidance_precompute_runtime,
             "token_distance_field_cache_misses": float(self.global_distance_field_cache_misses),
             "token_mean_committed_field_progress": float(np.mean(self.committed_field_progress)) if self.committed_field_progress else 0.0,
             "token_regressing_commitments": float(self.regressing_commitments),

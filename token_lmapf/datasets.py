@@ -208,7 +208,7 @@ class TokenPolicyDataset(Dataset):
                 end_dy -= step_y
             progress = (abs(dx) + abs(dy) - abs(end_dx) - abs(end_dy)) / max(1, self.segments.max_len)
             # planned length, executed length, goal progress, completed,
-            # interrupted, fallback-or-shield. Expert Event records complete.
+            # interrupted, fallback-or-pushed. Expert Event records complete.
             metadata[index] = (length / self.segments.max_len, length / self.segments.max_len, progress, 1.0, 0.0, 0.0)
 
         history = np.full((len(self.segments), self.history_length), -1, dtype=np.int64)

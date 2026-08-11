@@ -110,7 +110,12 @@ def main(argv: list[str] | None = None) -> None:
 
     for command in commands:
         if command == "doctor":
-            print(json.dumps({"device": str(device), "cuda": torch.cuda.is_available(), "run_dir": str(run_dir)}, indent=2))
+            print(json.dumps({
+                "device": str(device),
+                "inference_device": str(config.get("evaluation", {}).get("inference_device", device)),
+                "cuda": torch.cuda.is_available(),
+                "run_dir": str(run_dir),
+            }, indent=2))
             continue
         if command in ("generate", "all"):
             print(json.dumps({"data": generate(config, run_dir)}, indent=2))

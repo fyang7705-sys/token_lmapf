@@ -24,7 +24,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--top-k", type=int, default=10)
-    parser.add_argument("--length-bonus", type=float, default=0.15)
     args = parser.parse_args(argv)
     experiment_config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     args.benchmark_root, args.experiment = pogema_paths(experiment_config, args.experiment_name)
@@ -65,7 +64,6 @@ def main(argv: list[str] | None = None) -> None:
             policy_path=str(args.models_run / "models" / f"policy_{method}.pt"),
             patch_radius=5,
             top_k=args.top_k,
-            length_bonus=args.length_bonus,
             device=args.device,
             parallel_backend="sequential",
         ))

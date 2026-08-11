@@ -42,6 +42,9 @@ def _native_summary(rows: list[dict], requested_steps: int) -> dict:
     for controller, group in grouped.items():
         throughputs = [float(row["metrics"].get("avg_throughput", 0.0)) for row in group]
         runtimes = [float(row["metrics"].get("runtime", 0.0)) for row in group]
+        initialization_runtimes = [
+            float(row["metrics"].get("controller_initialization_runtime", 0.0)) for row in group
+        ]
         token_decisions = [float(row["metrics"].get("token_decisions", 0.0)) for row in group]
         def metric_mean(key: str) -> float:
             return float(np.mean([float(row["metrics"].get(key, 0.0)) for row in group])) if group else 0.0
@@ -54,11 +57,16 @@ def _native_summary(rows: list[dict], requested_steps: int) -> dict:
             "throughput_std": float(np.std(throughputs)) if throughputs else 0.0,
             "runtime": float(np.mean(runtimes)) if runtimes else 0.0,
             "runtime_std": float(np.std(runtimes)) if runtimes else 0.0,
+            "initialization_runtime": (
+                float(np.mean(initialization_runtimes)) if initialization_runtimes else 0.0
+            ),
+            "guidance_precompute_runtime": metric_mean("token_guidance_precompute_runtime"),
             "decision_reduction": float(np.mean(decision_reductions)) if decision_reductions else 0.0,
             "fallback_rate": metric_mean("token_fallback_rate"),
             "mean_committed_length": metric_mean("token_avg_length"),
             "interruptions": metric_mean("token_interruptions"),
-            "safety_interventions": metric_mean("token_shielded_agents"),
+            "pibt_resolutions": metric_mean("token_pibt_resolutions"),
+            "transaction_rollbacks": metric_mean("token_transaction_rollbacks"),
             "episodes": len(group),
             "backend": "pogema-benchmark-native",
         }
@@ -96,11 +104,8 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
             patch_radius=patch_radius,
             top_k=int(evaluation["top_k"]),
-            length_bonus=float(evaluation.get("length_bonus", 0.03)),
-            field_progress_weight=float(evaluation.get("field_progress_weight", 0.75)),
-            field_regression_penalty=float(evaluation.get("field_regression_penalty", 1.5)),
             inference_threads=int(evaluation.get("inference_threads", 1)),
-            device=str(device),
+            device=str(evaluation.get("inference_device", device)),
             parallel_backend="sequential",
         ))
 
@@ -169,12 +174,19 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             "num_agents": row["num_agents"],
             "throughput": float(row["metrics"].get("avg_throughput", 0.0)),
             "runtime": float(row["metrics"].get("runtime", 0.0)),
+            "initialization_runtime": float(
+                row["metrics"].get("controller_initialization_runtime", 0.0)
+            ),
+            "guidance_precompute_runtime": float(
+                row["metrics"].get("token_guidance_precompute_runtime", 0.0)
+            ),
             "decisions_per_agent_step": float(row["metrics"].get("token_decisions", 0.0)) / max(steps * row["num_agents"], 1),
             "decision_reduction": 1.0 - float(row["metrics"].get("token_decisions", 0.0)) / max(steps * row["num_agents"], 1),
             "fallback_rate": float(row["metrics"].get("token_fallback_rate", 0.0)),
             "mean_committed_length": float(row["metrics"].get("token_avg_length", 0.0)),
             "interruptions": float(row["metrics"].get("token_interruptions", 0.0)),
-            "safety_interventions": float(row["metrics"].get("token_shielded_agents", 0.0)),
+            "pibt_resolutions": float(row["metrics"].get("token_pibt_resolutions", 0.0)),
+            "transaction_rollbacks": float(row["metrics"].get("token_transaction_rollbacks", 0.0)),
         }
         for row in rows
     ]
