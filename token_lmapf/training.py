@@ -23,6 +23,7 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.benchmark = True
     torch.use_deterministic_algorithms(False)
 
 
@@ -32,20 +33,61 @@ def resolve_device(name: str) -> torch.device:
     return torch.device(name)
 
 
-def _loader(dataset, batch_size: int, shuffle: bool, seed: int) -> DataLoader:
+def _loader(
+    dataset,
+    batch_size: int,
+    device: torch.device,
+    seed: int,
+    *,
+    shuffle: bool = False,
+    sampler=None,
+    num_workers: int = 0,
+    persistent: bool = False,
+) -> DataLoader:
     generator = torch.Generator().manual_seed(seed)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, generator=generator, num_workers=0)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle if sampler is None else False,
+        sampler=sampler,
+        generator=generator,
+        num_workers=num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=persistent and num_workers > 0,
+    )
 
 
-def _balanced_segment_loader(dataset: SegmentDataset, batch_size: int, seed: int) -> DataLoader:
-    counts = Counter(dataset.action_key(index) for index in range(len(dataset)))
-    length_counts = Counter(int(length) for length in dataset.lengths)
-    weights = torch.empty(len(dataset), dtype=torch.double)
-    for index, length in enumerate(dataset.lengths):
-        weights[index] = 1.0 / math.sqrt(counts[dataset.action_key(index)] * length_counts[int(length)])
+def _segment_training_loader(
+    dataset: SegmentDataset,
+    batch_size: int,
+    device: torch.device,
+    seed: int,
+    uniform_length_mix: float | None = None,
+    num_workers: int = 0,
+) -> DataLoader:
+    if uniform_length_mix is None:
+        counts = Counter(dataset.action_key(index) for index in range(len(dataset)))
+        length_counts = Counter(int(length) for length in dataset.lengths)
+        weights = torch.tensor(
+            [
+                1.0 / math.sqrt(counts[dataset.action_key(index)] * length_counts[int(length)])
+                for index, length in enumerate(dataset.lengths)
+            ],
+            dtype=torch.double,
+        )
+    else:
+        weights = _prefix_sampling_weights(dataset.iter_sampling_records(), uniform_length_mix)
     generator = torch.Generator().manual_seed(seed)
     sampler = WeightedRandomSampler(weights, num_samples=len(dataset), replacement=True, generator=generator)
-    return DataLoader(dataset, batch_size=batch_size, sampler=sampler, num_workers=0)
+    return _loader(
+        dataset,
+        batch_size,
+        device,
+        seed,
+        sampler=sampler,
+        num_workers=num_workers,
+        persistent=True,
+    )
 
 
 def _prefix_sampling_weights(records: list[dict], uniform_length_mix: float) -> torch.Tensor:
@@ -78,18 +120,45 @@ def _prefix_sampling_weights(records: list[dict], uniform_length_mix: float) -> 
     )
 
 
-def _prefix_balanced_segment_loader(dataset: SegmentDataset, batch_size: int, seed: int, uniform_length_mix: float) -> DataLoader:
-    weights = _prefix_sampling_weights(dataset.iter_sampling_records(), uniform_length_mix)
-    generator = torch.Generator().manual_seed(seed)
-    sampler = WeightedRandomSampler(weights, num_samples=len(dataset), replacement=True, generator=generator)
-    return DataLoader(dataset, batch_size=batch_size, sampler=sampler, num_workers=0)
+def _early_stopping_settings(train_cfg: dict) -> tuple[float | None, int, float]:
+    """Read validation-loss stopping settings shared by tokenizer and policy."""
+    target_raw = train_cfg.get("target_val_loss")
+    target = None if target_raw is None else float(target_raw)
+    patience = int(train_cfg.get("early_stopping_patience", 0))
+    min_delta = float(train_cfg.get("early_stopping_min_delta", 0.0))
+    if target is not None and target < 0:
+        raise ValueError("target_val_loss must be non-negative or null")
+    if patience < 0:
+        raise ValueError("early_stopping_patience must be non-negative")
+    if min_delta < 0:
+        raise ValueError("early_stopping_min_delta must be non-negative")
+    return target, patience, min_delta
+
+
+def _update_early_stopping(
+    value: float,
+    best_value: float,
+    stale_epochs: int,
+    min_delta: float,
+) -> tuple[float, int]:
+    """Reset the patience counter only for a meaningful validation improvement."""
+    if value < best_value - min_delta:
+        return value, 0
+    return best_value, stale_epochs + 1
 
 
 @torch.no_grad()
-def initialize_codebook_kmeans(model: ConditionalVQVAE, dataset: SegmentDataset, batch_size: int, device: torch.device, seed: int) -> None:
+def initialize_codebook_kmeans(
+    model: ConditionalVQVAE,
+    dataset: SegmentDataset,
+    batch_size: int,
+    device: torch.device,
+    seed: int,
+    num_workers: int = 0,
+) -> None:
     model.eval()
     latents = []
-    for batch in _loader(dataset, batch_size, False, seed):
+    for batch in _loader(dataset, batch_size, device, seed, num_workers=num_workers):
         patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
         latents.append(model.encode(patch, actions, lengths)[0])
     points = torch.cat(latents)
@@ -120,7 +189,8 @@ def initialize_codebook_kmeans(model: ConditionalVQVAE, dataset: SegmentDataset,
 
 
 def _move(batch: dict[str, Any], device: torch.device, names: tuple[str, ...]) -> list[torch.Tensor]:
-    return [batch[name].to(device) for name in names]
+    non_blocking = device.type == "cuda"
+    return [batch[name].to(device, non_blocking=non_blocking) for name in names]
 
 
 @torch.no_grad()
@@ -208,11 +278,17 @@ def evaluate_tokenizer_checkpoint(
     batch_size: int,
     device: torch.device,
     seed: int,
+    num_workers: int = 0,
 ) -> dict[str, float]:
     """Re-evaluate a frozen tokenizer without changing its checkpoint or policy labels."""
     model = load_tokenizer(str(checkpoint_path), device)
     dataset = SegmentDataset(data_dir / f"segments_{method}_test.jsonl", max_len)
-    metrics = tokenizer_metrics(model, _loader(dataset, batch_size, False, seed), device, desc=f"Recheck tokenizer [{method}]")
+    metrics = tokenizer_metrics(
+        model,
+        _loader(dataset, batch_size, device, seed, num_workers=num_workers),
+        device,
+        desc=f"Recheck tokenizer [{method}]",
+    )
     metrics_dir = run_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)
     (metrics_dir / f"tokenizer_{method}_recheck.json").write_text(
@@ -223,12 +299,18 @@ def evaluate_tokenizer_checkpoint(
 
 
 @torch.no_grad()
-def codebook_profiles(model: ConditionalVQVAE, dataset: SegmentDataset, batch_size: int, device: torch.device) -> list[dict]:
+def codebook_profiles(
+    model: ConditionalVQVAE,
+    dataset: SegmentDataset,
+    batch_size: int,
+    device: torch.device,
+    num_workers: int = 0,
+) -> list[dict]:
     profiles = {
         code: {"count": 0, "semantics": Counter(), "geometries": Counter(), "actions": Counter(), "episodes": set()}
         for code in range(model.config.codebook_size)
     }
-    for batch in _loader(dataset, batch_size, False, 0):
+    for batch in _loader(dataset, batch_size, device, 0, num_workers=num_workers):
         patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
         codes = model.encode_codes(patch, actions, lengths).cpu().tolist()
         for code, index in zip(codes, batch["index"].tolist()):
@@ -270,17 +352,23 @@ def train_tokenizer(
     val_data = SegmentDataset(data_dir / f"segments_{method}_val.jsonl", max_len)
     test_data = SegmentDataset(data_dir / f"segments_{method}_test.jsonl", max_len)
     batch_size = int(train_cfg["batch_size"])
-    train_loader = (
-        _prefix_balanced_segment_loader(
-            train_data,
-            batch_size,
-            seed,
-            float(train_cfg.get("prefix_uniform_length_mix", 0.35)),
-        )
-        if method == "event_prefix"
-        else _balanced_segment_loader(train_data, batch_size, seed)
+    num_workers = int(train_cfg.get("num_workers", 0))
+    train_loader = _segment_training_loader(
+        train_data,
+        batch_size,
+        device,
+        seed,
+        float(train_cfg.get("prefix_uniform_length_mix", 0.35)) if method == "event_prefix" else None,
+        num_workers=num_workers,
     )
-    val_loader = _loader(val_data, batch_size, False, seed)
+    val_loader = _loader(
+        val_data,
+        batch_size,
+        device,
+        seed,
+        num_workers=num_workers,
+        persistent=True,
+    )
     config = TokenizerConfig(
         codebook_size=int(train_cfg["codebook_size"]),
         embedding_dim=int(train_cfg["embedding_dim"]),
@@ -309,12 +397,22 @@ def train_tokenizer(
     checkpoint_path = model_dir / f"tokenizer_{method}.pt"
     warmup_epochs = int(train_cfg.get("warmup_epochs", 0))
     epochs = int(train_cfg["epochs"])
+    if warmup_epochs >= epochs:
+        raise ValueError(
+            f"tokenizer warmup_epochs ({warmup_epochs}) must be smaller than epochs ({epochs}); "
+            "otherwise VQ training and checkpointing never begin"
+        )
+    target_val_loss, early_stopping_patience, early_stopping_min_delta = _early_stopping_settings(train_cfg)
+    early_stop_best = math.inf
+    stale_epochs = 0
+    stop_reason = None
     epoch_bar = tqdm(range(1, epochs + 1), desc=f"Train tokenizer [{method}]", unit="epoch", dynamic_ncols=True)
     for epoch in epoch_bar:
         if epoch == warmup_epochs + 1 and warmup_epochs > 0:
-            initialize_codebook_kmeans(model, train_data, batch_size, device, seed)
+            initialize_codebook_kmeans(model, train_data, batch_size, device, seed, num_workers=num_workers)
         model.train()
-        train_loss = train_continuation_loss = seen = 0
+        train_loss = train_continuation_loss = torch.zeros((), device=device)
+        seen = 0
         for batch in tqdm(train_loader, desc=f"  epoch {epoch} train", unit="batch", leave=False):
             patch, actions, lengths, semantics = _move(batch, device, ("patch", "actions", "length", "semantic_id"))
             optimizer.zero_grad(set_to_none=True)
@@ -322,14 +420,18 @@ def train_tokenizer(
             output["loss"].backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
-            train_loss += float(output["loss"].detach()) * patch.shape[0]
-            train_continuation_loss += float(output["continuation_loss"].detach()) * patch.shape[0]
+            # Accumulate on-device tensors; a single .item() at epoch end
+            # avoids one CUDA sync per batch (small-model bottleneck).
+            train_loss = train_loss + output["loss"].detach() * patch.shape[0]
+            train_continuation_loss = train_continuation_loss + output["continuation_loss"].detach() * patch.shape[0]
             seen += patch.shape[0]
+        train_loss_value = float(train_loss) / max(seen, 1)
+        train_continuation_value = float(train_continuation_loss) / max(seen, 1)
         validation = tokenizer_metrics(model, val_loader, device, desc=f"  epoch {epoch} val")
         row = {
             "epoch": epoch,
-            "train_loss": train_loss / max(seen, 1),
-            "train_continuation_loss": train_continuation_loss / max(seen, 1),
+            "train_loss": train_loss_value,
+            "train_continuation_loss": train_continuation_value,
             **{f"val_{k}": v for k, v in validation.items()},
         }
         history.append(row)
@@ -337,27 +439,73 @@ def train_tokenizer(
         if epoch > warmup_epochs and validation["loss"] < best_loss:
             best_loss = validation["loss"]
             torch.save(model.checkpoint(), checkpoint_path)
+        if epoch > warmup_epochs:
+            early_stop_best, stale_epochs = _update_early_stopping(
+                validation["loss"], early_stop_best, stale_epochs, early_stopping_min_delta
+            )
+            if target_val_loss is not None and validation["loss"] <= target_val_loss:
+                stop_reason = f"val_loss ({validation['loss']:.6f}) reached target_val_loss ({target_val_loss:.6f})"
+                print(f"Early stopping tokenizer: {stop_reason}")
+                break
+            if early_stopping_patience and stale_epochs >= early_stopping_patience:
+                stop_reason = (
+                    f"val_loss did not improve by at least {early_stopping_min_delta:.6f} "
+                    f"for {stale_epochs} epoch(s)"
+                )
+                print(f"Early stopping tokenizer: {stop_reason}")
+                break
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["state_dict"])
-    test_metrics = tokenizer_metrics(model, _loader(test_data, batch_size, False, seed), device, desc=f"Test tokenizer [{method}]")
+    test_metrics = tokenizer_metrics(
+        model,
+        _loader(test_data, batch_size, device, seed, num_workers=num_workers),
+        device,
+        desc=f"Test tokenizer [{method}]",
+    )
     full_event_test = None
     if method == "event_prefix":
         full_event_data = SegmentDataset(data_dir / "segments_event_test.jsonl", max_len)
-        full_event_test = tokenizer_metrics(model, _loader(full_event_data, batch_size, False, seed), device, desc="Test full event")
-    result = {"method": method, "best_val_loss": best_loss, "test": test_metrics, "full_event_test": full_event_test, "history": history}
+        full_event_test = tokenizer_metrics(
+            model,
+            _loader(full_event_data, batch_size, device, seed, num_workers=num_workers),
+            device,
+            desc="Test full event",
+        )
+    result = {
+        "method": method,
+        "best_val_loss": best_loss,
+        "test": test_metrics,
+        "full_event_test": full_event_test,
+        "history": history,
+        "training": {
+            "epochs_completed": len(history),
+            "stopped_early": stop_reason is not None,
+            "stop_reason": stop_reason,
+            "target_val_loss": target_val_loss,
+            "early_stopping_patience": early_stopping_patience,
+            "early_stopping_min_delta": early_stopping_min_delta,
+        },
+    }
     metrics_dir = run_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)
     (metrics_dir / f"tokenizer_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     (metrics_dir / f"codebook_{method}.json").write_text(
-        json.dumps(codebook_profiles(model, test_data, batch_size, device), indent=2), encoding="utf-8"
+        json.dumps(codebook_profiles(model, test_data, batch_size, device, num_workers=num_workers), indent=2),
+        encoding="utf-8",
     )
     return checkpoint_path, result
 
 
 @torch.no_grad()
-def encode_labels(model: ConditionalVQVAE, dataset: SegmentDataset, batch_size: int, device: torch.device) -> torch.Tensor:
+def encode_labels(
+    model: ConditionalVQVAE,
+    dataset: SegmentDataset,
+    batch_size: int,
+    device: torch.device,
+    num_workers: int = 0,
+) -> torch.Tensor:
     labels = []
-    for batch in _loader(dataset, batch_size, False, 0):
+    for batch in _loader(dataset, batch_size, device, 0, num_workers=num_workers):
         patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
         labels.append(model.encode_codes(patch, actions, lengths).cpu())
     return torch.cat(labels) if labels else torch.empty(0, dtype=torch.long)
@@ -366,7 +514,10 @@ def encode_labels(model: ConditionalVQVAE, dataset: SegmentDataset, batch_size: 
 @torch.no_grad()
 def policy_metrics(model: TokenPolicy, loader: DataLoader, device: torch.device, desc: str | None = None) -> dict[str, float]:
     model.eval()
-    correct1 = correct5 = total = loss_sum = 0
+    loss_sum = torch.zeros((), device=device)
+    correct1 = torch.zeros((), device=device, dtype=torch.long)
+    correct5 = torch.zeros((), device=device, dtype=torch.long)
+    total = 0
     batches = tqdm(loader, desc=desc, unit="batch", leave=False) if desc else loader
     for batch in batches:
         patch, goal, dynamic, route, distance, history_patches, history_codes, history_metadata, history_mask, labels = _move(
@@ -381,12 +532,21 @@ def policy_metrics(model: TokenPolicy, loader: DataLoader, device: torch.device,
             history_metadata=history_metadata,
             history_mask=history_mask,
         )
-        loss_sum += float(nn.functional.cross_entropy(logits, labels, reduction="sum"))
-        correct1 += int((logits.argmax(-1) == labels).sum())
+        loss_sum += nn.functional.cross_entropy(logits, labels, reduction="sum")
+        correct1 += (logits.argmax(-1) == labels).sum()
         k = min(5, logits.shape[-1])
-        correct5 += int((logits.topk(k, dim=-1).indices == labels[:, None]).any(dim=-1).sum())
+        correct5 += (logits.topk(k, dim=-1).indices == labels[:, None]).any(dim=-1).sum()
         total += len(labels)
-    return {"loss": loss_sum / max(total, 1), "top1": correct1 / max(total, 1), "top5": correct5 / max(total, 1), "samples": float(total)}
+    loss_value, correct1_value, correct5_value = torch.stack(
+        (loss_sum, correct1.to(loss_sum.dtype), correct5.to(loss_sum.dtype))
+    ).cpu().tolist()
+    denominator = max(total, 1)
+    return {
+        "loss": loss_value / denominator,
+        "top1": correct1_value / denominator,
+        "top5": correct5_value / denominator,
+        "samples": float(total),
+    }
 
 
 def policy_supervision_method(method: str) -> str:
@@ -417,7 +577,11 @@ def train_policy(
     source_method = source_method or policy_supervision_method(method)
     segments = {split: SegmentDataset(data_dir / f"segments_{source_method}_{split}.jsonl", max_len) for split in ("train", "val", "test")}
     batch_size = int(train_cfg["batch_size"])
-    labels = {split: encode_labels(tokenizer, dataset, batch_size, device) for split, dataset in segments.items()}
+    num_workers = int(train_cfg.get("num_workers", 0))
+    labels = {
+        split: encode_labels(tokenizer, dataset, batch_size, device, num_workers=num_workers)
+        for split, dataset in segments.items()
+    }
     history_length = int(train_cfg.get("history_length", 4))
     map_channels = int(train_cfg.get("map_channels", 3))
     datasets = {
@@ -425,9 +589,14 @@ def train_policy(
         for split in segments
     }
     loaders = {
-        "train": _loader(datasets["train"], batch_size, True, seed + 1),
-        "val": _loader(datasets["val"], batch_size, False, seed + 1),
-        "test": _loader(datasets["test"], batch_size, False, seed + 1),
+        "train": _loader(
+            datasets["train"], batch_size, device, seed + 1,
+            shuffle=True, num_workers=num_workers, persistent=True,
+        ),
+        "val": _loader(
+            datasets["val"], batch_size, device, seed + 1,
+            num_workers=num_workers, persistent=True,
+        ),
     }
     config = PolicyConfig(
         codebook_size=tokenizer.config.codebook_size,
@@ -447,10 +616,15 @@ def train_policy(
     best_loss = math.inf
     history = []
     checkpoint_path = run_dir / "models" / f"policy_{method}.pt"
+    target_val_loss, early_stopping_patience, early_stopping_min_delta = _early_stopping_settings(train_cfg)
+    early_stop_best = math.inf
+    stale_epochs = 0
+    stop_reason = None
     epoch_bar = tqdm(range(1, int(train_cfg["epochs"]) + 1), desc=f"Train policy [{method}]", unit="epoch", dynamic_ncols=True)
     for epoch in epoch_bar:
         model.train()
-        loss_sum = total = 0
+        loss_sum = torch.zeros((), device=device)
+        total = 0
         for batch in tqdm(loaders["train"], desc=f"  epoch {epoch} train", unit="batch", leave=False):
             patch, goal, dynamic, route, distance, history_patches, history_codes, history_metadata, history_mask, target = _move(
                 batch,
@@ -469,14 +643,31 @@ def train_policy(
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
-            loss_sum += float(loss.detach()) * len(target)
+            # Accumulate on-device; one .item() at epoch end avoids a CUDA
+            # sync per batch (small-model bottleneck).
+            loss_sum = loss_sum + loss.detach() * len(target)
             total += len(target)
+        train_loss_value = float(loss_sum) / max(total, 1)
         validation = policy_metrics(model, loaders["val"], device, desc=f"  epoch {epoch} val")
-        epoch_bar.set_postfix(train_loss=f"{loss_sum / max(total, 1):.4f}", val_loss=f"{validation['loss']:.4f}")
-        history.append({"epoch": epoch, "train_loss": loss_sum / max(total, 1), **{f"val_{k}": v for k, v in validation.items()}})
+        epoch_bar.set_postfix(train_loss=f"{train_loss_value:.4f}", val_loss=f"{validation['loss']:.4f}")
+        history.append({"epoch": epoch, "train_loss": train_loss_value, **{f"val_{k}": v for k, v in validation.items()}})
         if validation["loss"] < best_loss:
             best_loss = validation["loss"]
             torch.save(model.checkpoint(), checkpoint_path)
+        early_stop_best, stale_epochs = _update_early_stopping(
+            validation["loss"], early_stop_best, stale_epochs, early_stopping_min_delta
+        )
+        if target_val_loss is not None and validation["loss"] <= target_val_loss:
+            stop_reason = f"val_loss ({validation['loss']:.6f}) reached target_val_loss ({target_val_loss:.6f})"
+            print(f"Early stopping policy: {stop_reason}")
+            break
+        if early_stopping_patience and stale_epochs >= early_stopping_patience:
+            stop_reason = (
+                f"val_loss did not improve by at least {early_stopping_min_delta:.6f} "
+                f"for {stale_epochs} epoch(s)"
+            )
+            print(f"Early stopping policy: {stop_reason}")
+            break
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["state_dict"])
     result = {
@@ -485,8 +676,21 @@ def train_policy(
         "history_length": history_length,
         "supervision_method": source_method,
         "best_val_loss": best_loss,
-        "test": policy_metrics(model, loaders["test"], device, desc=f"Test policy [{method}]"),
+        "test": policy_metrics(
+            model,
+            _loader(datasets["test"], batch_size, device, seed + 1, num_workers=num_workers),
+            device,
+            desc=f"Test policy [{method}]",
+        ),
         "history": history,
+        "training": {
+            "epochs_completed": len(history),
+            "stopped_early": stop_reason is not None,
+            "stop_reason": stop_reason,
+            "target_val_loss": target_val_loss,
+            "early_stopping_patience": early_stopping_patience,
+            "early_stopping_min_delta": early_stopping_min_delta,
+        },
     }
     metrics_dir = run_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)

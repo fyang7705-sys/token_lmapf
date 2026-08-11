@@ -3,7 +3,7 @@ seed: 7
 device: auto
 output_root: runs
 collection:
-  workers: 12
+  workers: 16
   progress: true
 pogema:
   benchmark_root: pogema-benchmark
@@ -33,14 +33,14 @@ experiments:
     # Each experiment owns its map collection; map_names can optionally select
     # a subset of the maps declared by this YAML.
     grid_search:
-      num_agents: [8]
-    #   # num_agents: [32, 64, 96, 128, 160, 192]
+      # num_agents: [8]
+      num_agents: [32, 64, 96]
 data:
   # The initial 30-episode run established a working controller but left the
   # code policy with only a few thousand natural Event labels.  Use a larger
   # held-out RHCR corpus before attributing the remaining online gap to the
   # token representation itself.
-  train_episodes: 80
+  train_episodes: 20
   val_episodes: 18
   test_episodes: 18
   episode_steps: 96
@@ -53,8 +53,10 @@ tokenizer:
   embedding_dim: 48
   hidden_dim: 96
   batch_size: 192
-  epochs: 30
-  warmup_epochs: 5
+  # Parallel JSONL decode + pinned H2D copies; 0 disables worker processes.
+  num_workers: 4
+  epochs: 10
+  warmup_epochs: 2
   learning_rate: 0.0005
   commitment_beta: 0.25
   diversity_weight: 0.1
@@ -64,18 +66,35 @@ tokenizer:
   # Preserve the natural prefix length distribution while mildly upweighting
   # long prefixes: 0=raw distribution, 1=uniform over lengths 1..max_len.
   prefix_uniform_length_mix: 0.35
+  # Monitor validation loss. A null target disables threshold stopping; patience
+  # stops after consecutive epochs without a min_delta-sized improvement.
+  target_val_loss: null
+  early_stopping_patience: 2
+  early_stopping_min_delta: 0.001
 policy:
   hidden_dim: 96
   map_channels: 5
+  # Keep map cells as spatial tokens and condition token choice on the four
+  # most recent completed token decisions.
+  history_length: 4
+  num_heads: 4
+  num_layers: 2
+  feedforward_dim: 384
+  dropout: 0.1
   batch_size: 192
+  # Parallel JSONL decode + pinned H2D copies; 0 disables worker processes.
+  num_workers: 4
   epochs: 40
   learning_rate: 0.0005
+  target_val_loss: null
+  early_stopping_patience: 5
+  early_stopping_min_delta: 0.001
 evaluation:
   episodes: 6
   steps: 128
   # Cache static-patch/code decoder outputs, so retaining ten alternatives no
   # longer repeatedly unrolls identical autoregressive macros.
-  top_k: 10
+  top_k: 6
   # Batched token inference ranks candidates by cached global distance-field
   # progress, while keeping a small preference for useful long macros.
   length_bonus: 0.03

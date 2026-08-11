@@ -102,21 +102,15 @@ def segment_event_prefixes(episode: dict, cfg: DataConfig) -> list[dict]:
         source_length = int(event["length"])
         end = start + source_length
         source_id = f"{episode['episode_id']}:{agent['agent_id']}:{start}:{end}"
+        source_actions = list(event["actions"])
         for prefix_length in range(1, source_length + 1):
-            sample = _make_sample(
-                episode,
-                agent["agent_id"],
-                grid,
-                positions,
-                targets,
-                actions,
-                start,
-                start + prefix_length,
-                event["boundary_reason"],
-                cfg,
-                "event_prefix",
-            )
+            prefix_actions = source_actions[:prefix_length]
+            sample = dict(event)
             sample.update({
+                "length": prefix_length,
+                "actions": prefix_actions,
+                "semantic": segment_semantic(grid, positions[start : start + prefix_length + 1], prefix_actions),
+                "segmentation": "event_prefix",
                 "source_event_id": source_id,
                 "source_event_length": source_length,
                 "prefix_length": prefix_length,

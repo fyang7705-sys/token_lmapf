@@ -86,7 +86,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Token-LMAPF reproducible pipeline")
     parser.add_argument(
         "command",
-        choices=["generate", "train-tokenizer", "train-policy", "evaluate-offline", "evaluate", "all", "doctor"],
+        nargs="+",
+        help="One or more pipeline steps to run in order, space- or comma-separated: "
+        "generate, train-tokenizer, train-policy, evaluate-offline, evaluate, all, doctor",
     )
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
@@ -95,35 +97,48 @@ def main(argv: list[str] | None = None) -> None:
     run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
     snapshot(args.config, config, run_dir)
     device = resolve_device(config.get("device", "auto"))
-    if args.command == "doctor":
-        print(json.dumps({"device": str(device), "cuda": torch.cuda.is_available(), "run_dir": str(run_dir)}, indent=2))
-        return
-    if args.command in ("generate", "all"):
-        print(json.dumps({"data": generate(config, run_dir)}, indent=2))
-    if args.command in ("train-tokenizer", "all"):
-        results = train_tokenizers(config, run_dir, device)
-        print(json.dumps({"tokenizers": {key: value["test"] for key, value in results.items()}}, indent=2))
-    if args.command in ("train-policy", "all"):
-        results = train_policies(config, run_dir, device)
-        print(json.dumps({"policies": {key: value["test"] for key, value in results.items()}}, indent=2))
-    if args.command == "evaluate-offline":
-        results = {
-            TOKENIZER_METHOD: evaluate_tokenizer_checkpoint(
-                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                run_dir / "data",
-                run_dir,
-                TOKENIZER_METHOD,
-                int(config["data"]["max_segment_len"]),
-                int(config["tokenizer"]["batch_size"]),
-                device,
-                int(config["seed"]),
-            )
-        }
-        print(json.dumps({"offline_recheck": results}, indent=2))
-    if args.command in ("evaluate", "all"):
-        online = run_online_evaluation(run_dir, config, device)
-        report = write_report(run_dir, config)
-        print(json.dumps({"online": online, "report": str(report)}, indent=2))
+
+    valid_commands = {"generate", "train-tokenizer", "train-policy", "evaluate-offline", "evaluate", "all", "doctor"}
+    commands: list[str] = []
+    for token in args.command:
+        for part in token.split(","):
+            part = part.strip()
+            if part:
+                if part not in valid_commands:
+                    parser.error(f"unknown command {part!r}; choose from {sorted(valid_commands)}")
+                commands.append(part)
+
+    for command in commands:
+        if command == "doctor":
+            print(json.dumps({"device": str(device), "cuda": torch.cuda.is_available(), "run_dir": str(run_dir)}, indent=2))
+            continue
+        if command in ("generate", "all"):
+            print(json.dumps({"data": generate(config, run_dir)}, indent=2))
+        if command in ("train-tokenizer", "all"):
+            results = train_tokenizers(config, run_dir, device)
+            print(json.dumps({"tokenizers": {key: value["test"] for key, value in results.items()}}, indent=2))
+        if command in ("train-policy", "all"):
+            results = train_policies(config, run_dir, device)
+            print(json.dumps({"policies": {key: value["test"] for key, value in results.items()}}, indent=2))
+        if command == "evaluate-offline":
+            results = {
+                TOKENIZER_METHOD: evaluate_tokenizer_checkpoint(
+                    run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                    run_dir / "data",
+                    run_dir,
+                    TOKENIZER_METHOD,
+                    int(config["data"]["max_segment_len"]),
+                    int(config["tokenizer"]["batch_size"]),
+                    device,
+                    int(config["seed"]),
+                    num_workers=int(config["tokenizer"].get("num_workers", 0)),
+                )
+            }
+            print(json.dumps({"offline_recheck": results}, indent=2))
+        if command in ("evaluate", "all"):
+            online = run_online_evaluation(run_dir, config, device)
+            report = write_report(run_dir, config)
+            print(json.dumps({"online": online, "report": str(report)}, indent=2))
 
 
 if __name__ == "__main__":
