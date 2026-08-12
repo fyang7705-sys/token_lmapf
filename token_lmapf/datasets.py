@@ -42,6 +42,7 @@ class SegmentDataset(Dataset):
         self.max_len = int(max_len)
         self._handle = None
         self.offsets, self.lengths, self.action_values, self.semantic_ids = self._load_or_build_index()
+        self._episode_maps: dict[str, np.ndarray] | None = None
 
     @property
     def _index_path(self) -> Path:
@@ -135,6 +136,50 @@ class SegmentDataset(Dataset):
         handle = self._file_handle()
         handle.seek(int(self.offsets[index]))
         return json.loads(handle.readline())
+
+    def _global_maps(self) -> dict[str, np.ndarray]:
+        """Load the small per-episode static-map sidecar on demand.
+
+        Segment patches intentionally contain only a local view.  A segment may
+        legally continue beyond that view, so offline static-path metrics must
+        use the original episode map rather than treating a patch edge as a
+        wall.  This cache is used only by evaluation, never by the tokenizer
+        input path.
+        """
+        if self._episode_maps is None:
+            split = self.path.stem.rsplit("_", 1)[-1]
+            episode_path = self.path.parent / f"episodes_{split}.jsonl"
+            if not episode_path.exists():
+                self._episode_maps = {}
+            else:
+                with episode_path.open("r", encoding="utf-8") as handle:
+                    self._episode_maps = {
+                        str(record["episode_id"]): np.asarray(record["static_map"], dtype=np.uint8)
+                        for line in handle
+                        if line.strip()
+                        for record in (json.loads(line),)
+                    }
+        return self._episode_maps
+
+    def static_path_status(self, index: int, actions: list[int]) -> tuple[bool, bool]:
+        """Return (in_global_bounds_and_free, did_not_hit_static_obstacle)."""
+        record = self.record(index)
+        grid = self._global_maps().get(str(record["episode_id"]))
+        if grid is None:
+            raise RuntimeError(f"missing global static map for episode {record['episode_id']}")
+        x, y = (int(value) for value in record["start_pos"])
+        for action in actions:
+            dx, dy = ACTION_TO_DELTA[int(action)]
+            x, y = x + dx, y + dy
+            if not (0 <= x < grid.shape[0] and 0 <= y < grid.shape[1]):
+                return False, True
+            if grid[x, y] != 0:
+                return False, False
+        return bool(actions), bool(actions)
+
+    def static_path_valid(self, index: int, actions: list[int]) -> bool:
+        """Check actions against the source episode's full static map."""
+        return self.static_path_status(index, actions)[0]
 
     def action_key(self, index: int) -> tuple[int, ...]:
         length = int(self.lengths[index])

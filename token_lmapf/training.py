@@ -193,10 +193,58 @@ def _move(batch: dict[str, Any], device: torch.device, names: tuple[str, ...]) -
     return [batch[name].to(device, non_blocking=non_blocking) for name in names]
 
 
+def _endpoint(actions: list[int]) -> tuple[int, int]:
+    """Endpoint relative to a segment start, used for decoder diagnostics."""
+    from .constants import ACTION_TO_DELTA
+    x = y = 0
+    for action in actions:
+        dx, dy = ACTION_TO_DELTA[int(action)]
+        x += dx
+        y += dy
+    return x, y
+
 @torch.no_grad()
-def tokenizer_metrics(model: ConditionalVQVAE, loader: DataLoader, device: torch.device, desc: str | None = None) -> dict[str, float]:
+def _safety_weights(train_cfg: dict) -> tuple[float, float, float]:
+    weights = (
+        float(train_cfg.get("static_safety_weight", 0.5)),
+        float(train_cfg.get("rollout_static_safety_weight", 0.15)),
+        float(train_cfg.get("unsafe_action_margin_weight", 0.10)),
+    )
+    if any(weight < 0 for weight in weights):
+        raise ValueError("tokenizer safety weights must be non-negative")
+    return weights
+
+
+def _tokenizer_objective(
+    output: dict[str, torch.Tensor],
+    safety: bool,
+    safety_weights: tuple[float, float, float],
+) -> torch.Tensor:
+    loss = output["loss"]
+    if safety:
+        static, rollout, margin = safety_weights
+        loss = (
+            loss
+            + static * output["static_safety_loss"]
+            + rollout * output["rollout_static_safety_loss"]
+            + margin * output["unsafe_action_margin_loss"]
+        )
+    return loss
+
+
+@torch.no_grad()
+def tokenizer_metrics(
+    model: ConditionalVQVAE,
+    loader: DataLoader,
+    device: torch.device,
+    desc: str | None = None,
+    *,
+    safety: bool = False,
+    safety_weights: tuple[float, float, float] = (0.5, 0.15, 0.10),
+) -> dict[str, float]:
     model.eval()
-    total_loss = total_continuation_loss = total_tokens = correct_tokens = exact = samples = 0
+    total_loss = total_length_loss = total_tokens = correct_tokens = exact = samples = 0
+    length_correct = raw_endpoint_correct = projected_endpoint_correct = projected_static_valid = 0
     code_counts = torch.zeros(model.config.codebook_size, dtype=torch.long)
     code_geometry: dict[int, dict[str, int]] = {}
     code_semantic: dict[int, dict[str, int]] = {}
@@ -204,14 +252,15 @@ def tokenizer_metrics(model: ConditionalVQVAE, loader: DataLoader, device: torch
     decoded_valid = 0
     static_valid = 0
     static_known_safe = 0
+    segment_data = loader.dataset
     batches = tqdm(loader, desc=desc, unit="batch", leave=False) if desc else loader
     for batch in batches:
         patch, distance, actions, lengths = _move(batch, device, ("patch", "distance", "actions", "length"))
         semantics = batch["semantic_id"].to(device)
-        output = model(patch, distance, actions, lengths, semantics)
+        output = model(patch, distance, actions, lengths, semantics, compute_safety=safety)
         batch_size = patch.shape[0]
-        total_loss += float(output["loss"]) * batch_size
-        total_continuation_loss += float(output["continuation_loss"]) * batch_size
+        total_loss += float(_tokenizer_objective(output, safety, safety_weights)) * batch_size
+        total_length_loss += float(output["length_loss"]) * batch_size
         codes = output["codes"].cpu()
         code_counts += torch.bincount(codes, minlength=model.config.codebook_size)
         predicted = output["logits"].argmax(dim=-1)
@@ -219,27 +268,22 @@ def tokenizer_metrics(model: ConditionalVQVAE, loader: DataLoader, device: torch
         mask = targets != -100
         correct_tokens += int(((predicted == targets) & mask).sum())
         total_tokens += int(mask.sum())
-        decoded = model.decode_codes(patch, distance, output["codes"])
-        for i, sequence in enumerate(decoded):
+        raw_decoded = model.decode_codes(patch, distance, output["codes"])
+        projected_decoded = model.decode_codes(patch, distance, output["codes"], static_safe=True)
+        length_correct += int((output["length_logits"].argmax(dim=-1) == output["length_targets"]).sum())
+        for i, sequence in enumerate(raw_decoded):
             truth = actions[i, : int(lengths[i])].tolist()
+            raw_sequence = raw_decoded[i]
+            projected_sequence = projected_decoded[i]
             exact += int(sequence == truth)
             decoded_valid += int(0 < len(sequence) <= model.config.max_len and all(0 <= a < 5 for a in sequence))
-            x = y = patch.shape[-1] // 2
-            valid_path = bool(sequence)
-            known_safe = bool(sequence)
-            from .constants import ACTION_TO_DELTA
-            for action in sequence:
-                dx, dy = ACTION_TO_DELTA[action]
-                x, y = x + dx, y + dy
-                if not (0 <= x < patch.shape[-2] and 0 <= y < patch.shape[-1]):
-                    valid_path = False
-                    break
-                if float(patch[i, 0, x, y]) > 0.5:
-                    valid_path = False
-                    known_safe = False
-                    break
+            sample_index = int(batch["index"][i])
+            valid_path, known_safe = segment_data.static_path_status(sample_index, sequence)
             static_valid += int(valid_path)
             static_known_safe += int(known_safe)
+            raw_endpoint_correct += int(_endpoint(sequence) == _endpoint(truth))
+            projected_endpoint_correct += int(_endpoint(projected_sequence) == _endpoint(truth))
+            projected_static_valid += int(segment_data.static_path_valid(sample_index, projected_sequence))
             code = int(codes[i])
             geometry = str(batch["geometry"][i])
             code_geometry.setdefault(code, {})[geometry] = code_geometry.setdefault(code, {}).get(geometry, 0) + 1
@@ -254,12 +298,16 @@ def tokenizer_metrics(model: ConditionalVQVAE, loader: DataLoader, device: torch
     semantic_purity_numerator = sum(max(labels.values()) for labels in code_semantic.values())
     return {
         "loss": total_loss / max(samples, 1),
-        "continuation_loss": total_continuation_loss / max(samples, 1),
+        "length_loss": total_length_loss / max(samples, 1),
+        "length_accuracy": length_correct / max(samples, 1),
         "token_accuracy": correct_tokens / max(total_tokens, 1),
         "exact_reconstruction": exact / max(samples, 1),
         "decoded_valid_rate": decoded_valid / max(samples, 1),
         "static_path_valid_rate": static_valid / max(samples, 1),
         "static_obstacle_avoidance_rate": static_known_safe / max(samples, 1),
+        "raw_endpoint_accuracy": raw_endpoint_correct / max(samples, 1),
+        "projected_endpoint_accuracy": projected_endpoint_correct / max(samples, 1),
+        "projected_static_path_valid_rate": projected_static_valid / max(samples, 1),
         "codebook_usage": len(used) / model.config.codebook_size,
         "perplexity": perplexity,
         "geometry_purity": purity_numerator / max(samples, 1),
@@ -375,10 +423,18 @@ def train_tokenizer(
         hidden_dim=int(train_cfg["hidden_dim"]),
         max_len=max_len,
         commitment_beta=float(train_cfg.get("commitment_beta", 0.25)),
+        reconstruction_weight=float(train_cfg.get("reconstruction_weight", 1.0)),
         diversity_weight=float(train_cfg.get("diversity_weight", 0.1)),
         semantic_weight=float(train_cfg.get("semantic_weight", 0.2)),
-        decoder_type=str(train_cfg.get("decoder_type", "parallel")),
-        continuation_weight=float(train_cfg.get("continuation_weight", 0.5)),
+        decoder_type=str(train_cfg.get("decoder_type", "parallel_transformer_length")),
+        length_weight=float(train_cfg.get("length_weight", 0.5)),
+        decoder_heads=int(train_cfg.get("decoder_heads", 4)),
+        decoder_layers=int(train_cfg.get("decoder_layers", 2)),
+        decoder_feedforward_dim=int(train_cfg.get("decoder_feedforward_dim", int(train_cfg["hidden_dim"]) * 4)),
+        decoder_dropout=float(train_cfg.get("decoder_dropout", 0.1)),
+        code_semantic_weight=float(train_cfg.get("code_semantic_weight", 0.0)),
+        code_semantic_temperature=float(train_cfg.get("code_semantic_temperature", 0.25)),
+        code_length_weight=float(train_cfg.get("code_length_weight", 0.0)),
     )
     model = ConditionalVQVAE(config).to(device)
     semantic_counts = Counter(train_data.semantic_name(index) for index in range(len(train_data)))
@@ -391,27 +447,58 @@ def train_tokenizer(
     model.semantic_class_weights.copy_(semantic_weights / semantic_weights.mean())
     optimizer = torch.optim.Adam(model.parameters(), lr=float(train_cfg["learning_rate"]))
     history = []
-    best_loss = math.inf
     model_dir = run_dir / "models"
     model_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = model_dir / f"tokenizer_{method}.pt"
     warmup_epochs = int(train_cfg.get("warmup_epochs", 0))
-    epochs = int(train_cfg["epochs"])
-    if warmup_epochs >= epochs:
+    representation_epochs = int(train_cfg["epochs"])
+    safety_weights = _safety_weights(train_cfg)
+    if warmup_epochs >= representation_epochs:
         raise ValueError(
-            f"tokenizer warmup_epochs ({warmup_epochs}) must be smaller than epochs ({epochs}); "
+            f"tokenizer warmup_epochs ({warmup_epochs}) must be smaller than representation epochs ({representation_epochs}); "
             "otherwise VQ training and checkpointing never begin"
         )
     target_val_loss, early_stopping_patience, early_stopping_min_delta = _early_stopping_settings(train_cfg)
     early_stop_best = math.inf
     stale_epochs = 0
     stop_reason = None
-    epoch_bar = tqdm(range(1, epochs + 1), desc=f"Train tokenizer [{method}]", unit="epoch", dynamic_ncols=True)
+    representation_best_loss = math.inf
+    representation_best_state = None
+    safety_best_loss = math.inf
+    safety_epoch = representation_epochs + 1
+    epoch_bar = tqdm(
+        range(1, representation_epochs + 2),
+        desc=f"Train tokenizer [{method}]",
+        unit="epoch",
+        dynamic_ncols=True,
+    )
     for epoch in epoch_bar:
+        safety_stage = epoch == safety_epoch
+        if safety_stage:
+            assert representation_best_state is not None
+            model.load_state_dict(representation_best_state)
+            for name in (
+                "map_encoder", "action_embedding", "action_encoder", "to_latent", "codebook", "semantic_head",
+            ):
+                for parameter in getattr(model, name).parameters():
+                    parameter.requires_grad_(False)
+            model.code_semantic_logits.requires_grad_(False)
+            model.code_length_logits.requires_grad_(False)
+            optimizer = torch.optim.Adam(
+                (parameter for parameter in model.parameters() if parameter.requires_grad),
+                lr=float(train_cfg["learning_rate"]),
+            )
         if epoch == warmup_epochs + 1 and warmup_epochs > 0:
             initialize_codebook_kmeans(model, train_data, batch_size, device, seed, num_workers=num_workers)
+            # The warm-up optimizer moments describe a continuous latent model.
+            # After k-means introduces the discrete codebook, retaining those
+            # moments creates a sharp, avoidable loss spike in the decoder and
+            # especially in the independent length head. Reset only Adam's
+            # state; MapEncoder and all learned weights remain unchanged.
+            if bool(train_cfg.get("reset_optimizer_after_codebook_init", True)):
+                optimizer = torch.optim.Adam(model.parameters(), lr=float(train_cfg["learning_rate"]))
         model.train()
-        train_loss = train_continuation_loss = torch.zeros((), device=device)
+        train_loss = train_length_loss = torch.zeros((), device=device)
         seen = 0
         for batch in tqdm(train_loader, desc=f"  epoch {epoch} train", unit="batch", leave=False):
             patch, distance, actions, lengths, semantics = _move(
@@ -425,44 +512,59 @@ def train_tokenizer(
                 lengths,
                 semantics,
                 quantize=epoch > warmup_epochs,
+                compute_safety=safety_stage,
             )
-            output["loss"].backward()
+            loss = _tokenizer_objective(output, safety_stage, safety_weights)
+            loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
             # Accumulate on-device tensors; a single .item() at epoch end
             # avoids one CUDA sync per batch (small-model bottleneck).
-            train_loss = train_loss + output["loss"].detach() * patch.shape[0]
-            train_continuation_loss = train_continuation_loss + output["continuation_loss"].detach() * patch.shape[0]
+            train_loss = train_loss + loss.detach() * patch.shape[0]
+            train_length_loss = train_length_loss + output["length_loss"].detach() * patch.shape[0]
             seen += patch.shape[0]
         train_loss_value = float(train_loss) / max(seen, 1)
-        train_continuation_value = float(train_continuation_loss) / max(seen, 1)
-        validation = tokenizer_metrics(model, val_loader, device, desc=f"  epoch {epoch} val")
+        train_length_value = float(train_length_loss) / max(seen, 1)
+        validation = tokenizer_metrics(
+            model,
+            val_loader,
+            device,
+            desc=f"  epoch {epoch} val",
+            safety=safety_stage,
+            safety_weights=safety_weights,
+        )
         row = {
             "epoch": epoch,
+            "stage": "safety" if safety_stage else "representation",
             "train_loss": train_loss_value,
-            "train_continuation_loss": train_continuation_value,
+            "train_length_loss": train_length_value,
             **{f"val_{k}": v for k, v in validation.items()},
         }
         history.append(row)
         epoch_bar.set_postfix(train_loss=f"{row['train_loss']:.4f}", val_loss=f"{validation['loss']:.4f}")
-        if epoch > warmup_epochs and validation["loss"] < best_loss:
-            best_loss = validation["loss"]
+        if not safety_stage and epoch > warmup_epochs and validation["loss"] < representation_best_loss:
+            representation_best_loss = validation["loss"]
+            representation_best_state = {name: value.detach().clone() for name, value in model.state_dict().items()}
+        if safety_stage and validation["loss"] < safety_best_loss:
+            safety_best_loss = validation["loss"]
             torch.save(model.checkpoint(), checkpoint_path)
-        if epoch > warmup_epochs:
+        if safety_stage:
+            break
+        if not safety_stage and epoch > warmup_epochs:
             early_stop_best, stale_epochs = _update_early_stopping(
                 validation["loss"], early_stop_best, stale_epochs, early_stopping_min_delta
             )
             if target_val_loss is not None and validation["loss"] <= target_val_loss:
                 stop_reason = f"val_loss ({validation['loss']:.6f}) reached target_val_loss ({target_val_loss:.6f})"
-                print(f"Early stopping tokenizer: {stop_reason}")
-                break
-            if early_stopping_patience and stale_epochs >= early_stopping_patience:
+            elif early_stopping_patience and stale_epochs >= early_stopping_patience:
                 stop_reason = (
                     f"val_loss did not improve by at least {early_stopping_min_delta:.6f} "
                     f"for {stale_epochs} epoch(s)"
                 )
-                print(f"Early stopping tokenizer: {stop_reason}")
-                break
+            if stop_reason is not None:
+                # Do not terminate the end-to-end run: the next epoch is the
+                # mandatory decoder-only safety refinement.
+                safety_epoch = epoch + 1
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["state_dict"])
     test_metrics = tokenizer_metrics(
@@ -482,14 +584,16 @@ def train_tokenizer(
         )
     result = {
         "method": method,
-        "best_val_loss": best_loss,
+        "best_val_loss": safety_best_loss,
         "test": test_metrics,
         "full_event_test": full_event_test,
         "history": history,
         "training": {
-            "epochs_completed": len(history),
-            "stopped_early": stop_reason is not None,
-            "stop_reason": stop_reason,
+            "representation_epochs_completed": sum(row["stage"] == "representation" for row in history),
+            "safety_epochs_completed": sum(row["stage"] == "safety" for row in history),
+            "safety_weights": dict(zip(("static", "rollout", "unsafe_margin"), safety_weights)),
+            "representation_stopped_early": stop_reason is not None,
+            "representation_stop_reason": stop_reason,
             "target_val_loss": target_val_loss,
             "early_stopping_patience": early_stopping_patience,
             "early_stopping_min_delta": early_stopping_min_delta,

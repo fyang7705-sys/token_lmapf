@@ -37,6 +37,13 @@ def _write_online_views(rows: list[dict], run_dir: Path) -> None:
     """Plot online throughput and runtime scaling through pogema-toolbox."""
     if not rows:
         return
+    # Native evaluations commonly run headless (CI/remote shells).  Select a
+    # file-only backend before pogema-toolbox imports pyplot; otherwise a
+    # missing Tk installation can make a completed evaluation fail while
+    # writing its summary figures.
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
     # pogema-toolbox 0.1.1 with Pydantic 1.9 cannot resolve the newer
     # backported Literal used by MultiPlotView. The stdlib Literal is fully
     # compatible with the unchanged run_views implementation.

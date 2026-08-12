@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .constants import ACTION_TO_DELTA, BOS, DECODER_VOCAB, EOS
+from .constants import ACTION_TO_DELTA, NUM_ACTIONS
 
 
 @dataclass(frozen=True)
@@ -16,11 +16,21 @@ class TokenizerConfig:
     hidden_dim: int = 96
     max_len: int = 8
     commitment_beta: float = 0.25
+    reconstruction_weight: float = 1.0
     diversity_weight: float = 0.1
     semantic_classes: int = 6
     semantic_weight: float = 0.2
-    decoder_type: str = "parallel"
-    continuation_weight: float = 0.5
+    # Decoder predicts every action position in one forward pass.  Sequence
+    # extent comes only from ``length_head``; do not add EOS/continue heads.
+    decoder_type: str = "parallel_transformer_length"
+    length_weight: float = 0.5
+    decoder_heads: int = 4
+    decoder_layers: int = 2
+    decoder_feedforward_dim: int = 384
+    decoder_dropout: float = 0.1
+    code_semantic_weight: float = 0.0
+    code_semantic_temperature: float = 0.25
+    code_length_weight: float = 0.0
 
 
 class MapEncoder(nn.Module):
@@ -42,6 +52,21 @@ class MapEncoder(nn.Module):
     def forward(self, patch: torch.Tensor) -> torch.Tensor:
         return self.network(patch)
 
+    def forward_with_spatial(self, patch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the unchanged global embedding and its existing 6x6 feature map.
+
+        On the 11x11 local patches used here, the output after the first
+        stride-two convolution is 6x6.  This exposes an existing CNN feature
+        rather than adding a spatial encoder branch.
+        """
+        spatial = patch
+        for layer in self.network[:4]:
+            spatial = layer(spatial)
+        global_features = spatial
+        for layer in self.network[4:]:
+            global_features = layer(global_features)
+        return global_features, spatial
+
 
 class ConditionalVQVAE(nn.Module):
     def __init__(self, config: TokenizerConfig):
@@ -54,18 +79,35 @@ class ConditionalVQVAE(nn.Module):
         self.to_latent = nn.Sequential(nn.Linear(2 * h, h), nn.ReLU(), nn.Linear(h, d))
         self.codebook = nn.Embedding(config.codebook_size, d)
         nn.init.uniform_(self.codebook.weight, -1.0 / config.codebook_size, 1.0 / config.codebook_size)
+        self.code_semantic_logits = nn.Parameter(torch.zeros(config.codebook_size, config.semantic_classes))
+        self.code_length_logits = nn.Parameter(torch.zeros(config.codebook_size, config.max_len))
         self.decoder_context = nn.Sequential(nn.Linear(d + h, h), nn.Tanh())
-        self.position_embedding = nn.Embedding(config.max_len + 1, h)
-        self.decoder = nn.Sequential(nn.Linear(2 * h, h), nn.ReLU(), nn.Linear(h, h), nn.ReLU())
-        self.output = nn.Linear(h, DECODER_VOCAB)
-        if config.decoder_type not in {"parallel", "autoregressive"}:
+        # Keep the existing map encoder untouched.  The decoder consumes its
+        # global output together with a code embedding as one conditioning
+        # token, then lets all eight action-position queries communicate in
+        # two non-causal self-attention layers.
+        self.position_embedding = nn.Embedding(config.max_len, h)
+        self.decoder_norm = nn.LayerNorm(h)
+        # The decoder always cross-attends the existing 6x6 MapEncoder feature
+        # grid. These modules remain decoder-side and do not alter MapEncoder.
+        self.decoder_memory_projection = nn.Linear(32, h)
+        self.decoder_memory_row = nn.Embedding(6, h)
+        self.decoder_memory_col = nn.Embedding(6, h)
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=h,
+            nhead=config.decoder_heads,
+            dim_feedforward=config.decoder_feedforward_dim,
+            dropout=config.decoder_dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+        self.decoder_transformer = nn.TransformerDecoder(decoder_layer, num_layers=config.decoder_layers)
+        self.output = nn.Linear(h, NUM_ACTIONS)
+        self.length_head = nn.Linear(h, config.max_len)
+        if config.decoder_type != "parallel_transformer_length":
             raise ValueError(f"unsupported decoder_type={config.decoder_type}")
-        if config.decoder_type == "autoregressive":
-            # Inputs are BOS or a previous action; EOS is included only for a
-            # complete vocabulary and is never needed as a teacher-forced prefix.
-            self.decoder_input_embedding = nn.Embedding(BOS + 1, h)
-            self.decoder_gru = nn.GRU(h, h, batch_first=True)
-            self.continuation_head = nn.Linear(h, 1)
+        if h % config.decoder_heads:
+            raise ValueError("tokenizer decoder hidden_dim must be divisible by decoder_heads")
         self.semantic_head = nn.Sequential(nn.Linear(d, h), nn.ReLU(), nn.Linear(h, config.semantic_classes))
         self.register_buffer("semantic_class_weights", torch.ones(config.semantic_classes), persistent=False)
 
@@ -92,59 +134,209 @@ class ConditionalVQVAE(nn.Module):
 
     def _targets(self, actions: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch = actions.shape[0]
-        steps = self.config.max_len + 1
-        targets = torch.full((batch, steps), -100, dtype=torch.long, device=actions.device)
-        inputs = torch.full((batch, steps), BOS, dtype=torch.long, device=actions.device)
+        targets = torch.full((batch, self.config.max_len), -100, dtype=torch.long, device=actions.device)
         for i in range(batch):
             length = min(int(lengths[i]), self.config.max_len)
             if length:
                 targets[i, :length] = actions[i, :length]
-                if length > 1:
-                    inputs[i, 1:length] = actions[i, : length - 1]
-            targets[i, length] = EOS
-            if length:
-                inputs[i, length] = actions[i, length - 1]
-        return inputs, targets
+        return targets, lengths.clamp(1, self.config.max_len).to(torch.long) - 1
 
-    def decode_logits(
+    def _static_safety_loss(
+        self, patch: torch.Tensor, logits: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor
+    ) -> torch.Tensor:
+        """Penalize unsafe probability mass at each ground-truth prefix.
+
+        This is a training regularizer only.  It does not change the raw
+        decoder output or rely on the deterministic safety projection used by
+        the online controller.
+        """
+        batch, steps, _ = logits.shape
+        height, width = patch.shape[-2:]
+        deltas = torch.tensor(
+            [ACTION_TO_DELTA[action] for action in range(NUM_ACTIONS)], device=patch.device, dtype=torch.long
+        )
+        position = torch.tensor([height // 2, width // 2], device=patch.device, dtype=torch.long).expand(batch, -1).clone()
+        safe = torch.zeros((batch, steps, NUM_ACTIONS), dtype=torch.bool, device=patch.device)
+        supervised = torch.zeros((batch, steps), dtype=torch.bool, device=patch.device)
+        active = torch.arange(steps, device=patch.device)[None] < lengths[:, None]
+        batch_index = torch.arange(batch, device=patch.device)[:, None]
+        for step in range(steps):
+            visible = (
+                (position[:, 0] >= 0)
+                & (position[:, 0] < height)
+                & (position[:, 1] >= 0)
+                & (position[:, 1] < width)
+            )
+            destinations = position[:, None, :] + deltas[None, :, :]
+            inside = (
+                (destinations[..., 0] >= 0)
+                & (destinations[..., 0] < height)
+                & (destinations[..., 1] >= 0)
+                & (destinations[..., 1] < width)
+            )
+            safe_x = destinations[..., 0].clamp(0, height - 1)
+            safe_y = destinations[..., 1].clamp(0, width - 1)
+            safe[:, step] = inside & (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
+            # Leaving the local field is unknown, not a static collision.  Do
+            # not train the decoder to avoid valid expert continuations beyond
+            # the patch; later steps are unsupervised once the position leaves.
+            safe[:, step] |= ~inside
+            safe[:, step, 0] = True
+            supervised[:, step] = active[:, step] & visible
+            selected = actions[:, step].clamp(0, NUM_ACTIONS - 1)
+            position = torch.where(active[:, step, None], position + deltas[selected], position)
+        safe_probability = (logits.softmax(dim=-1) * safe).sum(dim=-1).clamp_min(1e-8)
+        return (-(safe_probability.log()) * supervised).sum() / supervised.sum().clamp_min(1)
+
+    def _rollout_static_safety_loss(
+        self, patch: torch.Tensor, logits: torch.Tensor, predicted_lengths: torch.Tensor
+    ) -> torch.Tensor:
+        """Train safety on the decoder's own detached parallel rollout.
+
+        The position trace uses argmax actions only to select a static-map
+        supervision mask; gradients flow solely through the original logits.
+        Unlike post-processing, this does not modify a decoded action at
+        inference time and therefore measures genuine raw decoder safety.
+        """
+        batch, steps, _ = logits.shape
+        height, width = patch.shape[-2:]
+        deltas = torch.tensor(
+            [ACTION_TO_DELTA[action] for action in range(NUM_ACTIONS)], device=patch.device, dtype=torch.long
+        )
+        position = torch.tensor([height // 2, width // 2], device=patch.device, dtype=torch.long).expand(batch, -1).clone()
+        selected_actions = logits.detach().argmax(dim=-1)
+        safe = torch.zeros((batch, steps, NUM_ACTIONS), dtype=torch.bool, device=patch.device)
+        supervised = torch.zeros((batch, steps), dtype=torch.bool, device=patch.device)
+        active = torch.arange(steps, device=patch.device)[None] < predicted_lengths[:, None]
+        batch_index = torch.arange(batch, device=patch.device)[:, None]
+        for step in range(steps):
+            visible = (
+                (position[:, 0] >= 0)
+                & (position[:, 0] < height)
+                & (position[:, 1] >= 0)
+                & (position[:, 1] < width)
+            )
+            destinations = position[:, None, :] + deltas[None, :, :]
+            inside = (
+                (destinations[..., 0] >= 0)
+                & (destinations[..., 0] < height)
+                & (destinations[..., 1] >= 0)
+                & (destinations[..., 1] < width)
+            )
+            safe_x = destinations[..., 0].clamp(0, height - 1)
+            safe_y = destinations[..., 1].clamp(0, width - 1)
+            safe[:, step] = inside & (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
+            safe[:, step] |= ~inside
+            safe[:, step, 0] = True
+            supervised[:, step] = active[:, step] & visible
+            chosen = selected_actions[:, step]
+            chosen_safe = safe[torch.arange(batch, device=patch.device), step, chosen]
+            position = torch.where(
+                (active[:, step] & chosen_safe)[:, None], position + deltas[chosen], position
+            )
+        safe_probability = (logits.softmax(dim=-1) * safe).sum(dim=-1).clamp_min(1e-8)
+        return (-(safe_probability.log()) * supervised).sum() / supervised.sum().clamp_min(1)
+
+    def _unsafe_action_margin_loss(
+        self, patch: torch.Tensor, logits: torch.Tensor, predicted_lengths: torch.Tensor
+    ) -> torch.Tensor:
+        """Only repair argmax decisions that are statically illegal.
+
+        Broad probability-mass regularisation can change already-correct
+        actions.  This margin loss leaves every currently legal argmax action
+        untouched and raises the best legal alternative above an illegal
+        choice on the decoder's own (detached) trajectory.
+        """
+        batch, steps, _ = logits.shape
+        height, width = patch.shape[-2:]
+        deltas = torch.tensor(
+            [ACTION_TO_DELTA[action] for action in range(NUM_ACTIONS)], device=patch.device, dtype=torch.long
+        )
+        position = torch.tensor([height // 2, width // 2], device=patch.device, dtype=torch.long).expand(batch, -1).clone()
+        selected_actions = logits.detach().argmax(dim=-1)
+        active = torch.arange(steps, device=patch.device)[None] < predicted_lengths[:, None]
+        batch_index = torch.arange(batch, device=patch.device)
+        alive = torch.ones(batch, dtype=torch.bool, device=patch.device)
+        losses = []
+        for step in range(steps):
+            visible = (
+                (position[:, 0] >= 0)
+                & (position[:, 0] < height)
+                & (position[:, 1] >= 0)
+                & (position[:, 1] < width)
+            )
+            destinations = position[:, None, :] + deltas[None, :, :]
+            inside = (
+                (destinations[..., 0] >= 0)
+                & (destinations[..., 0] < height)
+                & (destinations[..., 1] >= 0)
+                & (destinations[..., 1] < width)
+            )
+            safe_x = destinations[..., 0].clamp(0, height - 1)
+            safe_y = destinations[..., 1].clamp(0, width - 1)
+            safe = inside & (patch[:, 0][batch_index[:, None], safe_x, safe_y] <= 0.5)
+            safe |= ~inside
+            safe[:, 0] = True
+            chosen = selected_actions[:, step]
+            invalid = active[:, step] & alive & visible & ~safe[batch_index, chosen]
+            if invalid.any():
+                best_safe = logits[:, step].masked_fill(~safe, -torch.inf).max(dim=-1).values
+                chosen_logits = logits[batch_index, step, chosen]
+                losses.append(F.softplus(chosen_logits[invalid] - best_safe[invalid]))
+            # Preserve the raw predicted trajectory until its first collision;
+            # later positions cannot provide meaningful local-map supervision.
+            alive &= ~(visible & ~safe[batch_index, chosen])
+            can_advance = active[:, step] & alive
+            position = torch.where(can_advance[:, None], position + deltas[chosen], position)
+        return torch.cat(losses).mean() if losses else logits.new_zeros(())
+
+    def _decoder_context(
         self,
         patch: torch.Tensor,
         distance: torch.Tensor,
         quantized: torch.Tensor,
-        decoder_inputs: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
-        context = self.decoder_context(torch.cat([quantized, map_features], dim=-1))
-        steps = self.config.max_len + 1
-        if self.config.decoder_type == "autoregressive":
-            if decoder_inputs is None:
-                decoder_inputs = torch.full((patch.shape[0], steps), BOS, dtype=torch.long, device=patch.device)
-            positions = self.position_embedding(torch.arange(steps, device=patch.device))[None]
-            embedded = self.decoder_input_embedding(decoder_inputs) + positions
-            decoded, _ = self.decoder_gru(embedded, context.unsqueeze(0))
-            return self.output(decoded)
-        positions = self.position_embedding(torch.arange(steps, device=patch.device))[None].expand(patch.shape[0], -1, -1)
-        repeated_context = context[:, None].expand(-1, steps, -1)
-        decoded = self.decoder(torch.cat([repeated_context, positions], dim=-1))
-        return self.output(decoded)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        map_input = torch.cat([patch, distance], dim=1)
+        map_features, spatial = self.map_encoder.forward_with_spatial(map_input)
+        memory = self.decoder_memory_projection(spatial.permute(0, 2, 3, 1).flatten(1, 2))
+        rows = self.decoder_memory_row(torch.arange(spatial.shape[-2], device=spatial.device))
+        cols = self.decoder_memory_col(torch.arange(spatial.shape[-1], device=spatial.device))
+        memory = memory + (rows[:, None] + cols[None, :]).reshape(1, -1, rows.shape[-1])
+        return self.decoder_context(torch.cat([quantized, map_features], dim=-1)), memory
 
-    def _continuation_logits(
+    def _decode_from_context(
+        self, context: torch.Tensor, memory: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode all positions jointly from a code/map token and queries.
+
+        Sequence element 0 is the fused code+map token.  Elements 1..L are
+        position queries with the same conditioning added.  No causal mask is
+        used: action positions may reason jointly about turns and segment
+        shape, while the sole length head reads the updated conditioning token.
+        """
+        steps = self.config.max_len
+        positions = self.position_embedding(torch.arange(steps, device=context.device))[None]
+        queries = context[:, None] + positions
+        tokens = torch.cat([context[:, None], queries], dim=1)
+        decoded = self.decoder_transformer(tokens, memory)
+        decoded = self.decoder_norm(decoded)
+        return self.output(decoded[:, 1:]), self.length_head(decoded[:, 0])
+
+    def decode_outputs(
         self,
         patch: torch.Tensor,
         distance: torch.Tensor,
         quantized: torch.Tensor,
-        decoder_inputs: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return a distinct continue-vs-stop logit for autoregressive decoding."""
-        if self.config.decoder_type != "autoregressive":
-            return torch.zeros(decoder_inputs.shape, dtype=quantized.dtype, device=quantized.device)
-        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
-        context = self.decoder_context(torch.cat([quantized, map_features], dim=-1))
-        steps = decoder_inputs.shape[1]
-        positions = self.position_embedding(torch.arange(steps, device=patch.device))[None]
-        embedded = self.decoder_input_embedding(decoder_inputs) + positions
-        decoded, _ = self.decoder_gru(embedded, context.unsqueeze(0))
-        return self.continuation_head(decoded).squeeze(-1)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict all actions and the sole sequence-length decision at once."""
+        context, memory = self._decoder_context(patch, distance, quantized)
+        action_logits, length_logits = self._decode_from_context(context, memory)
+        # A code carries a coarse duration prior in addition to the map-aware
+        # position-query prediction.  This is still one independent length
+        # decision, not an EOS/continuation mechanism.
+        code_distances = torch.cdist(quantized, self.codebook.weight).square()
+        codes = code_distances.argmin(dim=-1)
+        return action_logits, length_logits + self.code_length_logits[codes]
 
     def forward(
         self,
@@ -154,21 +346,26 @@ class ConditionalVQVAE(nn.Module):
         lengths: torch.Tensor,
         semantics: torch.Tensor | None = None,
         quantize: bool = True,
+        compute_safety: bool = False,
     ) -> dict[str, torch.Tensor]:
         latent, quantized, codes = self.encode(patch, distance, actions, lengths)
         straight_through = latent + (quantized - latent).detach() if quantize else latent
-        decoder_inputs, targets = self._targets(actions, lengths)
-        logits = self.decode_logits(patch, distance, straight_through, decoder_inputs)
-        reconstruction = F.cross_entropy(logits.reshape(-1, DECODER_VOCAB), targets.reshape(-1), ignore_index=-100)
-        continuation_targets = ((targets >= 0) & (targets != EOS)).to(logits.dtype)
-        continuation_mask = targets != -100
-        continuation_logits = self._continuation_logits(patch, distance, straight_through, decoder_inputs)
-        if self.config.decoder_type == "autoregressive":
-            continuation_loss = F.binary_cross_entropy_with_logits(
-                continuation_logits[continuation_mask], continuation_targets[continuation_mask]
+        targets, length_targets = self._targets(actions, lengths)
+        logits, length_logits = self.decode_outputs(patch, distance, straight_through)
+        reconstruction = F.cross_entropy(logits.reshape(-1, NUM_ACTIONS), targets.reshape(-1), ignore_index=-100)
+        length_loss = F.cross_entropy(length_logits, length_targets)
+        if compute_safety:
+            static_safety_loss = self._static_safety_loss(patch, logits, actions, lengths)
+            rollout_static_safety_loss = self._rollout_static_safety_loss(
+                patch, logits, length_logits.detach().argmax(dim=-1).add(1)
+            )
+            unsafe_action_margin_loss = self._unsafe_action_margin_loss(
+                patch, logits, length_logits.detach().argmax(dim=-1).add(1)
             )
         else:
-            continuation_loss = logits.new_zeros(())
+            static_safety_loss = logits.new_zeros(())
+            rollout_static_safety_loss = logits.new_zeros(())
+            unsafe_action_margin_loss = logits.new_zeros(())
         codebook_loss = F.mse_loss(quantized, latent.detach()) if quantize else latent.new_zeros(())
         commitment = F.mse_loss(latent, quantized.detach()) if quantize else latent.new_zeros(())
         distances = torch.cdist(latent, self.codebook.weight).square()
@@ -177,15 +374,32 @@ class ConditionalVQVAE(nn.Module):
             mean_assignment
             * (mean_assignment.clamp_min(1e-8).log() + torch.log(torch.tensor(float(self.config.codebook_size), device=patch.device)))
         ).sum()
-        semantic_logits = self.semantic_head(straight_through)
+        assignment_logits = -distances / self.config.code_semantic_temperature
+        soft_assignment = assignment_logits.softmax(dim=-1)
+        # Attribute supervision must shape the hard code used at inference.
+        # This straight-through assignment keeps a differentiable path to the
+        # latent/codebook but evaluates as exactly one code row.
+        hard_assignment = F.one_hot(codes, num_classes=self.config.codebook_size).to(latent.dtype)
+        attribute_assignment = hard_assignment + soft_assignment - soft_assignment.detach()
+        code_semantic_logits = attribute_assignment @ self.code_semantic_logits
+        code_length_logits = attribute_assignment @ self.code_length_logits
+        semantic_logits = self.semantic_head(straight_through) + code_semantic_logits
         semantic_loss = F.cross_entropy(semantic_logits, semantics, weight=self.semantic_class_weights) if semantics is not None else latent.new_zeros(())
+        code_semantic_loss = (
+            F.cross_entropy(code_semantic_logits, semantics, weight=self.semantic_class_weights)
+            if semantics is not None
+            else latent.new_zeros(())
+        )
+        code_length_loss = F.cross_entropy(code_length_logits, length_targets)
         loss = (
-            reconstruction
+            self.config.reconstruction_weight * reconstruction
             + codebook_loss
             + self.config.commitment_beta * commitment
             + (self.config.diversity_weight * uniform_kl if quantize else 0.0)
             + self.config.semantic_weight * semantic_loss
-            + self.config.continuation_weight * continuation_loss
+            + self.config.length_weight * length_loss
+            + self.config.code_semantic_weight * code_semantic_loss
+            + self.config.code_length_weight * code_length_loss
         )
         return {
             "loss": loss,
@@ -194,9 +408,14 @@ class ConditionalVQVAE(nn.Module):
             "commitment_loss": commitment,
             "diversity_loss": uniform_kl,
             "semantic_loss": semantic_loss,
-            "continuation_loss": continuation_loss,
-            "continuation_logits": continuation_logits,
-            "continuation_targets": continuation_targets,
+            "code_semantic_loss": code_semantic_loss,
+            "code_length_loss": code_length_loss,
+            "length_loss": length_loss,
+            "static_safety_loss": static_safety_loss,
+            "rollout_static_safety_loss": rollout_static_safety_loss,
+            "unsafe_action_margin_loss": unsafe_action_margin_loss,
+            "length_logits": length_logits,
+            "length_targets": length_targets,
             "semantic_logits": semantic_logits,
             "logits": logits,
             "targets": targets,
@@ -223,100 +442,36 @@ class ConditionalVQVAE(nn.Module):
         static_safe: bool = False,
     ) -> list[list[int]]:
         quantized = self.codebook(codes)
-        if self.config.decoder_type == "autoregressive":
-            return self._decode_autoregressive(patch, distance, quantized, static_safe)
-        tokens = self.decode_logits(patch, distance, quantized).argmax(dim=-1).tolist()
-        if static_safe:
-            logits = self.decode_logits(patch, distance, quantized)
-            tokens = []
-            radius_x, radius_y = patch.shape[-2] // 2, patch.shape[-1] // 2
-            for index, row in enumerate(logits):
-                x, y = radius_x, radius_y
-                sequence: list[int] = []
-                for scores in row:
-                    selected = EOS
-                    for token in scores.argsort(descending=True).tolist():
-                        if token == EOS:
-                            selected = EOS
-                            break
-                        dx, dy = ACTION_TO_DELTA[int(token)]
-                        nx, ny = x + dx, y + dy
-                        if 0 <= nx < patch.shape[-2] and 0 <= ny < patch.shape[-1] and float(patch[index, 0, nx, ny]) <= 0.5:
-                            selected = int(token)
-                            x, y = nx, ny
-                            break
-                    if selected == EOS:
-                        break
-                    sequence.append(selected)
-                    if len(sequence) >= self.config.max_len:
-                        break
-                tokens.append(sequence)
-            return tokens
-        sequences: list[list[int]] = [[] for _ in range(patch.shape[0])]
-        for i, row in enumerate(tokens):
-            for token in row:
-                if token == EOS:
-                    break
-                if token < EOS and len(sequences[i]) < self.config.max_len:
-                    sequences[i].append(int(token))
-        return sequences
+        logits, length_logits = self.decode_outputs(patch, distance, quantized)
+        lengths = length_logits.argmax(dim=-1).add_(1)
+        actions_out = logits.argmax(dim=-1)
+        if not static_safe:
+            return [actions_out[index, : int(length)].tolist() for index, length in enumerate(lengths.tolist())]
 
-    @torch.no_grad()
-    def _decode_autoregressive(
-        self,
-        patch: torch.Tensor,
-        distance: torch.Tensor,
-        quantized: torch.Tensor,
-        static_safe: bool,
-    ) -> list[list[int]]:
-        """Vectorised autoregressive decode with a static-map hard mask.
-
-        The sequence recurrence is necessarily step-wise, but each step picks
-        legal actions for every candidate in one tensor operation. This avoids
-        per-sample argsort/tolist/Python loops in the top-k decoder path.
-        """
-        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
-        hidden = self.decoder_context(torch.cat([quantized, map_features], dim=-1)).unsqueeze(0)
+        # The model is parallel: this deterministic legality pass does not
+        # feed an action back to the decoder and therefore cannot accumulate
+        # autoregressive prediction error.
         batch, height, width = patch.shape[0], patch.shape[-2], patch.shape[-1]
-        previous = torch.full((batch,), BOS, dtype=torch.long, device=patch.device)
-        active = torch.ones(batch, dtype=torch.bool, device=patch.device)
         positions = torch.tensor([height // 2, width // 2], device=patch.device, dtype=torch.long).expand(batch, -1).clone()
-        deltas = torch.tensor([ACTION_TO_DELTA[action] for action in range(EOS)], device=patch.device, dtype=torch.long)
-        actions_out = torch.zeros((batch, self.config.max_len), device=patch.device, dtype=torch.long)
-        emitted = torch.zeros((batch, self.config.max_len), device=patch.device, dtype=torch.bool)
+        deltas = torch.tensor([ACTION_TO_DELTA[action] for action in range(NUM_ACTIONS)], device=patch.device, dtype=torch.long)
         batch_index = torch.arange(batch, device=patch.device)[:, None]
         for step in range(self.config.max_len):
-            embedded = self.decoder_input_embedding(previous) + self.position_embedding.weight[step]
-            decoded, hidden = self.decoder_gru(embedded[:, None], hidden)
-            action_logits = self.output(decoded[:, 0])
-            continue_logits = self.continuation_head(decoded[:, 0]).squeeze(-1)
-            emit = active & (torch.sigmoid(continue_logits) >= 0.5)
-            logits = action_logits[:, :EOS]
-            if static_safe:
-                destinations = positions[:, None, :] + deltas[None, :, :]
-                inside = (
-                    (destinations[..., 0] >= 0)
-                    & (destinations[..., 0] < height)
-                    & (destinations[..., 1] >= 0)
-                    & (destinations[..., 1] < width)
-                )
-                safe_x = destinations[..., 0].clamp(0, height - 1)
-                safe_y = destinations[..., 1].clamp(0, width - 1)
-                free = inside & (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
-                # Waiting preserves the current position and remains legal.
-                free[:, 0] = True
-                logits = logits.masked_fill(~free, -torch.inf)
-            selected = logits.argmax(dim=-1)
+            destinations = positions[:, None, :] + deltas[None, :, :]
+            inside = (
+                (destinations[..., 0] >= 0)
+                & (destinations[..., 0] < height)
+                & (destinations[..., 1] >= 0)
+                & (destinations[..., 1] < width)
+            )
+            safe_x = destinations[..., 0].clamp(0, height - 1)
+            safe_y = destinations[..., 1].clamp(0, width - 1)
+            free = inside & (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
+            free[:, 0] = True  # WAIT is always statically legal.
+            selected = logits[:, step].masked_fill(~free, -torch.inf).argmax(dim=-1)
             actions_out[:, step] = selected
-            emitted[:, step] = emit
-            selected_destinations = positions + deltas[selected]
-            positions = torch.where(emit[:, None], selected_destinations, positions)
-            previous = torch.where(emit, selected, previous)
-            active = emit
-            if not bool(active.any()):
-                break
-        lengths = emitted.sum(dim=-1).tolist()
-        return [actions_out[index, : int(length)].tolist() for index, length in enumerate(lengths)]
+            active = step < lengths
+            positions = torch.where(active[:, None], positions + deltas[selected], positions)
+        return [actions_out[index, : int(length)].tolist() for index, length in enumerate(lengths.tolist())]
 
     def checkpoint(self) -> dict:
         return {"config": asdict(self.config), "state_dict": self.state_dict()}

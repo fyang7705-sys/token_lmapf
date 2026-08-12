@@ -34,7 +34,7 @@ experiments:
     # a subset of the maps declared by this YAML.
     grid_search:
       # num_agents: [8]
-      num_agents: [32, 64, 96]
+      num_agents: [32, 48, 64]
 data:
   # The initial 30-episode run established a working controller but left the
   # code policy with only a few thousand natural Event labels.  Use a larger
@@ -55,25 +55,39 @@ tokenizer:
   batch_size: 192
   # Parallel JSONL decode + pinned H2D copies; 0 disables worker processes.
   num_workers: 4
+  # Representation-learning epochs. Training automatically follows with one
+  # decoder-only safety epoch using the fixed validated safety curriculum.
   epochs: 10
   warmup_epochs: 2
   learning_rate: 0.0005
   commitment_beta: 0.25
   diversity_weight: 0.1
   semantic_weight: 0.5
-  decoder_type: autoregressive
-  continuation_weight: 0.5
+  # Keep MapEncoder unchanged. A code+global-map token and 8 position queries
+  # pass through two non-causal attention layers; a separate head selects 1..8.
+  decoder_type: parallel_transformer_length
+  length_weight: 0.5
+  decoder_heads: 4
+  decoder_layers: 2
+  decoder_feedforward_dim: 384
+  decoder_dropout: 0.0
+  # Decoder-only final safety epoch weights.
+  static_safety_weight: 0.5
+  rollout_static_safety_weight: 0.15
+  unsafe_action_margin_weight: 0.10
+  # Do not carry continuous-latent Adam moments across VQ k-means init.
+  reset_optimizer_after_codebook_init: true
   # Preserve the natural prefix length distribution while mildly upweighting
   # long prefixes: 0=raw distribution, 1=uniform over lengths 1..max_len.
   prefix_uniform_length_mix: 0.35
-  # Monitor validation loss. A null target disables threshold stopping; patience
-  # stops after consecutive epochs without a min_delta-sized improvement.
+  # Stop representation learning early when it converges, then immediately
+  # run the mandatory decoder-only safety epoch.
   target_val_loss: null
   early_stopping_patience: 2
   early_stopping_min_delta: 0.001
 policy:
   hidden_dim: 96
-  map_channels: 5
+  # Static obstacle, current agent occupancy and distance guidance.
   # Keep map cells as spatial tokens and condition token choice on the four
   # most recent completed token decisions.
   history_length: 4
@@ -92,15 +106,12 @@ policy:
 evaluation:
   episodes: 6
   steps: 128
-  # Cache static-patch/code decoder outputs, so retaining ten alternatives no
-  # longer repeatedly unrolls identical autoregressive macros.
-  top_k: 6
-  # Batched token inference ranks candidates by cached global distance-field
-  # progress, while keeping a small preference for useful long macros.
-  length_bonus: 0.03
-  field_progress_weight: 0.75
-  field_regression_penalty: 1.5
+  # Cache static-patch/code decoder outputs, so retaining four alternatives
+  # does not repeatedly reconstruct the same parallel macro.
+  top_k: 4
   inference_threads: 4
+  # These 11x11 event batches are too small to amortize CUDA launch overhead.
+  inference_device: cpu
   # When enabled, save one self-contained SVG animation per evaluated
   # controller/episode under runs/<run_name>/visualizations/.
   animation: true
