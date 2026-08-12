@@ -70,18 +70,18 @@ def diagnose(run_dir: Path, method: str, device: torch.device, top_k: int = 10) 
         lengths = batch["length"].to(device)
         goal_delta = batch["goal_delta"].to(device)
         dynamic = batch["dynamic"].to(device)
-        route = batch["route"].to(device)
         distance = batch["distance"].to(device)
-        labels = tokenizer.encode_codes(patch, actions, lengths)
-        logits = policy(patch, goal_delta, dynamic, route, distance)
+        labels = tokenizer.encode_codes(patch, distance, actions, lengths)
+        logits = policy(patch, goal_delta, dynamic, distance)
         k = min(top_k, logits.shape[-1])
         top = logits.topk(k, dim=-1).indices
         counts["label_top1"] += int((top[:, 0] == labels).sum())
         counts["label_top5"] += int((top[:, : min(5, k)] == labels[:, None]).any(dim=-1).sum())
         counts["label_top10"] += int((top == labels[:, None]).any(dim=-1).sum())
-        oracle_decoded = tokenizer.decode_codes(patch, labels)
+        oracle_decoded = tokenizer.decode_codes(patch, distance, labels)
         top_decoded = tokenizer.decode_codes(
             patch[:, None].expand(-1, k, -1, -1, -1).reshape(-1, *patch.shape[1:]),
+            distance[:, None].expand(-1, k, -1, -1, -1).reshape(-1, *distance.shape[1:]),
             top.reshape(-1),
         )
         for index in range(len(labels)):

@@ -159,8 +159,8 @@ def initialize_codebook_kmeans(
     model.eval()
     latents = []
     for batch in _loader(dataset, batch_size, device, seed, num_workers=num_workers):
-        patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
-        latents.append(model.encode(patch, actions, lengths)[0])
+        patch, distance, actions, lengths = _move(batch, device, ("patch", "distance", "actions", "length"))
+        latents.append(model.encode(patch, distance, actions, lengths)[0])
     points = torch.cat(latents)
     if len(points) > 20_000:
         points = points[torch.randperm(len(points), device=device)[:20_000]]
@@ -206,9 +206,9 @@ def tokenizer_metrics(model: ConditionalVQVAE, loader: DataLoader, device: torch
     static_known_safe = 0
     batches = tqdm(loader, desc=desc, unit="batch", leave=False) if desc else loader
     for batch in batches:
-        patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
+        patch, distance, actions, lengths = _move(batch, device, ("patch", "distance", "actions", "length"))
         semantics = batch["semantic_id"].to(device)
-        output = model(patch, actions, lengths, semantics)
+        output = model(patch, distance, actions, lengths, semantics)
         batch_size = patch.shape[0]
         total_loss += float(output["loss"]) * batch_size
         total_continuation_loss += float(output["continuation_loss"]) * batch_size
@@ -219,7 +219,7 @@ def tokenizer_metrics(model: ConditionalVQVAE, loader: DataLoader, device: torch
         mask = targets != -100
         correct_tokens += int(((predicted == targets) & mask).sum())
         total_tokens += int(mask.sum())
-        decoded = model.decode_codes(patch, output["codes"])
+        decoded = model.decode_codes(patch, distance, output["codes"])
         for i, sequence in enumerate(decoded):
             truth = actions[i, : int(lengths[i])].tolist()
             exact += int(sequence == truth)
@@ -311,8 +311,8 @@ def codebook_profiles(
         for code in range(model.config.codebook_size)
     }
     for batch in _loader(dataset, batch_size, device, 0, num_workers=num_workers):
-        patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
-        codes = model.encode_codes(patch, actions, lengths).cpu().tolist()
+        patch, distance, actions, lengths = _move(batch, device, ("patch", "distance", "actions", "length"))
+        codes = model.encode_codes(patch, distance, actions, lengths).cpu().tolist()
         for code, index in zip(codes, batch["index"].tolist()):
             record = dataset.record(int(index))
             profile = profiles[int(code)]
@@ -414,9 +414,18 @@ def train_tokenizer(
         train_loss = train_continuation_loss = torch.zeros((), device=device)
         seen = 0
         for batch in tqdm(train_loader, desc=f"  epoch {epoch} train", unit="batch", leave=False):
-            patch, actions, lengths, semantics = _move(batch, device, ("patch", "actions", "length", "semantic_id"))
+            patch, distance, actions, lengths, semantics = _move(
+                batch, device, ("patch", "distance", "actions", "length", "semantic_id")
+            )
             optimizer.zero_grad(set_to_none=True)
-            output = model(patch, actions, lengths, semantics, quantize=epoch > warmup_epochs)
+            output = model(
+                patch,
+                distance,
+                actions,
+                lengths,
+                semantics,
+                quantize=epoch > warmup_epochs,
+            )
             output["loss"].backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
@@ -506,8 +515,8 @@ def encode_labels(
 ) -> torch.Tensor:
     labels = []
     for batch in _loader(dataset, batch_size, device, 0, num_workers=num_workers):
-        patch, actions, lengths = _move(batch, device, ("patch", "actions", "length"))
-        labels.append(model.encode_codes(patch, actions, lengths).cpu())
+        patch, distance, actions, lengths = _move(batch, device, ("patch", "distance", "actions", "length"))
+        labels.append(model.encode_codes(patch, distance, actions, lengths).cpu())
     return torch.cat(labels) if labels else torch.empty(0, dtype=torch.long)
 
 
@@ -520,13 +529,13 @@ def policy_metrics(model: TokenPolicy, loader: DataLoader, device: torch.device,
     total = 0
     batches = tqdm(loader, desc=desc, unit="batch", leave=False) if desc else loader
     for batch in batches:
-        patch, goal, dynamic, route, distance, history_patches, history_codes, history_metadata, history_mask, labels = _move(
+        patch, goal, dynamic, distance, history_patches, history_codes, history_metadata, history_mask, labels = _move(
             batch,
             device,
-            ("patch", "goal_delta", "dynamic", "route", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
+            ("patch", "goal_delta", "dynamic", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
         )
         logits = model(
-            patch, goal, dynamic, route, distance,
+            patch, goal, dynamic, distance,
             history_patches=history_patches,
             history_codes=history_codes,
             history_metadata=history_metadata,
@@ -583,9 +592,8 @@ def train_policy(
         for split, dataset in segments.items()
     }
     history_length = int(train_cfg.get("history_length", 4))
-    map_channels = int(train_cfg.get("map_channels", 3))
     datasets = {
-        split: TokenPolicyDataset(segments[split], labels[split], history_length=history_length, map_channels=map_channels)
+        split: TokenPolicyDataset(segments[split], labels[split], history_length=history_length)
         for split in segments
     }
     loaders = {
@@ -601,7 +609,6 @@ def train_policy(
     config = PolicyConfig(
         codebook_size=tokenizer.config.codebook_size,
         hidden_dim=int(train_cfg["hidden_dim"]),
-        map_channels=map_channels,
         history_length=history_length,
         num_heads=int(train_cfg.get("num_heads", 4)),
         num_layers=int(train_cfg.get("num_layers", 2)),
@@ -626,14 +633,14 @@ def train_policy(
         loss_sum = torch.zeros((), device=device)
         total = 0
         for batch in tqdm(loaders["train"], desc=f"  epoch {epoch} train", unit="batch", leave=False):
-            patch, goal, dynamic, route, distance, history_patches, history_codes, history_metadata, history_mask, target = _move(
+            patch, goal, dynamic, distance, history_patches, history_codes, history_metadata, history_mask, target = _move(
                 batch,
                 device,
-                ("patch", "goal_delta", "dynamic", "route", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
+                ("patch", "goal_delta", "dynamic", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
             )
             optimizer.zero_grad(set_to_none=True)
             logits = model(
-                patch, goal, dynamic, route, distance,
+                patch, goal, dynamic, distance,
                 history_patches=history_patches,
                 history_codes=history_codes,
                 history_metadata=history_metadata,

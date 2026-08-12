@@ -10,7 +10,7 @@ import torch
 
 from .constants import ACTION_TO_DELTA, WAIT, apply_action
 from .coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
-from .geometry import distance_field, distance_patch_from_field, route_patch_from_successors, route_successor_field
+from .geometry import distance_field, distance_patch_from_field
 from .models import load_policy, load_tokenizer
 from .reservation import Conflict, ReservationTable
 
@@ -54,18 +54,13 @@ class TokenLMAPFInference:
             torch.set_num_threads(int(cfg.inference_threads))
         self.tokenizer = load_tokenizer(str(Path(cfg.tokenizer_path).resolve()), self.device)
         self.policy = load_policy(str(Path(cfg.policy_path).resolve()), self.device)
-        # Token decoding is conditioned only on the static local obstacle
-        # patch and a code.  Preserve this cache across episode resets: it is
-        # safe across maps because the complete patch bytes are part of the
-        # key, and it avoids repeatedly unrolling the autoregressive decoder
-        # for common corridor/corner geometries.
+        # Token decoding is conditioned on the obstacle and distance patches.
+        # Preserve this cache across episode resets for repeated conditions.
         self._decoded_token_cache: dict[tuple[bytes, int], list[int]] = {}
         # Persist static-map guidance across episode resets. The controller is
         # reused by native POGEMA evaluation, while the byte key prevents
         # fields from one map ever being applied to another.
-        self._map_guidance_cache: dict[
-            tuple[tuple[int, int], bytes], tuple[dict[tuple[int, int], np.ndarray], dict[tuple[int, int], np.ndarray]]
-        ] = {}
+        self._map_guidance_cache: dict[tuple[tuple[int, int], bytes], dict[tuple[int, int], np.ndarray]] = {}
         self.reset_states()
 
     def reset_states(self) -> None:
@@ -97,7 +92,6 @@ class TokenLMAPFInference:
         self.inference_batch_sizes: list[int] = []
         self.global_guidance_uses = 0
         self.global_distance_fields: dict[tuple[int, int], np.ndarray] = {}
-        self.global_route_successors: dict[tuple[int, int], np.ndarray] = {}
         self.global_distance_field_cache_misses = 0
         self.global_guidance_precomputed = 0
         self.guidance_precompute_runtime = 0.0
@@ -183,15 +177,13 @@ class TokenLMAPFInference:
     def _precompute_guidance(self, grid: np.ndarray, targets: set[tuple[int, int]]) -> None:
         start = time.perf_counter()
         map_key = (tuple(int(value) for value in grid.shape), grid.tobytes())
-        fields, successors = self._map_guidance_cache.setdefault(map_key, ({}, {}))
+        fields = self._map_guidance_cache.setdefault(map_key, {})
         self.global_distance_fields = fields
-        self.global_route_successors = successors
         for goal in targets:
             if goal in fields:
                 continue
             field = distance_field(grid, goal)
             fields[goal] = field
-            successors[goal] = route_successor_field(grid, field)
             self.global_distance_field_cache_misses += 1
             self.global_guidance_precomputed += 1
         self.guidance_precompute_runtime += time.perf_counter() - start
@@ -237,8 +229,8 @@ class TokenLMAPFInference:
             path.append(destination)
         return path
 
-    def _guidance_channels(self, obs: dict, patch_shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-        """Follower route plus MAPF-GPT cost-to-go guidance, projected to local FOV."""
+    def _distance_channel(self, obs: dict, patch_shape: tuple[int, int]) -> np.ndarray:
+        """Project the precomputed global cost-to-go field into local FOV."""
         if {"global_obstacles", "global_xy", "global_target_xy"}.issubset(obs):
             grid = np.asarray(obs["global_obstacles"], dtype=np.uint8)
             start = tuple(int(v) for v in obs["global_xy"])
@@ -249,21 +241,18 @@ class TokenLMAPFInference:
                 # target stream. Normal POGEMA evaluation prewarms all goals.
                 self._precompute_guidance(grid, {goal})
                 field = self.global_distance_fields[goal]
-            successor = self.global_route_successors[goal]
-            route = route_patch_from_successors(successor, start, self.cfg.patch_radius)
             distance = distance_patch_from_field(field, start, self.cfg.patch_radius)
-            if route.shape == patch_shape and distance.shape == patch_shape:
+            if distance.shape == patch_shape:
                 self.global_guidance_uses += 1
-                return route, distance
-        zeros = np.zeros(patch_shape, dtype=np.float32)
-        return zeros, zeros
+                return distance
+        return np.zeros(patch_shape, dtype=np.float32)
 
     def _candidate_input(
         self,
         obs: dict,
         agent: int,
         reservations: ReservationTable,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bytes]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bytes]:
         """Prepare one policy observation; policy/decode are batched later."""
         patch_np = np.asarray(obs["obstacles"], dtype=np.float32)
         agents_np = np.asarray(obs["agents"], dtype=np.float32).copy()
@@ -285,12 +274,16 @@ class TokenLMAPFInference:
                 reservation_channel[x, y] = 1.0
         patch = torch.from_numpy(patch_np[None, None])
         dynamic = torch.from_numpy(np.stack([agents_np, reservation_channel])[None])
-        route_np, distance_np = self._guidance_channels(obs, patch_np.shape)
-        route = torch.from_numpy(route_np[None, None])
+        distance_np = self._distance_channel(obs, patch_np.shape)
         distance = torch.from_numpy(distance_np[None, None])
-        relative_goal = [float(target - current) for target, current in zip(obs["target_xy"], obs.get("xy", (0, 0)))]
-        goal = torch.tensor([[relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]]]).clamp(-2, 2)
-        return patch, goal, dynamic, route, distance, patch_np.tobytes()
+        state = self.states[agent]
+        relative_goal = (state.goal[0] - state.position[0], state.goal[1] - state.position[1])
+        goal = torch.tensor(
+            [[relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]]],
+            dtype=torch.float32,
+        ).clamp(-2, 2)
+        decoder_map = np.stack([patch_np, distance_np])
+        return patch, goal, dynamic, distance, decoder_map.tobytes()
 
     def _field_progress(self, agent: int, actions: list[int]) -> float:
         """Static shortest-path progress of a complete macro in the global map.
@@ -389,14 +382,12 @@ class TokenLMAPFInference:
         patches = torch.cat([item[0] for item in prepared], dim=0).to(self.device)
         goals = torch.cat([item[1] for item in prepared], dim=0).to(self.device)
         dynamics = torch.cat([item[2] for item in prepared], dim=0).to(self.device)
-        routes = torch.cat([item[3] for item in prepared], dim=0).to(self.device)
-        distances = torch.cat([item[4] for item in prepared], dim=0).to(self.device)
+        distances = torch.cat([item[3] for item in prepared], dim=0).to(self.device)
         history_features, history_codes, history_metadata, history_mask = self._history_batch(agents)
         logits, summaries = self.policy.forward_with_cached_history(
             patches,
             goals,
             dynamics,
-            routes,
             distances,
             history_features,
             history_codes,
@@ -411,7 +402,7 @@ class TokenLMAPFInference:
         score_rows = log_probs.gather(1, top_codes).cpu().tolist()
         decoded: list[list[int] | None] = [None] * (len(agents) * count)
         misses: list[int] = []
-        for row, (_, _, _, _, _, patch_key) in enumerate(prepared):
+        for row, (_, _, _, _, patch_key) in enumerate(prepared):
             for rank, code in enumerate(code_rows[row]):
                 index = row * count + rank
                 cached = self._decoded_token_cache.get((patch_key, int(code)))
@@ -425,13 +416,14 @@ class TokenLMAPFInference:
             source_rows = torch.tensor([index // count for index in misses], device=self.device)
             decoded_misses = self.tokenizer.decode_codes(
                 patches.index_select(0, source_rows),
+                distances.index_select(0, source_rows),
                 top_codes.reshape(-1)[misses],
                 static_safe=bool(getattr(self.cfg, "static_safe_decode", True)),
             )
             for index, actions in zip(misses, decoded_misses):
                 row = index // count
                 code = int(top_codes.reshape(-1)[index])
-                patch_key = prepared[row][5]
+                patch_key = prepared[row][4]
                 cached_actions = list(actions)
                 self._decoded_token_cache[(patch_key, code)] = cached_actions
                 decoded[index] = cached_actions

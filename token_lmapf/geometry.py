@@ -20,9 +20,8 @@ def neighbors(grid: np.ndarray, pos: tuple[int, int]) -> list[tuple[int, int]]:
 
 def extract_patch(grid: np.ndarray, center: tuple[int, int], radius: int, pad: int = 1) -> np.ndarray:
     size = 2 * radius + 1
-    # ``grid`` is usually a uint8 obstacle map, but route and distance fields
-    # are float32.  Forcing every patch to uint8 silently destroys distance
-    # deltas (and turns negative values into 255), so preserve the input dtype.
+    # ``grid`` is usually a uint8 obstacle map, but distance fields are
+    # float32. Preserve the input dtype so cost-to-go deltas are not lost.
     out = np.full((size, size), pad, dtype=grid.dtype)
     x0, y0 = center
     x1, x2 = max(0, x0 - radius), min(grid.shape[0], x0 + radius + 1)
@@ -59,34 +58,6 @@ def connected(grid: np.ndarray) -> bool:
     return len(seen) == len(free)
 
 
-def shortest_path(grid: np.ndarray, start: tuple[int, int], goal: tuple[int, int]) -> list[tuple[int, int]]:
-    if start == goal:
-        return [start]
-    queue = deque([start])
-    parent: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
-    while queue:
-        cur = queue.popleft()
-        for nxt in neighbors(grid, cur):
-            if nxt in parent:
-                continue
-            parent[nxt] = cur
-            if nxt == goal:
-                path = [nxt]
-                while path[-1] != start:
-                    path.append(parent[path[-1]])  # type: ignore[arg-type]
-                return list(reversed(path))
-            queue.append(nxt)
-    return [start]
-
-
-def route_patch(grid: np.ndarray, start: tuple[int, int], goal: tuple[int, int], radius: int) -> np.ndarray:
-    """Follower-style global shortest-path guidance projected into a local patch."""
-    route = np.zeros_like(grid, dtype=np.float32)
-    for point in shortest_path(grid, start, goal):
-        route[point] = 1.0
-    return extract_patch(route, start, radius, pad=0).astype(np.float32)
-
-
 def distance_patch(grid: np.ndarray, start: tuple[int, int], goal: tuple[int, int], radius: int, clip: int = 20) -> np.ndarray:
     """MAPF-GPT-style local cost-to-go deltas, normalized around the ego agent."""
     return distance_patch_from_field(distance_field(grid, goal), start, radius, clip)
@@ -104,82 +75,6 @@ def distance_patch_from_field(field: np.ndarray, start: tuple[int, int], radius:
         reachable = local < limit
         guidance[reachable] = np.clip(local[reachable].astype(np.int64) - current, -clip, clip).astype(np.float32) / float(clip)
     return guidance
-
-
-def route_successor_field(grid: np.ndarray, field: np.ndarray) -> np.ndarray:
-    """Cache one deterministic shortest-path successor for every free cell.
-
-    The returned array stores absolute grid coordinates. It is computed once
-    per ``(static map, goal)`` and lets online route patches follow a route
-    without repeatedly enumerating grid neighbours.
-    """
-    rows, cols = grid.shape
-    limit = np.iinfo(np.int32).max
-    successor = np.full((rows, cols, 2), -1, dtype=np.int32)
-    # Candidate order is lexicographic coordinate order for ties, matching
-    # ``min(candidates, key=(field, point))`` in the former route tracer.
-    # Axis 0: up, left, right, down.
-    candidates = np.full((4, rows, cols), limit, dtype=np.int32)
-    candidates[0, 1:, :] = field[:-1, :]
-    candidates[1, :, 1:] = field[:, :-1]
-    candidates[2, :, :-1] = field[:, 1:]
-    candidates[3, :-1, :] = field[1:, :]
-    best_direction = candidates.argmin(axis=0)
-    best_distance = candidates.min(axis=0)
-    valid = (field > 0) & (field < limit) & (best_distance < field)
-    x, y = np.indices((rows, cols), dtype=np.int32)
-    delta_x = np.asarray([-1, 0, 0, 1], dtype=np.int32)
-    delta_y = np.asarray([0, -1, 1, 0], dtype=np.int32)
-    successor[..., 0][valid] = x[valid] + delta_x[best_direction[valid]]
-    successor[..., 1][valid] = y[valid] + delta_y[best_direction[valid]]
-    goal = field == 0
-    successor[..., 0][goal] = x[goal]
-    successor[..., 1][goal] = y[goal]
-    return successor
-
-
-def route_patch_from_successors(successor: np.ndarray, start: tuple[int, int], radius: int) -> np.ndarray:
-    """Build the local binary route channel from a cached successor field."""
-    size = 2 * radius + 1
-    route = np.zeros((size, size), dtype=np.float32)
-    rows, cols = successor.shape[:2]
-    current = start
-    seen: set[tuple[int, int]] = set()
-    # A shortest path cannot need more than the number of grid cells; the
-    # guard also makes malformed successor maps harmless.
-    for _ in range(rows * cols):
-        x, y = current
-        if not (0 <= x < rows and 0 <= y < cols) or current in seen:
-            break
-        seen.add(current)
-        local_x, local_y = x - start[0] + radius, y - start[1] + radius
-        if not (0 <= local_x < size and 0 <= local_y < size):
-            break
-        route[local_x, local_y] = 1.0
-        nxt = tuple(int(value) for value in successor[x, y])
-        if nxt == (-1, -1) or nxt == current:
-            break
-        current = nxt
-    return route
-
-
-def route_patch_from_field(grid: np.ndarray, field: np.ndarray, start: tuple[int, int], radius: int) -> np.ndarray:
-    """Recover a deterministic shortest-path trace from a cached distance field."""
-    route = np.zeros_like(grid, dtype=np.float32)
-    current = start
-    max_distance = int(field[start])
-    if max_distance >= np.iinfo(np.int32).max:
-        return extract_patch(route, start, radius, pad=0).astype(np.float32)
-    for _ in range(max_distance + 1):
-        route[current] = 1.0
-        current_distance = int(field[current])
-        if current_distance == 0:
-            break
-        candidates = [point for point in neighbors(grid, current) if int(field[point]) < current_distance]
-        if not candidates:
-            break
-        current = min(candidates, key=lambda point: (int(field[point]), point))
-    return extract_patch(route, start, radius, pad=0).astype(np.float32)
 
 
 def distance_field(grid: np.ndarray, goal: tuple[int, int]) -> np.ndarray:

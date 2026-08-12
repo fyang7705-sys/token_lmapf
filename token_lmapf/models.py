@@ -19,9 +19,6 @@ class TokenizerConfig:
     diversity_weight: float = 0.1
     semantic_classes: int = 6
     semantic_weight: float = 0.2
-    # ``parallel`` is retained so checkpoints produced before autoregressive
-    # decoding can still be loaded.  New experiments should use
-    # ``autoregressive``.
     decoder_type: str = "parallel"
     continuation_weight: float = 0.5
 
@@ -51,7 +48,7 @@ class ConditionalVQVAE(nn.Module):
         super().__init__()
         self.config = config
         h, d = config.hidden_dim, config.embedding_dim
-        self.map_encoder = MapEncoder(h)
+        self.map_encoder = MapEncoder(h, channels=2)
         self.action_embedding = nn.Embedding(5, 24)
         self.action_encoder = nn.GRU(24, h, batch_first=True)
         self.to_latent = nn.Sequential(nn.Linear(2 * h, h), nn.ReLU(), nn.Linear(h, d))
@@ -72,8 +69,14 @@ class ConditionalVQVAE(nn.Module):
         self.semantic_head = nn.Sequential(nn.Linear(d, h), nn.ReLU(), nn.Linear(h, config.semantic_classes))
         self.register_buffer("semantic_class_weights", torch.ones(config.semantic_classes), persistent=False)
 
-    def encode(self, patch: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        map_features = self.map_encoder(patch)
+    def encode(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        actions: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
         embedded = self.action_embedding(actions)
         packed = nn.utils.rnn.pack_padded_sequence(embedded, lengths.clamp_min(1).cpu(), batch_first=True, enforce_sorted=False)
         _, hidden = self.action_encoder(packed)
@@ -103,8 +106,14 @@ class ConditionalVQVAE(nn.Module):
                 inputs[i, length] = actions[i, length - 1]
         return inputs, targets
 
-    def decode_logits(self, patch: torch.Tensor, quantized: torch.Tensor, decoder_inputs: torch.Tensor | None = None) -> torch.Tensor:
-        map_features = self.map_encoder(patch)
+    def decode_logits(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        quantized: torch.Tensor,
+        decoder_inputs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
         context = self.decoder_context(torch.cat([quantized, map_features], dim=-1))
         steps = self.config.max_len + 1
         if self.config.decoder_type == "autoregressive":
@@ -119,11 +128,17 @@ class ConditionalVQVAE(nn.Module):
         decoded = self.decoder(torch.cat([repeated_context, positions], dim=-1))
         return self.output(decoded)
 
-    def _continuation_logits(self, patch: torch.Tensor, quantized: torch.Tensor, decoder_inputs: torch.Tensor) -> torch.Tensor:
+    def _continuation_logits(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        quantized: torch.Tensor,
+        decoder_inputs: torch.Tensor,
+    ) -> torch.Tensor:
         """Return a distinct continue-vs-stop logit for autoregressive decoding."""
         if self.config.decoder_type != "autoregressive":
             return torch.zeros(decoder_inputs.shape, dtype=quantized.dtype, device=quantized.device)
-        map_features = self.map_encoder(patch)
+        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
         context = self.decoder_context(torch.cat([quantized, map_features], dim=-1))
         steps = decoder_inputs.shape[1]
         positions = self.position_embedding(torch.arange(steps, device=patch.device))[None]
@@ -131,15 +146,23 @@ class ConditionalVQVAE(nn.Module):
         decoded, _ = self.decoder_gru(embedded, context.unsqueeze(0))
         return self.continuation_head(decoded).squeeze(-1)
 
-    def forward(self, patch: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor, semantics: torch.Tensor | None = None, quantize: bool = True) -> dict[str, torch.Tensor]:
-        latent, quantized, codes = self.encode(patch, actions, lengths)
+    def forward(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        actions: torch.Tensor,
+        lengths: torch.Tensor,
+        semantics: torch.Tensor | None = None,
+        quantize: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        latent, quantized, codes = self.encode(patch, distance, actions, lengths)
         straight_through = latent + (quantized - latent).detach() if quantize else latent
         decoder_inputs, targets = self._targets(actions, lengths)
-        logits = self.decode_logits(patch, straight_through, decoder_inputs)
+        logits = self.decode_logits(patch, distance, straight_through, decoder_inputs)
         reconstruction = F.cross_entropy(logits.reshape(-1, DECODER_VOCAB), targets.reshape(-1), ignore_index=-100)
         continuation_targets = ((targets >= 0) & (targets != EOS)).to(logits.dtype)
         continuation_mask = targets != -100
-        continuation_logits = self._continuation_logits(patch, straight_through, decoder_inputs)
+        continuation_logits = self._continuation_logits(patch, distance, straight_through, decoder_inputs)
         if self.config.decoder_type == "autoregressive":
             continuation_loss = F.binary_cross_entropy_with_logits(
                 continuation_logits[continuation_mask], continuation_targets[continuation_mask]
@@ -182,17 +205,29 @@ class ConditionalVQVAE(nn.Module):
         }
 
     @torch.no_grad()
-    def encode_codes(self, patch: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        return self.encode(patch, actions, lengths)[2]
+    def encode_codes(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        actions: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.encode(patch, distance, actions, lengths)[2]
 
     @torch.no_grad()
-    def decode_codes(self, patch: torch.Tensor, codes: torch.Tensor, static_safe: bool = False) -> list[list[int]]:
+    def decode_codes(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        codes: torch.Tensor,
+        static_safe: bool = False,
+    ) -> list[list[int]]:
         quantized = self.codebook(codes)
         if self.config.decoder_type == "autoregressive":
-            return self._decode_autoregressive(patch, quantized, static_safe)
-        tokens = self.decode_logits(patch, quantized).argmax(dim=-1).tolist()
+            return self._decode_autoregressive(patch, distance, quantized, static_safe)
+        tokens = self.decode_logits(patch, distance, quantized).argmax(dim=-1).tolist()
         if static_safe:
-            logits = self.decode_logits(patch, quantized)
+            logits = self.decode_logits(patch, distance, quantized)
             tokens = []
             radius_x, radius_y = patch.shape[-2] // 2, patch.shape[-1] // 2
             for index, row in enumerate(logits):
@@ -227,14 +262,20 @@ class ConditionalVQVAE(nn.Module):
         return sequences
 
     @torch.no_grad()
-    def _decode_autoregressive(self, patch: torch.Tensor, quantized: torch.Tensor, static_safe: bool) -> list[list[int]]:
+    def _decode_autoregressive(
+        self,
+        patch: torch.Tensor,
+        distance: torch.Tensor,
+        quantized: torch.Tensor,
+        static_safe: bool,
+    ) -> list[list[int]]:
         """Vectorised autoregressive decode with a static-map hard mask.
 
         The sequence recurrence is necessarily step-wise, but each step picks
         legal actions for every candidate in one tensor operation. This avoids
         per-sample argsort/tolist/Python loops in the top-k decoder path.
         """
-        map_features = self.map_encoder(patch)
+        map_features = self.map_encoder(torch.cat([patch, distance], dim=1))
         hidden = self.decoder_context(torch.cat([quantized, map_features], dim=-1)).unsqueeze(0)
         batch, height, width = patch.shape[0], patch.shape[-2], patch.shape[-1]
         previous = torch.full((batch,), BOS, dtype=torch.long, device=patch.device)
@@ -285,7 +326,6 @@ class ConditionalVQVAE(nn.Module):
 class PolicyConfig:
     codebook_size: int
     hidden_dim: int = 96
-    map_channels: int = 3
     history_length: int = 4
     num_heads: int = 4
     num_layers: int = 2
@@ -301,10 +341,10 @@ class TokenPolicy(nn.Module):
         if h % config.num_heads:
             raise ValueError("policy hidden_dim must be divisible by num_heads")
         # A single stride keeps a compact 6x6 spatial token grid for an 11x11
-        # POGEMA patch. Unlike the former pooled MapEncoder, walls, occupancy
-        # and route geometry remain individually addressable by attention.
+        # POGEMA patch. Walls, occupancy and cost-to-go geometry remain
+        # individually addressable by attention.
         self.map_backbone = nn.Sequential(
-            nn.Conv2d(config.map_channels, 48, 3, padding=1),
+            nn.Conv2d(4, 48, 3, padding=1),
             nn.ReLU(),
             nn.Conv2d(48, h, 3, stride=2, padding=1),
             nn.ReLU(),
@@ -334,21 +374,10 @@ class TokenPolicy(nn.Module):
     def _map_input(
         self,
         patch: torch.Tensor,
-        dynamic: torch.Tensor | None,
-        route: torch.Tensor | None,
-        distance: torch.Tensor | None,
+        dynamic: torch.Tensor,
+        distance: torch.Tensor,
     ) -> torch.Tensor:
-        if dynamic is None:
-            dynamic = torch.zeros((patch.shape[0], 2, patch.shape[-2], patch.shape[-1]), device=patch.device, dtype=patch.dtype)
-        if self.config.map_channels == 3:
-            return torch.cat([patch, dynamic], dim=1)
-        if self.config.map_channels == 5:
-            if route is None:
-                route = torch.zeros_like(patch)
-            if distance is None:
-                distance = torch.zeros_like(patch)
-            return torch.cat([patch, dynamic, route, distance], dim=1)
-        raise ValueError(f"unsupported map_channels={self.config.map_channels}")
+        return torch.cat([patch, dynamic, distance], dim=1)
 
     def encode_map(self, map_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return spatial tokens and their pooled summary for history caching."""
@@ -413,23 +442,21 @@ class TokenPolicy(nn.Module):
         self,
         patch: torch.Tensor,
         goal_delta: torch.Tensor,
-        dynamic: torch.Tensor | None = None,
-        route: torch.Tensor | None = None,
-        distance: torch.Tensor | None = None,
-        executing: torch.Tensor | None = None,
+        dynamic: torch.Tensor,
+        distance: torch.Tensor,
         history_patches: torch.Tensor | None = None,
         history_codes: torch.Tensor | None = None,
         history_metadata: torch.Tensor | None = None,
         history_mask: torch.Tensor | None = None,
         return_summary: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        map_input = self._map_input(patch, dynamic, route, distance)
+        map_input = self._map_input(patch, dynamic, distance)
         spatial, summary = self.encode_map(map_input)
         history_features = None
         if history_patches is not None:
             batch, count, channels, rows, cols = history_patches.shape
-            if channels != self.config.map_channels:
-                raise ValueError(f"history has {channels} channels, expected {self.config.map_channels}")
+            if channels != 4:
+                raise ValueError(f"history has {channels} channels, expected 4")
             _, history_features = self.encode_map(history_patches.reshape(batch * count, channels, rows, cols))
             history_features = history_features.reshape(batch, count, -1)
         logits = self._forward_encoded(
@@ -441,16 +468,15 @@ class TokenPolicy(nn.Module):
         self,
         patch: torch.Tensor,
         goal_delta: torch.Tensor,
-        dynamic: torch.Tensor | None,
-        route: torch.Tensor | None,
-        distance: torch.Tensor | None,
+        dynamic: torch.Tensor,
+        distance: torch.Tensor,
         history_features: torch.Tensor,
         history_codes: torch.Tensor,
         history_metadata: torch.Tensor,
         history_mask: torch.Tensor,
         return_summary: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        spatial, summary = self.encode_map(self._map_input(patch, dynamic, route, distance))
+        spatial, summary = self.encode_map(self._map_input(patch, dynamic, distance))
         logits = self._forward_encoded(
             spatial, summary, goal_delta, history_features, history_codes, history_metadata, history_mask
         )

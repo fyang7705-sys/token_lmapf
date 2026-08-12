@@ -8,7 +8,7 @@ from typing import Iterable
 import numpy as np
 
 from .constants import ACTION_TO_DELTA, WAIT, action_from_positions
-from .geometry import distance_patch, extract_patch, geometry_label, is_free, route_patch
+from .geometry import distance_patch, extract_patch, geometry_label, is_free
 
 SEMANTIC_NAMES = (
     "wait",
@@ -155,7 +155,6 @@ def _make_sample(episode: dict, agent_id: int, grid: np.ndarray, positions: list
         "boundary_reason": reason,
         "segmentation": method,
         "local_static_patch": extract_patch(grid, position, cfg.patch_radius).tolist(),
-        "local_route": route_patch(grid, position, target, cfg.patch_radius).tolist(),
         "local_distance": distance_patch(grid, position, target, cfg.patch_radius).tolist(),
         "local_dynamic": dynamic.tolist(),
     }

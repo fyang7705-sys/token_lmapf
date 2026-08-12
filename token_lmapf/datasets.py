@@ -160,7 +160,6 @@ class SegmentDataset(Dataset):
             "length": torch.tensor(length, dtype=torch.long),
             "goal_delta": torch.from_numpy(np.clip(delta, -2.0, 2.0)),
             "dynamic": torch.from_numpy(np.asarray(record.get("local_dynamic", np.zeros((2, *patch.shape))), dtype=np.float32)),
-            "route": torch.from_numpy(np.asarray(record.get("local_route", np.zeros_like(patch)), dtype=np.float32))[None],
             "distance": torch.from_numpy(np.asarray(record.get("local_distance", np.zeros_like(patch)), dtype=np.float32))[None],
             "geometry": record["geometry"],
             "semantic": record.get("semantic", "mixed_motion"),
@@ -177,17 +176,14 @@ class TokenPolicyDataset(Dataset):
     in SegmentDataset's indexed JSONL store and are decoded on demand.
     """
 
-    def __init__(self, segments: SegmentDataset, labels: torch.Tensor, history_length: int = 4, map_channels: int = 5):
+    def __init__(self, segments: SegmentDataset, labels: torch.Tensor, history_length: int = 4):
         if len(segments) != len(labels):
             raise ValueError("segment and label counts differ")
         self.segments = segments
         self.labels = labels.long().cpu()
         self.history_length = int(history_length)
-        self.map_channels = int(map_channels)
         if self.history_length < 0:
             raise ValueError("history_length must be non-negative")
-        if self.map_channels not in (3, 5):
-            raise ValueError("policy map_channels must be 3 or 5")
         self.history_indices, self.metadata = self._build_history_index()
 
     def _build_history_index(self) -> tuple[np.ndarray, np.ndarray]:
@@ -238,18 +234,14 @@ class TokenPolicyDataset(Dataset):
             indices = self.history_indices[index]
             mask = indices < 0
             patch_shape = item["patch"].shape[-2:]
-            channels = self.map_channels
-            history_patches = torch.zeros((self.history_length, channels, *patch_shape), dtype=torch.float32)
+            history_patches = torch.zeros((self.history_length, 4, *patch_shape), dtype=torch.float32)
             history_codes = torch.zeros(self.history_length, dtype=torch.long)
             history_metadata = torch.zeros((self.history_length, 6), dtype=torch.float32)
             for slot, history_index in enumerate(indices.tolist()):
                 if history_index < 0:
                     continue
                 source = self.segments[int(history_index)]
-                policy_channels = [source["patch"], source["dynamic"]]
-                if channels == 5:
-                    policy_channels.extend([source["route"], source["distance"]])
-                history_patches[slot] = torch.cat(policy_channels, dim=0)
+                history_patches[slot] = torch.cat([source["patch"], source["dynamic"], source["distance"]], dim=0)
                 history_codes[slot] = self.labels[int(history_index)]
                 history_metadata[slot] = torch.from_numpy(self.metadata[int(history_index)])
             item["history_patches"] = history_patches
@@ -257,7 +249,7 @@ class TokenPolicyDataset(Dataset):
             item["history_metadata"] = history_metadata
             item["history_mask"] = torch.from_numpy(mask)
         else:
-            item["history_patches"] = torch.zeros((0, self.map_channels, *item["patch"].shape[-2:]), dtype=torch.float32)
+            item["history_patches"] = torch.zeros((0, 4, *item["patch"].shape[-2:]), dtype=torch.float32)
             item["history_codes"] = torch.zeros(0, dtype=torch.long)
             item["history_metadata"] = torch.zeros((0, 6), dtype=torch.float32)
             item["history_mask"] = torch.zeros(0, dtype=torch.bool)

@@ -25,7 +25,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output", type=Path, default=Path("runs/pogema_vq_prefix_mild35_policy100"))
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--hidden-dim", type=int, default=None)
-    parser.add_argument("--map-channels", type=int, choices=[3, 4, 5], default=None)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args(argv)
     config = yaml.safe_load((args.source_run / "config.yaml").read_text(encoding="utf-8"))
@@ -34,8 +33,6 @@ def main(argv: list[str] | None = None) -> None:
     config["policy"]["epochs"] = args.epochs
     if args.hidden_dim is not None:
         config["policy"]["hidden_dim"] = args.hidden_dim
-    if args.map_channels is not None:
-        config["policy"]["map_channels"] = args.map_channels
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "models").mkdir(exist_ok=True)
     (args.output / "metrics").mkdir(exist_ok=True)
@@ -59,7 +56,6 @@ def main(argv: list[str] | None = None) -> None:
         "method": method,
         "epochs": args.epochs,
         "hidden_dim": config["policy"]["hidden_dim"],
-        "map_channels": config["policy"].get("map_channels", 3),
     }
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     device = resolve_device(args.device)
