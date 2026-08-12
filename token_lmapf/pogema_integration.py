@@ -10,7 +10,7 @@ import torch
 
 from .constants import ACTION_TO_DELTA, WAIT, apply_action
 from .coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
-from .geometry import distance_field, distance_patch_from_field
+from .geometry import distance_field, distance_patch_from_field, mark_target_patch
 from .models import load_policy, load_tokenizer
 from .reservation import Conflict, ReservationTable
 
@@ -251,32 +251,21 @@ class TokenLMAPFInference:
         self,
         obs: dict,
         agent: int,
-        reservations: ReservationTable,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bytes]:
         """Prepare one policy observation; policy/decode are batched later."""
         patch_np = np.asarray(obs["obstacles"], dtype=np.float32)
+        # Mark an in-view goal in the model-facing static channel.  Keep the
+        # original observation/global map untouched for legality and distance
+        # computations; -1 is a free-cell sentinel understood by the model.
+        state = self.states[agent]
+        patch_np = mark_target_patch(patch_np, state.position, state.goal, radius=self.cfg.patch_radius)
         agents_np = np.asarray(obs["agents"], dtype=np.float32).copy()
         radius = self.cfg.patch_radius
         agents_np[radius, radius] = 0.0
-        reservation_channel = np.zeros_like(patch_np)
-        origin = self.states[agent].position
-        for (time, position), owner in reservations.vertices.items():
-            if owner == agent or time <= self.clock:
-                continue
-            x, y = position[0] - origin[0] + radius, position[1] - origin[1] + radius
-            if 0 <= x < patch_np.shape[0] and 0 <= y < patch_np.shape[1]:
-                reservation_channel[x, y] = max(reservation_channel[x, y], 1.0 / (time - self.clock))
-        for position, (_, owner) in reservations.terminal_holds.items():
-            if owner == agent:
-                continue
-            x, y = position[0] - origin[0] + radius, position[1] - origin[1] + radius
-            if 0 <= x < patch_np.shape[0] and 0 <= y < patch_np.shape[1]:
-                reservation_channel[x, y] = 1.0
         patch = torch.from_numpy(patch_np[None, None])
-        dynamic = torch.from_numpy(np.stack([agents_np, reservation_channel])[None])
+        dynamic = torch.from_numpy(agents_np[None, None])
         distance_np = self._distance_channel(obs, patch_np.shape)
         distance = torch.from_numpy(distance_np[None, None])
-        state = self.states[agent]
         relative_goal = (state.goal[0] - state.position[0], state.goal[1] - state.position[1])
         goal = torch.tensor(
             [[relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]]],
@@ -375,10 +364,9 @@ class TokenLMAPFInference:
         self,
         observations: list[dict],
         agents: list[int],
-        reservations: ReservationTable,
     ) -> tuple[dict[int, list[CandidateToken]], dict[int, torch.Tensor]]:
         """Score/decode all newly idle agents in one inference batch."""
-        prepared = [self._candidate_input(observations[agent], agent, reservations) for agent in agents]
+        prepared = [self._candidate_input(observations[agent], agent) for agent in agents]
         patches = torch.cat([item[0] for item in prepared], dim=0).to(self.device)
         goals = torch.cat([item[1] for item in prepared], dim=0).to(self.device)
         dynamics = torch.cat([item[2] for item in prepared], dim=0).to(self.device)
@@ -457,7 +445,7 @@ class TokenLMAPFInference:
         pending = sorted({agent for agent in agents if agent not in candidate_cache})
         if not pending:
             return
-        candidates, summaries = self._candidates_batch(observations, pending, transaction.table)
+        candidates, summaries = self._candidates_batch(observations, pending)
         candidate_cache.update(candidates)
         summary_cache.update(summaries)
         self.decisions += len(pending)

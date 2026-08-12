@@ -344,7 +344,7 @@ class TokenPolicy(nn.Module):
         # POGEMA patch. Walls, occupancy and cost-to-go geometry remain
         # individually addressable by attention.
         self.map_backbone = nn.Sequential(
-            nn.Conv2d(4, 48, 3, padding=1),
+            nn.Conv2d(3, 48, 3, padding=1),
             nn.ReLU(),
             nn.Conv2d(48, h, 3, stride=2, padding=1),
             nn.ReLU(),
@@ -455,8 +455,8 @@ class TokenPolicy(nn.Module):
         history_features = None
         if history_patches is not None:
             batch, count, channels, rows, cols = history_patches.shape
-            if channels != 4:
-                raise ValueError(f"history has {channels} channels, expected 4")
+            if channels != 3:
+                raise ValueError(f"history has {channels} channels, expected 3")
             _, history_features = self.encode_map(history_patches.reshape(batch * count, channels, rows, cols))
             history_features = history_features.reshape(batch, count, -1)
         logits = self._forward_encoded(

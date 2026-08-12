@@ -8,7 +8,7 @@ from typing import Iterable
 import numpy as np
 
 from .constants import ACTION_TO_DELTA, WAIT, action_from_positions
-from .geometry import distance_patch, extract_patch, geometry_label, is_free
+from .geometry import distance_patch, extract_patch, geometry_label, is_free, mark_target_patch
 
 SEMANTIC_NAMES = (
     "wait",
@@ -123,20 +123,18 @@ def segment_event_prefixes(episode: dict, cfg: DataConfig) -> list[dict]:
 def _make_sample(episode: dict, agent_id: int, grid: np.ndarray, positions: list[tuple[int, int]], targets: list[tuple[int, int]], actions: list[int], start: int, end: int, reason: str, cfg: DataConfig, method: str) -> dict:
     position, target = positions[start], targets[start]
     size = 2 * cfg.patch_radius + 1
-    dynamic = np.zeros((2, size, size), dtype=np.float32)
+    dynamic = np.zeros((size, size), dtype=np.float32)
     for other in episode["agents"]:
         if int(other["agent_id"]) == int(agent_id):
             continue
         other_positions = [tuple(p) for p in other["positions"]]
-        for offset in range(0, min(cfg.max_segment_len, len(other_positions) - start - 1) + 1):
-            other_pos = other_positions[start + offset]
-            x = other_pos[0] - position[0] + cfg.patch_radius
-            y = other_pos[1] - position[1] + cfg.patch_radius
-            if 0 <= x < size and 0 <= y < size:
-                if offset == 0:
-                    dynamic[0, x, y] = 1.0
-                else:
-                    dynamic[1, x, y] = max(dynamic[1, x, y], 1.0 / offset)
+        other_pos = other_positions[start]
+        x = other_pos[0] - position[0] + cfg.patch_radius
+        y = other_pos[1] - position[1] + cfg.patch_radius
+        if 0 <= x < size and 0 <= y < size:
+            dynamic[x, y] = 1.0
+    static_patch = extract_patch(grid, position, cfg.patch_radius)
+    static_patch = mark_target_patch(static_patch, position, target, cfg.patch_radius)
     return {
         "episode_id": episode["episode_id"],
         "split": episode["split"],
@@ -154,7 +152,7 @@ def _make_sample(episode: dict, agent_id: int, grid: np.ndarray, positions: list
         "semantic": segment_semantic(grid, positions[start : end + 1], actions[start:end]),
         "boundary_reason": reason,
         "segmentation": method,
-        "local_static_patch": extract_patch(grid, position, cfg.patch_radius).tolist(),
+        "local_static_patch": static_patch.tolist(),
         "local_distance": distance_patch(grid, position, target, cfg.patch_radius).tolist(),
         "local_dynamic": dynamic.tolist(),
     }

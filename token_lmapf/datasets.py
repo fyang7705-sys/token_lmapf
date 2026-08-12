@@ -153,13 +153,14 @@ class SegmentDataset(Dataset):
         length = min(len(record["actions"]), self.max_len)
         actions[:length] = np.asarray(record["actions"][:length], dtype=np.int64)
         patch = np.asarray(record["local_static_patch"], dtype=np.float32)
+        dynamic = np.asarray(record["local_dynamic"], dtype=np.float32)
         delta = np.asarray(record["goal_delta"], dtype=np.float32) / max(1.0, float(patch.shape[-1]))
         return {
             "patch": torch.from_numpy(patch[None]),
             "actions": torch.from_numpy(actions),
             "length": torch.tensor(length, dtype=torch.long),
             "goal_delta": torch.from_numpy(np.clip(delta, -2.0, 2.0)),
-            "dynamic": torch.from_numpy(np.asarray(record.get("local_dynamic", np.zeros((2, *patch.shape))), dtype=np.float32)),
+            "dynamic": torch.from_numpy(dynamic[None]),
             "distance": torch.from_numpy(np.asarray(record.get("local_distance", np.zeros_like(patch)), dtype=np.float32))[None],
             "geometry": record["geometry"],
             "semantic": record.get("semantic", "mixed_motion"),
@@ -234,7 +235,7 @@ class TokenPolicyDataset(Dataset):
             indices = self.history_indices[index]
             mask = indices < 0
             patch_shape = item["patch"].shape[-2:]
-            history_patches = torch.zeros((self.history_length, 4, *patch_shape), dtype=torch.float32)
+            history_patches = torch.zeros((self.history_length, 3, *patch_shape), dtype=torch.float32)
             history_codes = torch.zeros(self.history_length, dtype=torch.long)
             history_metadata = torch.zeros((self.history_length, 6), dtype=torch.float32)
             for slot, history_index in enumerate(indices.tolist()):
@@ -249,7 +250,7 @@ class TokenPolicyDataset(Dataset):
             item["history_metadata"] = history_metadata
             item["history_mask"] = torch.from_numpy(mask)
         else:
-            item["history_patches"] = torch.zeros((0, 4, *item["patch"].shape[-2:]), dtype=torch.float32)
+            item["history_patches"] = torch.zeros((0, 3, *item["patch"].shape[-2:]), dtype=torch.float32)
             item["history_codes"] = torch.zeros(0, dtype=torch.long)
             item["history_metadata"] = torch.zeros((0, 6), dtype=torch.float32)
             item["history_mask"] = torch.zeros(0, dtype=torch.bool)

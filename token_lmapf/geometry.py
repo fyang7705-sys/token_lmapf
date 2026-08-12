@@ -31,6 +31,30 @@ def extract_patch(grid: np.ndarray, center: tuple[int, int], radius: int, pad: i
     return out
 
 
+def mark_target_patch(
+    patch: np.ndarray,
+    center: tuple[int, int],
+    target: tuple[int, int],
+    radius: int,
+    value: float = -1.0,
+) -> np.ndarray:
+    """Return a static-obstacle patch with an in-view target marked.
+
+    The original obstacle grid is deliberately left unchanged: it is still
+    used for collision checks and distance-field computation.  Only the
+    model-facing local patch receives the target sentinel value.  Targets
+    outside the patch are ignored.
+    """
+    # Obstacle maps commonly arrive as uint8; promote before writing -1 so
+    # the target sentinel cannot wrap to 255.
+    marked = np.asarray(patch, dtype=np.float32).copy()
+    x = int(target[0]) - int(center[0]) + int(radius)
+    y = int(target[1]) - int(center[1]) + int(radius)
+    if 0 <= x < marked.shape[0] and 0 <= y < marked.shape[1]:
+        marked[x, y] = value
+    return marked
+
+
 def geometry_label(grid: np.ndarray, pos: tuple[int, int]) -> str:
     nbs = neighbors(grid, pos)
     degree = len(nbs)
