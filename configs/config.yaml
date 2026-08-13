@@ -2,6 +2,9 @@ run_name: pogema_rhcr
 seed: 7
 device: auto
 output_root: runs
+# Training and evaluation data directory. Relative paths are resolved inside
+# the run directory, so the default is <run-dir>/data.
+data_dir: data
 collection:
   workers: 16
   progress: true
@@ -34,7 +37,7 @@ experiments:
     # a subset of the maps declared by this YAML.
     grid_search:
       # num_agents: [8]
-      num_agents: [32, 48, 64]
+      num_agents: [32, 48, 64, 96, 128, 160, 192]
 data:
   # The initial 30-episode run established a working controller but left the
   # code policy with only a few thousand natural Event labels.  Use a larger
@@ -44,12 +47,14 @@ data:
   val_episodes: 18
   test_episodes: 18
   episode_steps: 96
-  max_segment_len: 8
+  max_segment_len: 10
   event_min_len: 3
   patch_radius: 5
   map_types: [pogema]
 tokenizer:
-  codebook_size: 64
+  # 96 codes leave enough capacity for action semantics and the eight
+  # duration classes without forcing mid-length prefixes into shared codes.
+  codebook_size: 96
   embedding_dim: 48
   hidden_dim: 96
   batch_size: 192
@@ -57,7 +62,7 @@ tokenizer:
   num_workers: 4
   # Representation-learning epochs. Training automatically follows with one
   # decoder-only safety epoch using the fixed validated safety curriculum.
-  epochs: 10
+  epochs: 20
   warmup_epochs: 2
   learning_rate: 0.0005
   commitment_beta: 0.25
@@ -67,6 +72,7 @@ tokenizer:
   # pass through two non-causal attention layers; a separate head selects 1..8.
   decoder_type: parallel_transformer_length
   length_weight: 0.5
+  code_length_weight: 0.5
   decoder_heads: 4
   decoder_layers: 2
   decoder_feedforward_dim: 384
@@ -106,12 +112,18 @@ policy:
 evaluation:
   episodes: 6
   steps: 128
+  # Issue fresh policy tokens only on common world-time boundaries.  Agents
+  # that finish earlier use single-step PIBT until the next boundary.
+  plan_interval: 5
+  # If true, discard unfinished tokens at each boundary to replan all agents
+  # synchronously. If false, preserve active tokens and plan only idle agents.
+  synchronous_token_boundaries: false
   # Cache static-patch/code decoder outputs, so retaining four alternatives
   # does not repeatedly reconstruct the same parallel macro.
   top_k: 4
   inference_threads: 4
   # These 11x11 event batches are too small to amortize CUDA launch overhead.
-  inference_device: cpu
+  inference_device: cuda
   # When enabled, save one self-contained SVG animation per evaluated
   # controller/episode under runs/<run_name>/visualizations/.
   animation: true
