@@ -39,7 +39,7 @@ class MapEncoder(nn.Module):
         self.network = nn.Sequential(
             nn.Conv2d(channels, 24, 3, padding=1),
             nn.ReLU(),
-            nn.Conv2d(24, 32, 3, stride=2, padding=1),
+            nn.Conv2d(24, 32, 3, stride=3, padding=1),
             nn.ReLU(),
             nn.Conv2d(32, 48, 3, stride=2, padding=1),
             nn.ReLU(),
@@ -53,11 +53,10 @@ class MapEncoder(nn.Module):
         return self.network(patch)
 
     def forward_with_spatial(self, patch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the unchanged global embedding and its existing 6x6 feature map.
+        """Return the global embedding and its 4x4 decoder feature map.
 
-        On the 11x11 local patches used here, the output after the first
-        stride-two convolution is 6x6.  This exposes an existing CNN feature
-        rather than adding a spatial encoder branch.
+        On the 11x11 local patches used here, the stride-three convolution
+        produces a 4x4 feature map for decoder cross-attention.
         """
         spatial = patch
         for layer in self.network[:4]:
@@ -88,11 +87,10 @@ class ConditionalVQVAE(nn.Module):
         # two non-causal self-attention layers.
         self.position_embedding = nn.Embedding(config.max_len, h)
         self.decoder_norm = nn.LayerNorm(h)
-        # The decoder always cross-attends the existing 6x6 MapEncoder feature
-        # grid. These modules remain decoder-side and do not alter MapEncoder.
+        # Cross-attention uses the MapEncoder's compact 4x4 map-memory grid.
         self.decoder_memory_projection = nn.Linear(32, h)
-        self.decoder_memory_row = nn.Embedding(6, h)
-        self.decoder_memory_col = nn.Embedding(6, h)
+        self.decoder_memory_row = nn.Embedding(4, h)
+        self.decoder_memory_col = nn.Embedding(4, h)
         decoder_layer = nn.TransformerDecoderLayer(
             d_model=h,
             nhead=config.decoder_heads,
@@ -465,7 +463,7 @@ class ConditionalVQVAE(nn.Module):
             )
             safe_x = destinations[..., 0].clamp(0, height - 1)
             safe_y = destinations[..., 1].clamp(0, width - 1)
-            free = inside & (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
+            free = ~inside | (patch[:, 0][batch_index, safe_x, safe_y] <= 0.5)
             free[:, 0] = True  # WAIT is always statically legal.
             selected = logits[:, step].masked_fill(~free, -torch.inf).argmax(dim=-1)
             actions_out[:, step] = selected

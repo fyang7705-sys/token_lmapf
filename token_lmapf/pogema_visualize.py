@@ -81,8 +81,9 @@ def main(argv: list[str] | None = None) -> None:
         metric = result["metrics"]
         cards.append(
             f"<section><h2>Token-{html.escape(result['method'])}</h2>"
-            f"<p>throughput={float(metric.get('avg_throughput', 0)):.4f}, fallback={float(metric.get('token_fallback_rate', 0)):.3f}, "
-            f"avg token length={float(metric.get('token_avg_length', 0)):.3f}</p>"
+            f"<p>throughput={float(metric.get('avg_throughput', 0)):.4f}, "
+            f"policy token length={float(metric.get('token_policy_mean_length', 0)):.3f}, "
+            f"PIBT-step ratio={float(metric.get('token_pibt_step_ratio', 0)):.3f}</p>"
             f"<object data='{html.escape(result['animation'])}' type='image/svg+xml'></object></section>"
         )
     page = "<!doctype html><meta charset='utf-8'><title>Token-LMAPF POGEMA visualization</title><style>body{font-family:system-ui;margin:2rem;background:#f6f7f9}section{background:white;padding:1rem;margin:1rem 0;border-radius:12px}object{width:min(720px,100%);height:720px}</style><h1>Token-LMAPF · POGEMA benchmark</h1>" + "".join(cards)

@@ -57,11 +57,15 @@ def generate(config: dict, run_dir: Path) -> dict:
         raise ValueError("expert collection is POGEMA/RHCR-only; set data.map_types to [pogema]")
     from .pogema_data import generate_pogema_dataset
 
-    return generate_pogema_dataset(config, run_dir / "data")
+    return generate_pogema_dataset(config, Path(config.get("data_dir", "data")))
 
 
 def train_tokenizers(config: dict, run_dir: Path, device: torch.device) -> dict:
-    return {TOKENIZER_METHOD: train_tokenizer(run_dir / "data", run_dir, TOKENIZER_METHOD, config["data"], config["tokenizer"], device, int(config["seed"]))[1]}
+    return {
+        TOKENIZER_METHOD: train_tokenizer(
+            Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD, config["data"], config["tokenizer"], device, int(config["seed"])
+        )[1]
+    }
 
 
 def train_policies(config: dict, run_dir: Path, device: torch.device) -> dict:
@@ -69,7 +73,7 @@ def train_policies(config: dict, run_dir: Path, device: torch.device) -> dict:
     return {
         TOKENIZER_METHOD: train_policy(
             tokenizer,
-            run_dir / "data",
+            Path(config.get("data_dir", "data")),
             run_dir,
             TOKENIZER_METHOD,
             config["data"],
@@ -128,7 +132,7 @@ def main(argv: list[str] | None = None) -> None:
             results = {
                 TOKENIZER_METHOD: evaluate_tokenizer_checkpoint(
                     run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                    run_dir / "data",
+                    Path(config.get("data_dir", "data")),
                     run_dir,
                     TOKENIZER_METHOD,
                     int(config["data"]["max_segment_len"]),
