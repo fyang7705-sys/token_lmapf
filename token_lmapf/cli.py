@@ -15,6 +15,7 @@ from .evaluation import run_online_evaluation
 from .dynamic_models import load_dynamic_tokenizer
 from .training import resolve_device
 from .grpo import train_grpo
+from .ctde import train_ctde
 
 
 TOKENIZER_METHOD = "event_prefix"
@@ -86,13 +87,15 @@ def main(argv: list[str] | None = None) -> None:
         "command",
         nargs="+",
         help="One or more pipeline steps to run in order, space- or comma-separated: "
-        "generate, train-tokenizer, train-policy, train-grpo, evaluate-offline, evaluate, all, doctor",
+        "generate, train-tokenizer, train-policy, train-grpo, train-ctde, evaluate-offline, evaluate, all, doctor",
     )
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
     parser.add_argument("--grpo-iterations", type=int, default=None)
     parser.add_argument("--grpo-learning-rate", type=float, default=None)
     parser.add_argument("--grpo-resume", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--ctde-iterations", type=int, default=None)
+    parser.add_argument("--ctde-resume", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.grpo_iterations is not None:
@@ -105,11 +108,17 @@ def main(argv: list[str] | None = None) -> None:
         config["grpo"]["learning_rate"] = args.grpo_learning_rate
     if args.grpo_resume is not None:
         config["grpo"]["resume"] = args.grpo_resume
+    if args.ctde_iterations is not None:
+        if args.ctde_iterations < 1:
+            parser.error("--ctde-iterations must be positive")
+        config["ctde"]["iterations"] = args.ctde_iterations
+    if args.ctde_resume is not None:
+        config["ctde"]["resume"] = args.ctde_resume
     run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
     snapshot(args.config, config, run_dir)
     device = resolve_device(config.get("device", "auto"))
 
-    valid_commands = {"generate", "train-tokenizer", "train-policy", "train-grpo", "evaluate-offline", "evaluate", "all", "doctor"}
+    valid_commands = {"generate", "train-tokenizer", "train-policy", "train-grpo", "train-ctde", "evaluate-offline", "evaluate", "all", "doctor"}
     commands: list[str] = []
     for token in args.command:
         for part in token.split(","):
@@ -145,6 +154,15 @@ def main(argv: list[str] | None = None) -> None:
                 device, int(config["seed"]),
             )
             print(json.dumps({"grpo_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
+        if command == "train-ctde":
+            tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
+            source = run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt"
+            checkpoint, result = train_ctde(
+                tokenizer, source, Path(config.get("data_dir", "data")), run_dir,
+                config["ctde"], int(config["data"]["patch_radius"]),
+                device, int(config["seed"]),
+            )
+            print(json.dumps({"ctde_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
         if command == "evaluate-offline":
             from .dynamic_training import evaluate_dynamic_tokenizer_checkpoint
             result = evaluate_dynamic_tokenizer_checkpoint(

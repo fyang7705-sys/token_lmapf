@@ -174,8 +174,13 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
         (run_dir / "visualizations").mkdir(parents=True, exist_ok=True)
 
     def make_token_controller():
+        ctde_policy = run_dir / "models" / "policy_event_prefix_ctde.pt"
         grpo_policy = run_dir / "models" / "policy_event_prefix_grpo.pt"
-        policy_path = grpo_policy if grpo_policy.exists() else run_dir / "models" / f"policy_{method}.pt"
+        policy_path = (
+            ctde_policy if ctde_policy.exists()
+            else grpo_policy if grpo_policy.exists()
+            else run_dir / "models" / f"policy_{method}.pt"
+        )
         return TokenLMAPFInference(TokenLMAPFConfig(
             name="TokenLMAPF",
             tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
