@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import deque
 from pathlib import Path
 import time
 from typing import Literal
@@ -10,8 +9,8 @@ import torch
 
 from .constants import ACTION_TO_DELTA, WAIT, apply_action
 from .coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
+from .dynamic_models import load_dynamic_policy, load_dynamic_tokenizer
 from .geometry import distance_field, distance_patch_from_field, mark_target_patch
-from .models import load_policy, load_tokenizer
 from .reservation import Conflict, ReservationTable
 
 try:
@@ -33,6 +32,8 @@ if Extra is not None:
         plan_interval: int = 5
         inference_threads: int = 1
         device: str = "auto"
+        interrupt_threshold: float = 0.5
+        interrupt_min_ticks: int = 1
 else:
     class TokenLMAPFConfig:  # pragma: no cover - documentation fallback
         pass
@@ -53,11 +54,11 @@ class TokenLMAPFInference:
             # costs more than these kernels; one thread is measurably faster
             # and makes online timing reproducible.
             torch.set_num_threads(int(cfg.inference_threads))
-        self.tokenizer = load_tokenizer(str(Path(cfg.tokenizer_path).resolve()), self.device)
-        self.policy = load_policy(str(Path(cfg.policy_path).resolve()), self.device)
-        # Token decoding is conditioned on the obstacle and distance patches.
-        # Preserve this cache across episode resets for repeated conditions.
-        self._decoded_token_cache: dict[tuple[bytes, int], list[int]] = {}
+        self.tokenizer = load_dynamic_tokenizer(str(Path(cfg.tokenizer_path).resolve()), self.device)
+        self.policy = load_dynamic_policy(str(Path(cfg.policy_path).resolve()), self.device)
+        # One physical CNN-GRU is authoritative online. The decoder reads
+        # the policy state and the same spatial backbone.
+        self.tokenizer.shared_context = self.policy.shared_context
         # Persist static-map guidance across episode resets. The controller is
         # reused by native POGEMA evaluation, while the byte key prevents
         # fields from one map ever being applied to another.
@@ -99,15 +100,6 @@ class TokenLMAPFInference:
         self.global_guidance_precomputed = 0
         self.guidance_precompute_runtime = 0.0
         self.initialization_runtime = 0.0
-        self.decoder_cache_hits = 0
-        self.decoder_cache_misses = 0
-        # These counters make it explicit that temporal Transformer inputs
-        # come from feature cache records, not by re-encoding old patches.
-        self.history_feature_cache_reads = 0
-        self.history_feature_cache_writes = 0
-        self.histories: list[deque[dict]] = []
-        motion_ticks = int(getattr(getattr(self.policy, "config", None), "motion_history_ticks", 0)) if hasattr(self, "policy") else 0
-        self.position_history: deque[tuple[tuple[int, int], ...]] = deque(maxlen=max(1, motion_ticks))
         self.failure_log: list[dict] = []
         self._prepared_for_first_act = False
         self.full_policy_token_completions = 0
@@ -117,6 +109,8 @@ class TokenLMAPFInference:
         self.decoder_runtime = 0.0
         self.pibt_runtime = 0.0
         self.last_policy_agents: list[int] = []
+        self.recurrent_hidden: torch.Tensor | None = None
+        self._dynamic_frame: dict | None = None
 
     def after_reset(self) -> None:
         pass
@@ -139,7 +133,6 @@ class TokenLMAPFInference:
         self._prepared_for_first_act = True
 
     def _initialize(self, observations: list[dict]) -> None:
-        self.histories = [deque(maxlen=self.policy.config.history_length) for _ in observations]
         self.states = []
         self.target_streams = []
         self.origins = []
@@ -173,9 +166,6 @@ class TokenLMAPFInference:
                 goal = (origin[0] + relative_goal[0], origin[1] + relative_goal[1])
                 self.states.append(AgentExecutionState(position, position, goal, self.clock))
                 self.target_streams.append([])
-        self.position_history = deque(
-            maxlen=max(1, int(getattr(self.policy.config, "motion_history_ticks", 0)))
-        )
         # Keep future-target guidance precomputed, but expose this as a
         # separate initialization phase rather than charging it to online
         # decision runtime.
@@ -274,12 +264,12 @@ class TokenLMAPFInference:
                 return distance
         return np.zeros(patch_shape, dtype=np.float32)
 
-    def _candidate_input(
+    def _observation_arrays(
         self,
         obs: dict,
         agent: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bytes]:
-        """Prepare one policy observation; policy/decode are batched later."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Build the four observation fields shared by all policy variants."""
         patch_np = np.asarray(obs["obstacles"], dtype=np.float32)
         # Mark an in-view goal in the model-facing static channel.  Keep the
         # original observation/global map untouched for legality and distance
@@ -289,31 +279,13 @@ class TokenLMAPFInference:
         agents_np = np.asarray(obs["agents"], dtype=np.float32).copy()
         radius = self.cfg.patch_radius
         agents_np[radius, radius] = 0.0
-        patch = torch.from_numpy(patch_np[None, None])
-        dynamic = torch.from_numpy(agents_np[None, None])
         distance_np = self._distance_channel(obs, patch_np.shape)
-        distance = torch.from_numpy(distance_np[None, None])
-        motion_np = np.zeros_like(patch_np, dtype=np.float32)
-        ticks = int(getattr(self.policy.config, "motion_history_ticks", 0))
-        for age, positions in enumerate(reversed(self.position_history), start=1):
-            if age > ticks:
-                break
-            weight = float(ticks - age + 1) / max(ticks, 1)
-            for other, position in enumerate(positions):
-                if other == agent:
-                    continue
-                x = position[0] - state.position[0] + radius
-                y = position[1] - state.position[1] + radius
-                if 0 <= x < motion_np.shape[0] and 0 <= y < motion_np.shape[1]:
-                    motion_np[x, y] = max(motion_np[x, y], weight)
-        motion = torch.from_numpy(motion_np[None, None])
         relative_goal = (state.goal[0] - state.position[0], state.goal[1] - state.position[1])
-        goal = torch.tensor(
-            [[relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]]],
-            dtype=torch.float32,
-        ).clamp(-2, 2)
-        decoder_map = np.stack([patch_np, distance_np])
-        return patch, goal, dynamic, motion, distance, decoder_map.tobytes()
+        goal = np.clip(np.asarray(
+            [relative_goal[0] / patch_np.shape[0], relative_goal[1] / patch_np.shape[1]],
+            dtype=np.float32,
+        ), -2, 2)
+        return patch_np, agents_np, distance_np, goal
 
     def _field_progress(self, agent: int, actions: list[int]) -> float:
         """Static shortest-path progress of a complete macro in the global map.
@@ -337,37 +309,10 @@ class TokenLMAPFInference:
             return 0.0
         return float(start_distance - end_distance)
 
-    def _history_batch(self, agents: list[int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Materialize cached completed-token history for one batched policy call.
-
-        ``record['feature']`` is the prior decision's CNN summary.  In
-        particular, no historical obstacle/dynamic patch is passed through
-        :meth:`TokenPolicy.encode_map` on this online path.
-        """
-        count = len(agents)
-        length = self.policy.config.history_length
-        hidden = self.policy.config.hidden_dim
-        features = torch.zeros((count, length, hidden), device=self.device)
-        codes = torch.zeros((count, length), device=self.device, dtype=torch.long)
-        metadata = torch.zeros((count, length, 6), device=self.device)
-        mask = torch.ones((count, length), device=self.device, dtype=torch.bool)
-        for row, agent in enumerate(agents):
-            records = list(self.histories[agent])[-length:]
-            self.history_feature_cache_reads += len(records)
-            first = length - len(records)
-            for offset, record in enumerate(records):
-                slot = first + offset
-                features[row, slot] = record["feature"]
-                codes[row, slot] = int(record["code"])
-                metadata[row, slot] = record["metadata"]
-                mask[row, slot] = False
-        return features, codes, metadata, mask
-
     def _finalize_active_token(
         self,
         agent: int,
         active: ActiveToken | None = None,
-        discard: bool = False,
         status: str = "completed",
     ) -> None:
         state = self.states[agent]
@@ -377,28 +322,6 @@ class TokenLMAPFInference:
         if active.source == "policy" and status == "completed":
             self.full_policy_token_completions += 1
             self.policy_token_executed_lengths.append(int(active.cursor))
-        if (
-            not discard
-            and active.feature is not None
-            and (active.cursor > 0 or status == "completed")
-        ):
-            planned = max(1, len(active.actions))
-            executed = active.cursor
-            metadata = torch.tensor(
-                [
-                    planned / max(1, self.tokenizer.config.max_len),
-                    executed / max(1, self.tokenizer.config.max_len),
-                    active.progress / max(1, self.tokenizer.config.max_len),
-                    float(status == "completed"),
-                    float(status == "interrupted"),
-                    float(active.source != "policy" or status == "pushed"),
-                ],
-                device=self.device,
-            )
-            self.histories[agent].append(
-                {"feature": active.feature, "code": active.code, "metadata": metadata}
-            )
-            self.history_feature_cache_writes += 1
         if state.active is active:
             state.active = None
 
@@ -407,73 +330,51 @@ class TokenLMAPFInference:
         self,
         observations: list[dict],
         agents: list[int],
-    ) -> tuple[dict[int, list[CandidateToken]], dict[int, torch.Tensor]]:
+    ) -> dict[int, list[CandidateToken]]:
         """Score/decode all newly idle agents in one inference batch."""
-        prepared = [self._candidate_input(observations[agent], agent) for agent in agents]
-        patches = torch.cat([item[0] for item in prepared], dim=0).to(self.device)
-        goals = torch.cat([item[1] for item in prepared], dim=0).to(self.device)
-        dynamics = torch.cat([item[2] for item in prepared], dim=0).to(self.device)
-        motions = torch.cat([item[3] for item in prepared], dim=0).to(self.device)
-        distances = torch.cat([item[4] for item in prepared], dim=0).to(self.device)
-        history_features, history_codes, history_metadata, history_mask = self._history_batch(agents)
-        policy_start = time.perf_counter()
-        logits, summaries = self.policy.forward_with_cached_history(
-            patches,
-            goals,
-            dynamics,
-            distances,
-            history_features,
-            history_codes,
-            history_metadata,
-            history_mask,
-            motion=motions,
-            return_summary=True,
+        del observations
+        return self._dynamic_candidates(agents)
+
+    @torch.inference_mode()
+    def _advance_dynamic_context(self, observations: list[dict]) -> None:
+        """Advance every agent's GRU once per environment tick in one batch."""
+        prepared = [self._observation_arrays(obs, agent) for agent, obs in enumerate(observations)]
+        patches = torch.from_numpy(np.stack([item[0] for item in prepared])[:, None]).to(self.device)
+        dynamics = torch.from_numpy(np.stack([item[1] for item in prepared])[:, None]).to(self.device)
+        distances = torch.from_numpy(np.stack([item[2] for item in prepared])[:, None]).to(self.device)
+        goals = torch.from_numpy(np.stack([item[3] for item in prepared])).to(self.device)
+        start = time.perf_counter()
+        logits, state, interrupt = self.policy(
+            patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
         )
-        self.policy_inference_runtime += time.perf_counter() - policy_start
-        log_probs = torch.log_softmax(logits, dim=-1)
-        count = min(1, logits.shape[-1])
-        top_codes = logits.topk(count, dim=-1).indices
-        code_rows = top_codes.cpu().tolist()
-        score_rows = log_probs.gather(1, top_codes).cpu().tolist()
-        decoded: list[list[int] | None] = [None] * (len(agents) * count)
-        misses: list[int] = []
-        for row, (_, _, _, _, _, patch_key) in enumerate(prepared):
-            for rank, code in enumerate(code_rows[row]):
-                index = row * count + rank
-                cached = self._decoded_token_cache.get((patch_key, int(code)))
-                if cached is None:
-                    misses.append(index)
-                    self.decoder_cache_misses += 1
-                else:
-                    decoded[index] = list(cached)
-                    self.decoder_cache_hits += 1
-        if misses:
-            decoder_start = time.perf_counter()
-            source_rows = torch.tensor([index // count for index in misses], device=self.device)
-            decoded_misses = self.tokenizer.decode_codes(
-                patches.index_select(0, source_rows),
-                distances.index_select(0, source_rows),
-                top_codes.reshape(-1)[misses],
-                static_safe=False,
-            )
-            for index, actions in zip(misses, decoded_misses):
-                row = index // count
-                code = int(top_codes.reshape(-1)[index])
-                patch_key = prepared[row][5]
-                cached_actions = list(actions)
-                self._decoded_token_cache[(patch_key, code)] = cached_actions
-                decoded[index] = cached_actions
-            self.decoder_runtime += time.perf_counter() - decoder_start
-        output: dict[int, list[CandidateToken]] = {}
-        for row, agent in enumerate(agents):
-            candidates: list[CandidateToken] = []
-            for rank, code in enumerate(code_rows[row]):
-                actions = decoded[row * count + rank]
-                if actions is None:
-                    continue
-                candidates.append(CandidateToken(int(code), tuple(actions), float(score_rows[row][rank])))
-            output[agent] = candidates
-        return output, {agent: summaries[row].detach() for row, agent in enumerate(agents)}
+        self.policy_inference_runtime += time.perf_counter() - start
+        self.recurrent_hidden = state.detach()
+        self._dynamic_frame = {
+            "patches": patches, "dynamics": dynamics, "distances": distances,
+            "logits": logits, "state": state, "interrupt": interrupt,
+        }
+        self.policy_batches += 1
+
+    @torch.inference_mode()
+    def _dynamic_candidates(self, agents: list[int]):
+        if self._dynamic_frame is None:
+            raise RuntimeError("dynamic recurrent frame was not advanced")
+        frame = self._dynamic_frame
+        rows = torch.tensor(agents, device=self.device, dtype=torch.long)
+        logits = frame["logits"].index_select(0, rows)
+        states = frame["state"].index_select(0, rows)
+        top_codes = logits.argmax(-1)
+        start = time.perf_counter()
+        decoded = self.tokenizer.decode_codes(
+            frame["patches"].index_select(0, rows), frame["distances"].index_select(0, rows), top_codes,
+            static_safe=False, dynamic=frame["dynamics"].index_select(0, rows), recurrent_context=states,
+        )
+        self.decoder_runtime += time.perf_counter() - start
+        output = {
+            agent: [CandidateToken(int(top_codes[row]), tuple(decoded[row]))]
+            for row, agent in enumerate(agents)
+        }
+        return output
 
     def _priority(self, agent: int) -> tuple[int, int]:
         return self.clock - self.states[agent].task_start_time, -agent
@@ -497,13 +398,13 @@ class TokenLMAPFInference:
     def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
         source = "wait" if action == WAIT else "pibt"
         candidate = CandidateToken(
-            self.policy.config.codebook_size, (action,), self._field_progress(agent, [action]), source
+            self.policy.config.codebook_size, (action,), source
         )
         path = self._absolute_path(observations[agent], self.states[agent].position, candidate.actions)
         if path is None:
             self.static_rejections += 1
             return None
-        return self._active_from_candidate(agent, candidate, path, None)
+        return self._active_from_candidate(agent, candidate, path)
 
     def _run_local_pibt(
         self,
@@ -607,6 +508,18 @@ class TokenLMAPFInference:
         transaction.commit()
         self.transaction_commits += 1
 
+    def _reset_recurrent_agents(self, agents: list[int]) -> None:
+        """Reset selected GRU rows without mutating an inference tensor in place."""
+        if self.recurrent_hidden is None or not agents:
+            return
+        # _advance_dynamic_context runs under torch.inference_mode(), so the
+        # stored state is an inference tensor. Cloning outside that context
+        # produces a normal tensor whose selected rows may safely be reset.
+        hidden = self.recurrent_hidden.clone()
+        rows = torch.as_tensor(agents, dtype=torch.long, device=hidden.device)
+        hidden.index_fill_(0, rows, 0)
+        self.recurrent_hidden = hidden
+
     def _act_async_top1_pibt(self, observations, rewards=None) -> list[int]:
         """Persistent top-1 tokens with single-tick reservation and PIBT safety."""
         self.reservations = ReservationTable()
@@ -614,6 +527,7 @@ class TokenLMAPFInference:
         issue_boundary = self._is_plan_boundary()
         fallback: set[int] = set()
         idle: list[int] = []
+        recurrent_resets: list[int] = []
         for agent, obs in enumerate(observations):
             state = self.states[agent]
             actual_position, observed_goal = self._synchronize(agent, obs)
@@ -626,8 +540,8 @@ class TokenLMAPFInference:
                 self.goal_changes += int(new_task)
                 if new_task:
                     state.goal, state.task_start_time = observed_goal, self.clock
-                    self.histories[agent].clear()
-                self._finalize_active_token(agent, discard=True, status="interrupted")
+                    recurrent_resets.append(agent)
+                self._finalize_active_token(agent, status="interrupted")
                 fallback.add(agent)
                 self.async_fallbacks += 1
                 continue
@@ -646,12 +560,25 @@ class TokenLMAPFInference:
                     self.async_fallbacks += 1
                     fallback.add(agent)
 
+        self._reset_recurrent_agents(recurrent_resets)
+
+        self._advance_dynamic_context(observations)
+        assert self._dynamic_frame is not None
+        for agent, state in enumerate(self.states):
+            if state.active is not None and state.active.cursor >= int(getattr(self.cfg, "interrupt_min_ticks", 1)) and float(
+                torch.sigmoid(self._dynamic_frame["interrupt"][agent])
+            ) > float(getattr(self.cfg, "interrupt_threshold", 0.5)):
+                self._finalize_active_token(agent, status="interrupted")
+                self.interruptions += 1
+                fallback.add(agent)
+                if agent not in idle:
+                    idle.append(agent)
+
         plan_roots = [] if not issue_boundary else [agent for agent in idle if agent not in fallback]
         if plan_roots:
-            candidates, summaries = self._candidates_batch(observations, sorted(plan_roots))
+            candidates = self._candidates_batch(observations, sorted(plan_roots))
             self.decisions += len(plan_roots)
             self.inference_batch_sizes.append(len(plan_roots))
-            self.policy_batches += 1
             self.last_policy_agents = list(plan_roots)
             for agent in plan_roots:
                 candidate = candidates[agent][0] if candidates.get(agent) else None
@@ -671,11 +598,10 @@ class TokenLMAPFInference:
                 committed = CandidateToken(
                     candidate.code,
                     safe_actions,
-                    candidate.score,
                     "prefix" if truncated else "policy",
                 )
                 self.states[agent].active = self._active_from_candidate(
-                    agent, committed, path, summaries[agent]
+                    agent, committed, path
                 )
                 if truncated:
                     self.prefix_token_commits += 1
@@ -735,7 +661,6 @@ class TokenLMAPFInference:
             actions.append(action)
             state.planned_position = apply_action(state.position, action)
             active.cursor += 1
-        self.position_history.append(tuple(state.position for state in self.states))
         self.clock += 1
         return actions
 
@@ -744,15 +669,12 @@ class TokenLMAPFInference:
         agent: int,
         candidate: CandidateToken,
         path: list[tuple[int, int]],
-        feature: torch.Tensor | None,
     ) -> ActiveToken:
         actions = list(candidate.actions)
         return ActiveToken(
             code=candidate.code,
             actions=candidate.actions,
             path=tuple(path),
-            feature=feature,
-            score=candidate.score,
             source=candidate.source,
             progress=self._field_progress(agent, actions),
         )
@@ -805,11 +727,6 @@ class TokenLMAPFInference:
             "token_initialization_runtime": self.initialization_runtime,
             "token_guidance_precompute_runtime": self.guidance_precompute_runtime,
             "token_distance_field_cache_misses": float(self.global_distance_field_cache_misses),
-            "token_decoder_cache_hits": float(self.decoder_cache_hits),
-            "token_decoder_cache_misses": float(self.decoder_cache_misses),
-            "token_history_feature_cache_reads": float(self.history_feature_cache_reads),
-            "token_history_feature_cache_writes": float(self.history_feature_cache_writes),
-            "token_history_feature_cache_size": float(sum(len(history) for history in self.histories)),
         }
 
 

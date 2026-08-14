@@ -12,8 +12,8 @@ import torch
 import yaml
 
 from .evaluation import run_online_evaluation
-from .models import load_tokenizer
-from .training import evaluate_tokenizer_checkpoint, policy_supervision_method, resolve_device, train_policy, train_tokenizer
+from .dynamic_models import load_dynamic_tokenizer
+from .training import resolve_device
 from .grpo import train_grpo
 
 
@@ -62,28 +62,22 @@ def generate(config: dict, run_dir: Path) -> dict:
 
 
 def train_tokenizers(config: dict, run_dir: Path, device: torch.device) -> dict:
+    from .dynamic_training import train_dynamic_tokenizer
     return {
-        TOKENIZER_METHOD: train_tokenizer(
+        TOKENIZER_METHOD: train_dynamic_tokenizer(
             Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD, config["data"], config["tokenizer"], device, int(config["seed"])
         )[1]
     }
 
 
 def train_policies(config: dict, run_dir: Path, device: torch.device) -> dict:
-    tokenizer = load_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
-    return {
-        TOKENIZER_METHOD: train_policy(
-            tokenizer,
-            Path(config.get("data_dir", "data")),
-            run_dir,
-            TOKENIZER_METHOD,
-            config["data"],
-            config["policy"],
-            device,
-            int(config["seed"]),
-            source_method=policy_supervision_method(TOKENIZER_METHOD),
-        )[1]
-    }
+    tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
+    from .dynamic_training import train_dynamic_policy
+    _, result = train_dynamic_policy(
+        tokenizer, Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD,
+        config["data"], config["policy"], device, int(config["seed"]), source_method="event",
+    )
+    return {TOKENIZER_METHOD: result}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -130,29 +124,23 @@ def main(argv: list[str] | None = None) -> None:
             results = train_policies(config, run_dir, device)
             print(json.dumps({"policies": {key: value["test"] for key, value in results.items()}}, indent=2))
         if command == "train-grpo":
-            tokenizer = load_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
+            tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
             source = run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt"
             checkpoint, result = train_grpo(
                 tokenizer, source, Path(config.get("data_dir", "data")), run_dir,
-                config["grpo"], config["policy"], int(config["data"]["patch_radius"]),
+                config["grpo"], int(config["data"]["patch_radius"]),
                 device, int(config["seed"]),
             )
             print(json.dumps({"grpo_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
         if command == "evaluate-offline":
-            results = {
-                TOKENIZER_METHOD: evaluate_tokenizer_checkpoint(
-                    run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                    Path(config.get("data_dir", "data")),
-                    run_dir,
-                    TOKENIZER_METHOD,
-                    int(config["data"]["max_segment_len"]),
-                    int(config["tokenizer"]["batch_size"]),
-                    device,
-                    int(config["seed"]),
-                    num_workers=int(config["tokenizer"].get("num_workers", 0)),
-                )
-            }
-            print(json.dumps({"offline_recheck": results}, indent=2))
+            from .dynamic_training import evaluate_dynamic_tokenizer_checkpoint
+            result = evaluate_dynamic_tokenizer_checkpoint(
+                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD,
+                config["data"], config["tokenizer"], device,
+            )
+            print(json.dumps({"offline_recheck": {TOKENIZER_METHOD: result}}, indent=2))
+            continue
         if command in ("evaluate", "all"):
             online = run_online_evaluation(run_dir, config, device)
             print(json.dumps({"online": online}, indent=2))

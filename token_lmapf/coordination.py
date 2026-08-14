@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from .reservation import Conflict, ReservationSnapshot, ReservationTable, XY
 
@@ -13,7 +13,6 @@ TokenSource = Literal["policy", "prefix", "pibt", "wait"]
 class CandidateToken:
     code: int
     actions: tuple[int, ...]
-    score: float
     source: TokenSource = "policy"
 
 
@@ -22,8 +21,6 @@ class ActiveToken:
     code: int
     actions: tuple[int, ...]
     path: tuple[XY, ...]
-    feature: Any
-    score: float
     source: TokenSource
     progress: float
     cursor: int = 0

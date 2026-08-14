@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 
 from .constants import ACTION_TO_DELTA, WAIT
 from .datasets import SegmentDataset
-from .models import load_policy, load_tokenizer
+from .dynamic_models import load_dynamic_policy, load_dynamic_tokenizer
 from .training import resolve_device
 
 
@@ -46,8 +46,8 @@ def diagnose(run_dir: Path, method: str, device: torch.device, top_k: int = 10) 
         data_root = Path(config["source_run"]) / "data"
     dataset = SegmentDataset(data_root / f"segments_{method}_test.jsonl", int(config["data"]["max_segment_len"]))
     loader = DataLoader(dataset, batch_size=int(config["tokenizer"]["batch_size"]), shuffle=False)
-    tokenizer = load_tokenizer(str(run_dir / "models" / f"tokenizer_{method}.pt"), device)
-    policy = load_policy(str(run_dir / "models" / f"policy_{method}.pt"), device)
+    tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{method}.pt"), device)
+    policy = load_dynamic_policy(str(run_dir / "models" / f"policy_{method}.pt"), device)
     counts = {
         "samples": 0,
         "label_top1": 0,

@@ -654,6 +654,11 @@ class TokenPolicy(nn.Module):
 
 def load_tokenizer(path: str, device: torch.device | str = "cpu") -> ConditionalVQVAE:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if checkpoint.get("architecture") == "dynamic_dual" or checkpoint.get("config", {}).get("architecture") == "dynamic_dual":
+        from .dynamic_models import DynamicDualVQVAE, DynamicTokenizerConfig
+        model = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["config"]))
+        model.load_state_dict(checkpoint["state_dict"])
+        return model.to(device).eval()
     model = ConditionalVQVAE(TokenizerConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()
@@ -661,6 +666,11 @@ def load_tokenizer(path: str, device: torch.device | str = "cpu") -> Conditional
 
 def load_policy(path: str, device: torch.device | str = "cpu") -> TokenPolicy:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
+    if checkpoint.get("architecture") == "dynamic_dual" or checkpoint.get("config", {}).get("architecture") == "dynamic_dual":
+        from .dynamic_models import DynamicPolicyConfig, RecurrentDualTokenPolicy
+        model = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["config"]))
+        model.load_state_dict(checkpoint["state_dict"])
+        return model.to(device).eval()
     model = TokenPolicy(PolicyConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()

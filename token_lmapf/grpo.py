@@ -1,7 +1,6 @@
 """Joint-token GRPO using the online reservation/PIBT execution semantics."""
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 import copy
@@ -14,7 +13,7 @@ from torch import nn
 
 from .constants import ACTION_TO_DELTA, WAIT, apply_action
 from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
-from .models import ConditionalVQVAE, TokenPolicy, initialize_motion_policy, load_policy
+from .dynamic_models import DynamicDualVQVAE, RecurrentDualTokenPolicy, load_dynamic_policy
 from .reservation import ReservationTable
 
 
@@ -41,7 +40,6 @@ class CounterfactualWorld:
         target_streams: list[list[tuple[int, int]]],
         *,
         distance_fields: dict[tuple[int, int], np.ndarray] | None = None,
-        motion_seed: tuple[tuple[tuple[int, int], ...], ...] = (),
     ):
         self.grid = np.asarray(grid, dtype=np.uint8)
         self.positions = list(starts)
@@ -55,7 +53,6 @@ class CounterfactualWorld:
         }
         self.stall_ticks = [0] * len(starts)
         self.goal_ages = [0] * len(starts)
-        self.motion_seed = motion_seed
 
     def clone(self) -> "CounterfactualWorld":
         other = object.__new__(CounterfactualWorld)
@@ -68,7 +65,6 @@ class CounterfactualWorld:
         other.distance_fields = self.distance_fields
         other.stall_ticks = list(self.stall_ticks)
         other.goal_ages = list(self.goal_ages)
-        other.motion_seed = self.motion_seed
         return other
 
     def _distance(self, agent: int, position: tuple[int, int]) -> int:
@@ -141,26 +137,23 @@ class ExecutorSnapshot:
     world: CounterfactualWorld
     active_actions: list[tuple[int, ...] | None]
     cursors: list[int]
-    motion: deque[tuple[tuple[int, int], ...]]
     active_codes: list[int | None]
-    active_features: list[torch.Tensor | None]
     active_starts: list[int]
-    histories: list[deque[dict]]
+    recurrent_hidden: torch.Tensor | None = None
     clock: int = 0
     interventions_since_boundary: int = 0
 
     def clone(self) -> "ExecutorSnapshot":
         return ExecutorSnapshot(
             self.world.clone(), list(self.active_actions), list(self.cursors),
-            deque(self.motion, maxlen=self.motion.maxlen),
-            list(self.active_codes), list(self.active_features), list(self.active_starts),
-            [deque((dict(record) for record in history), maxlen=history.maxlen) for history in self.histories],
+            list(self.active_codes), list(self.active_starts),
+            None if self.recurrent_hidden is None else self.recurrent_hidden.clone(),
             self.clock, self.interventions_since_boundary,
         )
 
 
 def _load_training_worlds(
-    data_dir: Path, num_agents: int, motion_ticks: int = 0, state_stride: int = 8,
+    data_dir: Path, num_agents: int, state_stride: int = 8,
 ) -> list[CounterfactualWorld]:
     worlds = []
     with (data_dir / "episodes_train.jsonl").open("r", encoding="utf-8") as handle:
@@ -186,27 +179,20 @@ def _load_training_worlds(
                         if not stream or value != stream[-1]:
                             stream.append(value)
                     streams.append(stream or [tuple(int(v) for v in agent["targets"][-1])])
-                history = []
-                for previous in range(max(0, time - motion_ticks), time):
-                    history.append(tuple(
-                        tuple(int(v) for v in agent["positions"][previous]) for agent in agents
-                    ))
                 worlds.append(CounterfactualWorld(
                     grid,
                     [tuple(int(v) for v in agent["positions"][time]) for agent in agents],
                     streams,
                     distance_fields=fields,
-                    motion_seed=tuple(history),
                 ))
     if not worlds:
         raise ValueError(f"no training episode contains grpo.train_num_agents={num_agents}")
     return worlds
 
 
-def _policy_inputs(snapshot: ExecutorSnapshot, agents: list[int], policy: TokenPolicy, radius: int, device: torch.device):
-    patches, dynamics, motions, distances, goals = [], [], [], [], []
+def _policy_inputs(snapshot: ExecutorSnapshot, agents: list[int], radius: int, device: torch.device):
+    patches, dynamics, distances, goals = [], [], [], []
     positions = snapshot.world.positions
-    ticks = int(policy.config.motion_history_ticks)
     for agent in agents:
         position, goal = positions[agent], snapshot.world.goals[agent]
         patch = mark_target_patch(extract_patch(snapshot.world.grid, position, radius), position, goal, radius)
@@ -217,57 +203,29 @@ def _policy_inputs(snapshot: ExecutorSnapshot, agents: list[int], policy: TokenP
             x, y = other_position[0] - position[0] + radius, other_position[1] - position[1] + radius
             if 0 <= x < dynamic.shape[0] and 0 <= y < dynamic.shape[1]:
                 dynamic[x, y] = 1.0
-        motion = np.zeros_like(dynamic)
-        for age, history_positions in enumerate(reversed(snapshot.motion), start=1):
-            if age > ticks:
-                break
-            weight = float(ticks - age + 1) / max(ticks, 1)
-            for other, old_position in enumerate(history_positions):
-                if other == agent:
-                    continue
-                x, y = old_position[0] - position[0] + radius, old_position[1] - position[1] + radius
-                if 0 <= x < motion.shape[0] and 0 <= y < motion.shape[1]:
-                    motion[x, y] = max(motion[x, y], weight)
         distance = distance_patch_from_field(snapshot.world.distance_fields[goal], position, radius)
-        patches.append(patch); dynamics.append(dynamic); motions.append(motion); distances.append(distance)
+        patches.append(patch); dynamics.append(dynamic); distances.append(distance)
         goals.append(np.clip(np.asarray(goal, dtype=np.float32) - position, -2 * radius - 1, 2 * radius + 1) / (2 * radius + 1))
     def channel(values):
         return torch.from_numpy(np.stack(values)[:, None]).float().to(device)
-    count, history, hidden = len(agents), policy.config.history_length, policy.config.hidden_dim
     output = {
-        "patch": channel(patches), "dynamic": channel(dynamics), "motion": channel(motions),
+        "patch": channel(patches), "dynamic": channel(dynamics),
         "distance": channel(distances), "goal": torch.from_numpy(np.stack(goals)).float().to(device),
-        "history_features": torch.zeros(count, history, hidden, device=device),
-        "history_codes": torch.zeros(count, history, dtype=torch.long, device=device),
-        "history_metadata": torch.zeros(count, history, 6, device=device),
-        "history_mask": torch.ones(count, history, dtype=torch.bool, device=device),
     }
-    for row, agent in enumerate(agents):
-        records = list(snapshot.histories[agent])[-history:]
-        first = history - len(records)
-        for offset, record in enumerate(records):
-            slot = first + offset
-            output["history_features"][row, slot] = record["feature"].to(device)
-            output["history_codes"][row, slot] = int(record["code"])
-            output["history_metadata"][row, slot] = record["metadata"].to(device)
-            output["history_mask"][row, slot] = False
     return output
 
 
-def _logits(policy: TokenPolicy, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-    return policy.forward_with_cached_history(
-        batch["patch"], batch["goal"], batch["dynamic"], batch["distance"],
-        batch["history_features"], batch["history_codes"], batch["history_metadata"], batch["history_mask"],
-        motion=batch["motion"],
-    )
+def _logits(policy: RecurrentDualTokenPolicy, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    return policy(batch["patch"], batch["goal"], batch["dynamic"], batch["distance"])
 
 
-def _logits_and_summaries(policy: TokenPolicy, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-    return policy.forward_with_cached_history(
-        batch["patch"], batch["goal"], batch["dynamic"], batch["distance"],
-        batch["history_features"], batch["history_codes"], batch["history_metadata"], batch["history_mask"],
-        motion=batch["motion"], return_summary=True,
+def _logits_and_summaries(
+    policy: RecurrentDualTokenPolicy, batch: dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    logits, state, _ = policy(
+        batch["patch"], batch["goal"], batch["dynamic"], batch["distance"], return_state=True
     )
+    return logits, state
 
 
 def _mixture_probs(logits: torch.Tensor, cfg: dict) -> torch.Tensor:
@@ -288,25 +246,9 @@ def _mixture_probs(logits: torch.Tensor, cfg: dict) -> torch.Tensor:
 
 
 def _finalize(snapshot: ExecutorSnapshot, agent: int, status: str, max_len: int) -> None:
-    actions = snapshot.active_actions[agent]
-    feature = snapshot.active_features[agent]
-    code = snapshot.active_codes[agent]
-    if actions is not None and feature is not None and code is not None:
-        executed = snapshot.cursors[agent]
-        start_distance = snapshot.active_starts[agent]
-        current_distance = snapshot.world._distance(agent, snapshot.world.positions[agent])
-        limit = np.iinfo(np.int32).max
-        progress = 0.0 if start_distance >= limit or current_distance >= limit else float(start_distance - current_distance)
-        snapshot.histories[agent].append({
-            "feature": feature.detach().cpu(), "code": int(code),
-            "metadata": torch.tensor([
-                len(actions) / max(1, max_len), executed / max(1, max_len), progress / max(1, max_len),
-                float(status == "completed"), float(status == "interrupted"), 0.0,
-            ]),
-        })
+    del status, max_len
     snapshot.active_actions[agent] = None
     snapshot.active_codes[agent] = None
-    snapshot.active_features[agent] = None
     snapshot.active_starts[agent] = 0
     snapshot.cursors[agent] = 0
 
@@ -326,11 +268,14 @@ def _decision_agents(snapshot: ExecutorSnapshot, max_len: int, plan_interval: in
 @torch.no_grad()
 def _issue_codes(
     snapshot: ExecutorSnapshot, agents: list[int], codes: torch.Tensor,
-    tokenizer: ConditionalVQVAE, batch: dict[str, torch.Tensor], summaries: torch.Tensor,
+    tokenizer: DynamicDualVQVAE, batch: dict[str, torch.Tensor], summaries: torch.Tensor,
 ) -> None:
     # Preserve the raw token. Safety is an executor concern: commit its
     # longest legal prefix instead of rewriting individual decoder actions.
-    decoded = tokenizer.decode_codes(batch["patch"], batch["distance"], codes, static_safe=False)
+    decoded = tokenizer.decode_codes(
+        batch["patch"], batch["distance"], codes, static_safe=False,
+        dynamic=batch["dynamic"], recurrent_context=summaries,
+    )
     for row, (agent, actions) in enumerate(zip(agents, decoded)):
         position = snapshot.world.positions[agent]
         safe: list[int] = []
@@ -350,7 +295,6 @@ def _issue_codes(
             continue
         snapshot.active_actions[agent] = tuple(safe)
         snapshot.active_codes[agent] = int(codes[row])
-        snapshot.active_features[agent] = summaries[row].detach().cpu()
         snapshot.active_starts[agent] = snapshot.world._distance(agent, snapshot.world.positions[agent])
         snapshot.cursors[agent] = 0
 
@@ -522,12 +466,9 @@ def _safe_executor_tick(
         if action != expected:
             raise RuntimeError("safe executor changed an action without recording an intervention")
         snapshot.cursors[agent] += 1
-    before = tuple(snapshot.world.positions)
     _, stats = snapshot.world.step(actions, stall_threshold, interventions)
-    snapshot.motion.append(before)
     for agent in stats.completed_agents:
         _finalize(snapshot, agent, "interrupted", max_len)
-        snapshot.histories[agent].clear()
     snapshot.clock += 1
     snapshot.interventions_since_boundary += stats.safety_interventions
     return stats
@@ -536,7 +477,7 @@ def _safe_executor_tick(
 @torch.no_grad()
 def _rollout(
     snapshot: ExecutorSnapshot, branch_agents: list[int], branch_codes: torch.Tensor,
-    policy: TokenPolicy, tokenizer: ConditionalVQVAE, radius: int, horizon: int,
+    policy: RecurrentDualTokenPolicy, tokenizer: DynamicDualVQVAE, radius: int, horizon: int,
     stall_threshold: int, plan_interval: int, device: torch.device,
 ) -> RolloutStats:
     count = len(snapshot.world.positions)
@@ -549,10 +490,24 @@ def _rollout(
     first = True
     for _ in range(horizon):
         decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
+        all_agents = list(range(count))
+        full_batch = _policy_inputs(snapshot, all_agents, radius, device)
+        logits_all, states_all, _ = policy(
+            full_batch["patch"], full_batch["goal"], full_batch["dynamic"], full_batch["distance"],
+            hidden=snapshot.recurrent_hidden, return_state=True,
+        )
+        snapshot.recurrent_hidden = states_all.detach()
         if decisions:
-            batch = _policy_inputs(snapshot, decisions, policy, radius, device)
-            logits, summaries = _logits_and_summaries(policy, batch)
-            codes = branch_codes if first and decisions == branch_agents else logits.argmax(-1)
+            rows = torch.tensor(decisions, device=device)
+            batch = {name: value.index_select(0, rows) for name, value in full_batch.items()}
+            logits, summaries = logits_all.index_select(0, rows), states_all.index_select(0, rows)
+        if decisions:
+            codes = logits.argmax(-1)
+            if first:
+                codes = codes.clone()
+                for branch_row, agent in enumerate(branch_agents):
+                    if agent in decisions:
+                        codes[decisions.index(agent)] = branch_codes[branch_row]
             _issue_codes(snapshot, decisions, codes, tokenizer, batch, summaries)
         first = False
         proposed = []
@@ -598,49 +553,41 @@ def _agent_rewards(stats: RolloutStats, agents: list[int], weights: dict) -> np.
 
 
 def train_grpo(
-    tokenizer: ConditionalVQVAE,
+    tokenizer: DynamicDualVQVAE,
     policy_path: Path,
     data_dir: Path,
     run_dir: Path,
     cfg: dict,
-    policy_cfg: dict,
     patch_radius: int,
     device: torch.device,
     seed: int,
 ) -> tuple[Path, dict]:
     """Train joint token choices; each sibling resamples only the decision set."""
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
-    motion_ticks = int(policy_cfg.get("motion_history_ticks", 4))
-    base = load_policy(str(policy_path), device)
-    if base.config.motion_history_ticks != motion_ticks:
-        base = initialize_motion_policy(str(policy_path), motion_ticks, device)
-    # A migrated three-channel checkpoint has an exactly-zero motion kernel,
-    # which gives policy gradients no useful inductive bias for interpreting
-    # causal trails.  Occupancy and motion share the same geometry, so seed
-    # the new channel from the learned occupancy filters.  The scale remains
-    # explicit in config because online density sweeps, not SFT loss, are the
-    # reliable selector for this coordination prior.
-    motion_init_scale = float(cfg.get("motion_kernel_init_scale", 0.0))
-    first_conv = base.map_backbone[0]
-    if motion_init_scale and first_conv.weight.shape[1] >= 4:
-        with torch.no_grad():
-            first_conv.weight[:, 2].copy_(motion_init_scale * first_conv.weight[:, 1])
+    base = load_dynamic_policy(str(policy_path), device)
+    if not isinstance(tokenizer, DynamicDualVQVAE):
+        raise ValueError("GRPO only supports dynamic_dual tokenizers")
     reference = copy.deepcopy(base).eval()
     checkpoint = run_dir / "models" / "policy_event_prefix_grpo.pt"
     if bool(cfg.get("resume", True)) and checkpoint.exists():
-        policy = load_policy(str(checkpoint), device).eval()
+        policy = load_dynamic_policy(str(checkpoint), device)
         if policy.config != base.config:
             raise ValueError("GRPO resume checkpoint does not match the configured supervised policy")
     else:
         policy = copy.deepcopy(base).eval()
     worlds = _load_training_worlds(
-        data_dir, int(cfg["train_num_agents"]), motion_ticks,
-        int(cfg.get("state_stride", 8)),
+        data_dir, int(cfg["train_num_agents"]), int(cfg.get("state_stride", 8)),
     )
     group_size = int(cfg.get("group_size", 8))
     horizon = int(cfg.get("rollout_horizon", 16))
     plan_interval = int(cfg.get("plan_interval", 5))
-    optimizer = torch.optim.Adam(policy.parameters(), lr=float(cfg.get("learning_rate", 1e-5)))
+    backbone = list(policy.shared_context.parameters())
+    backbone_ids = {id(parameter) for parameter in backbone}
+    heads = [parameter for parameter in policy.parameters() if id(parameter) not in backbone_ids]
+    optimizer = torch.optim.Adam([
+        {"params": backbone, "lr": float(cfg.get("learning_rate", 1e-5)) * float(cfg.get("backbone_lr_scale", .1))},
+        {"params": heads, "lr": float(cfg.get("learning_rate", 1e-5))},
+    ])
     clip = float(cfg.get("clip_epsilon", 0.2)); beta = float(cfg.get("kl_beta", 0.01))
     reward_weights = cfg.get("reward", {})
     metrics = []
@@ -651,15 +598,16 @@ def train_grpo(
         world = random.choice(worlds).clone()
         root = ExecutorSnapshot(
             world, [None] * len(world.positions), [0] * len(world.positions),
-            deque(world.motion_seed, maxlen=max(1, motion_ticks)),
-            [None] * len(world.positions), [None] * len(world.positions), [0] * len(world.positions),
-            [deque(maxlen=policy.config.history_length) for _ in world.positions],
+            [None] * len(world.positions), [0] * len(world.positions), None,
         )
-        agents = _decision_agents(root, tokenizer.config.max_len, plan_interval)
-        batch = _policy_inputs(root, agents, old_policy, patch_radius, device)
+        decision_set = _decision_agents(root, tokenizer.config.max_len, plan_interval)
+        # Future-GRPO: siblings differ in one focal agent only. All other
+        # policies, commitments and future rollout randomness remain fixed.
+        agents = [random.choice(decision_set)]
+        batch = _policy_inputs(root, agents, patch_radius, device)
         with torch.no_grad():
             old_logits = _logits(old_policy, batch)
-            reference_logits = _logits(reference, batch)
+            reference_logits, reference_summary = _logits_and_summaries(reference, batch)
             old_dist = torch.distributions.Categorical(probs=_mixture_probs(old_logits, cfg))
             code_groups = []
             for _ in range(group_size):
@@ -696,7 +644,8 @@ def train_grpo(
                 _agent_rewards(greedy_stats, agents, reward_weights)
             ).to(device)
         for _ in range(int(cfg.get("update_epochs", 1))):
-            logits = _logits(policy, batch)
+            logits, policy_summary = _logits_and_summaries(policy, batch)
+            context_anchor = nn.functional.mse_loss(policy_summary, reference_summary)
             distribution = torch.distributions.Categorical(probs=_mixture_probs(logits, cfg))
             logp = torch.stack([distribution.log_prob(codes) for codes in code_groups])
             ratio = (logp - old_logp).exp()
@@ -723,12 +672,9 @@ def train_grpo(
             loss = (
                 -surrogate.mean() + beta * kl
                 + float(cfg.get("best_sibling_weight", 0.25)) * distill
+                + float(cfg.get("context_anchor_weight", 0.01)) * context_anchor
             )
             optimizer.zero_grad(set_to_none=True); loss.backward()
-            if bool(cfg.get("freeze_motion_kernel", False)):
-                gradient = policy.map_backbone[0].weight.grad
-                if gradient is not None and gradient.shape[1] >= 4:
-                    gradient[:, 2].zero_()
             nn.utils.clip_grad_norm_(policy.parameters(), float(cfg.get("max_grad_norm", 1.0)))
             optimizer.step()
         row = {
@@ -741,6 +687,7 @@ def train_grpo(
             "best_sibling_loss": float(distill.detach()),
             "greedy_reward": float(greedy_reward),
             "sample_beats_greedy": bool(float(rewards_t.max()) > greedy_reward),
+            "context_anchor": float(context_anchor.detach()),
         }
         metrics.append(row)
         print(json.dumps(row))

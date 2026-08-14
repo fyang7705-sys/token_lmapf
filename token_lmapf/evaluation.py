@@ -180,6 +180,8 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             plan_interval=int(evaluation.get("plan_interval", 5)),
             inference_threads=int(evaluation.get("inference_threads", 1)),
             device=str(evaluation.get("inference_device", device)),
+            interrupt_threshold=float(evaluation.get("interrupt_threshold", 0.5)),
+            interrupt_min_ticks=int(evaluation.get("interrupt_min_ticks", 1)),
         ))
 
     # The policy weights are immutable; reuse the loaded controller across
