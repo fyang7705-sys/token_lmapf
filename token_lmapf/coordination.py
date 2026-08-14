@@ -69,23 +69,15 @@ class PlanningTransaction:
         return len(self._journal)
 
     def _record(self, agent: int) -> None:
-        self._journal.append(
-            _JournalEntry(
-                agent=agent,
-                reservations=self.table.snapshot(agent),
-                had_plan=agent in self.plans,
-                plan=self.plans.get(agent),
-                had_reason=agent in self.reasons,
-                reason=self.reasons.get(agent),
-            )
-        )
+        self._journal.append(_JournalEntry(
+            agent, self.table.snapshot(agent), agent in self.plans, self.plans.get(agent),
+            agent in self.reasons, self.reasons.get(agent),
+        ))
 
     def stage_hold(self, agent: int, time: int, position: XY, reason: str) -> list[Conflict]:
         conflicts = self.table.hold_conflicts(agent, time, position)
         existing_hold = self.table.terminal_holds.get(position)
         if existing_hold is not None and existing_hold[1] != agent:
-            # force_hold temporarily replaces this cell-level index. Journal
-            # its owner as well so a branch rollback restores the exact table.
             self._record(existing_hold[1])
         self._record(agent)
         self.table.force_hold(agent, time, position)
@@ -94,7 +86,6 @@ class PlanningTransaction:
         return conflicts
 
     def stage_unplanned(self, agent: int, time: int, reason: str) -> None:
-        """Withdraw an agent while a pushing parent occupies the transaction."""
         self._record(agent)
         self.table.release_future(agent, time + 1, release_hold=True)
         self.plans[agent] = None

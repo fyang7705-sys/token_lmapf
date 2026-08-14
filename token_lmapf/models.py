@@ -484,6 +484,9 @@ class PolicyConfig:
     num_layers: int = 2
     feedforward_dim: int = 384
     dropout: float = 0.1
+    # Number of previous environment ticks fused into one recency-weighted
+    # occupancy channel. Zero keeps legacy three-channel checkpoints valid.
+    motion_history_ticks: int = 0
 
 
 class TokenPolicy(nn.Module):
@@ -497,7 +500,7 @@ class TokenPolicy(nn.Module):
         # POGEMA patch. Walls, occupancy and cost-to-go geometry remain
         # individually addressable by attention.
         self.map_backbone = nn.Sequential(
-            nn.Conv2d(3, 48, 3, padding=1),
+            nn.Conv2d(4 if config.motion_history_ticks > 0 else 3, 48, 3, padding=1),
             nn.ReLU(),
             nn.Conv2d(48, h, 3, stride=2, padding=1),
             nn.ReLU(),
@@ -529,8 +532,15 @@ class TokenPolicy(nn.Module):
         patch: torch.Tensor,
         dynamic: torch.Tensor,
         distance: torch.Tensor,
+        motion: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.cat([patch, dynamic, distance], dim=1)
+        channels = [patch, dynamic]
+        if self.config.motion_history_ticks > 0:
+            if motion is None:
+                motion = torch.zeros_like(dynamic)
+            channels.append(motion)
+        channels.append(distance)
+        return torch.cat(channels, dim=1)
 
     def encode_map(self, map_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return spatial tokens and their pooled summary for history caching."""
@@ -601,15 +611,17 @@ class TokenPolicy(nn.Module):
         history_codes: torch.Tensor | None = None,
         history_metadata: torch.Tensor | None = None,
         history_mask: torch.Tensor | None = None,
+        motion: torch.Tensor | None = None,
         return_summary: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        map_input = self._map_input(patch, dynamic, distance)
+        map_input = self._map_input(patch, dynamic, distance, motion)
         spatial, summary = self.encode_map(map_input)
         history_features = None
         if history_patches is not None:
             batch, count, channels, rows, cols = history_patches.shape
-            if channels != 3:
-                raise ValueError(f"history has {channels} channels, expected 3")
+            expected = 4 if self.config.motion_history_ticks > 0 else 3
+            if channels != expected:
+                raise ValueError(f"history has {channels} channels, expected {expected}")
             _, history_features = self.encode_map(history_patches.reshape(batch * count, channels, rows, cols))
             history_features = history_features.reshape(batch, count, -1)
         logits = self._forward_encoded(
@@ -627,9 +639,10 @@ class TokenPolicy(nn.Module):
         history_codes: torch.Tensor,
         history_metadata: torch.Tensor,
         history_mask: torch.Tensor,
+        motion: torch.Tensor | None = None,
         return_summary: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        spatial, summary = self.encode_map(self._map_input(patch, dynamic, distance))
+        spatial, summary = self.encode_map(self._map_input(patch, dynamic, distance, motion))
         logits = self._forward_encoded(
             spatial, summary, goal_delta, history_features, history_codes, history_metadata, history_mask
         )
@@ -651,3 +664,31 @@ def load_policy(path: str, device: torch.device | str = "cpu") -> TokenPolicy:
     model = TokenPolicy(PolicyConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()
+
+
+def initialize_motion_policy(path: str, motion_history_ticks: int, device: torch.device | str = "cpu") -> TokenPolicy:
+    """Expand a legacy policy with a zero-initialized motion input channel.
+
+    Zero initialization makes the migrated model exactly reproduce the old
+    policy until supervised warm-up or GRPO learns to use motion history.
+    """
+    if motion_history_ticks <= 0:
+        return load_policy(path, device)
+    checkpoint = torch.load(path, map_location=device, weights_only=True)
+    source_config = PolicyConfig(**checkpoint["config"])
+    target_config = PolicyConfig(**{**asdict(source_config), "motion_history_ticks": int(motion_history_ticks)})
+    model = TokenPolicy(target_config)
+    state = checkpoint["state_dict"]
+    key = "map_backbone.0.weight"
+    source_weight = state[key]
+    target_weight = model.state_dict()[key]
+    if source_weight.shape[1] == 3 and target_weight.shape[1] == 4:
+        expanded = torch.zeros_like(target_weight)
+        # Preserve the old [static, occupancy, distance] semantics while
+        # inserting motion before distance.
+        expanded[:, :2] = source_weight[:, :2]
+        expanded[:, 3] = source_weight[:, 2]
+        state = dict(state)
+        state[key] = expanded
+    model.load_state_dict(state)
+    return model.to(device)

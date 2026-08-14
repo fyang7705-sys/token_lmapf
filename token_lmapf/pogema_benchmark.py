@@ -142,6 +142,8 @@ def run_controller(env, controller, max_steps: int) -> tuple[dict, dict]:
         intended = list(actions)
         observations, rewards, terminated, truncated, info = env.step(actions)
         action_reverts += sum(before != after for before, after in zip(intended, actions))
+        if hasattr(controller, "record_action_reverts"):
+            controller.record_action_reverts(intended, actions)
         dones = [bool(a or b) for a, b in zip(terminated, truncated)]
         if hasattr(controller, "after_step"):
             controller.after_step(dones)
@@ -232,7 +234,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--map-offset", type=int, default=0)
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--baselines", default="RHCR,LaCAM,Follower")
     args = parser.parse_args(argv)
     experiment_config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -278,9 +279,7 @@ def main(argv: list[str] | None = None) -> None:
                     tokenizer_path=str(args.models_run / "models" / f"tokenizer_{method}.pt"),
                     policy_path=str(args.models_run / "models" / f"policy_{method}.pt"),
                     patch_radius=5,
-                    top_k=args.top_k,
                     device=args.device,
-                    parallel_backend="sequential",
                 ))
                 metrics, _ = run_controller(env, controller, args.steps)
                 row = {"metrics": metrics, "env_grid_search": {"num_agents": num_agents, "map_name": scenario["map_name"]}, "algorithm": algorithm}

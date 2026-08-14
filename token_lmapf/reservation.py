@@ -32,10 +32,7 @@ class ReservationTable:
         self.hold_by_agent: dict[int, tuple[int, XY]] = {}
 
     def snapshot(self, agent: int) -> ReservationSnapshot:
-        return ReservationSnapshot(
-            entries=tuple(self.by_agent.get(agent, ())),
-            hold=self.hold_by_agent.get(agent),
-        )
+        return ReservationSnapshot(tuple(self.by_agent.get(agent, ())), self.hold_by_agent.get(agent))
 
     def restore(self, agent: int, snapshot: ReservationSnapshot) -> None:
         self.release(agent)
@@ -70,7 +67,6 @@ class ReservationTable:
                 other = self.edges.get((time, dst, src))
                 if other is not None and other != agent:
                     found.add(Conflict(time, "edge_swap", other))
-
         if hold_end:
             end_time = start_time + len(path) - 1
             end = path[-1]

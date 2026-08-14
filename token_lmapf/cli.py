@@ -14,6 +14,7 @@ import yaml
 from .evaluation import run_online_evaluation
 from .models import load_tokenizer
 from .training import evaluate_tokenizer_checkpoint, policy_supervision_method, resolve_device, train_policy, train_tokenizer
+from .grpo import train_grpo
 
 
 TOKENIZER_METHOD = "event_prefix"
@@ -91,7 +92,7 @@ def main(argv: list[str] | None = None) -> None:
         "command",
         nargs="+",
         help="One or more pipeline steps to run in order, space- or comma-separated: "
-        "generate, train-tokenizer, train-policy, evaluate-offline, evaluate, all, doctor",
+        "generate, train-tokenizer, train-policy, train-grpo, evaluate-offline, evaluate, all, doctor",
     )
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
@@ -101,7 +102,7 @@ def main(argv: list[str] | None = None) -> None:
     snapshot(args.config, config, run_dir)
     device = resolve_device(config.get("device", "auto"))
 
-    valid_commands = {"generate", "train-tokenizer", "train-policy", "evaluate-offline", "evaluate", "all", "doctor"}
+    valid_commands = {"generate", "train-tokenizer", "train-policy", "train-grpo", "evaluate-offline", "evaluate", "all", "doctor"}
     commands: list[str] = []
     for token in args.command:
         for part in token.split(","):
@@ -128,6 +129,15 @@ def main(argv: list[str] | None = None) -> None:
         if command in ("train-policy", "all"):
             results = train_policies(config, run_dir, device)
             print(json.dumps({"policies": {key: value["test"] for key, value in results.items()}}, indent=2))
+        if command == "train-grpo":
+            tokenizer = load_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
+            source = run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt"
+            checkpoint, result = train_grpo(
+                tokenizer, source, Path(config.get("data_dir", "data")), run_dir,
+                config["grpo"], config["policy"], int(config["data"]["patch_radius"]),
+                device, int(config["seed"]),
+            )
+            print(json.dumps({"grpo_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
         if command == "evaluate-offline":
             results = {
                 TOKENIZER_METHOD: evaluate_tokenizer_checkpoint(

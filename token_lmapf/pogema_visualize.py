@@ -23,7 +23,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--agents", type=int, default=8)
     parser.add_argument("--steps", type=int, default=128)
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--top-k", type=int, default=10)
     args = parser.parse_args(argv)
     experiment_config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     args.benchmark_root, args.experiment = pogema_paths(experiment_config, args.experiment_name)
@@ -63,9 +62,7 @@ def main(argv: list[str] | None = None) -> None:
             tokenizer_path=str(args.models_run / "models" / f"tokenizer_{method}.pt"),
             policy_path=str(args.models_run / "models" / f"policy_{method}.pt"),
             patch_radius=5,
-            top_k=args.top_k,
             device=args.device,
-            parallel_backend="sequential",
         ))
         metrics, _ = run_controller(env, controller, args.steps)
         animated = args.output / f"token-{method}.svg"
@@ -83,7 +80,9 @@ def main(argv: list[str] | None = None) -> None:
             f"<section><h2>Token-{html.escape(result['method'])}</h2>"
             f"<p>throughput={float(metric.get('avg_throughput', 0)):.4f}, "
             f"policy token length={float(metric.get('token_policy_mean_length', 0)):.3f}, "
-            f"PIBT-step ratio={float(metric.get('token_pibt_step_ratio', 0)):.3f}</p>"
+            f"safe prefixes={float(metric.get('token_prefix_commit_count', 0)):.0f}, "
+            f"reservation rejects={float(metric.get('token_reservation_rejections', 0)):.0f}, "
+            f"PIBT resolutions={float(metric.get('token_pibt_resolutions', 0)):.0f}</p>"
             f"<object data='{html.escape(result['animation'])}' type='image/svg+xml'></object></section>"
         )
     page = "<!doctype html><meta charset='utf-8'><title>Token-LMAPF POGEMA visualization</title><style>body{font-family:system-ui;margin:2rem;background:#f6f7f9}section{background:white;padding:1rem;margin:1rem 0;border-radius:12px}object{width:min(720px,100%);height:720px}</style><h1>Token-LMAPF · POGEMA benchmark</h1>" + "".join(cards)

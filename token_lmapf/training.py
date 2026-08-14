@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm.auto import tqdm
 
 from .datasets import SegmentDataset, TokenPolicyDataset
-from .models import ConditionalVQVAE, PolicyConfig, TokenPolicy, TokenizerConfig, load_tokenizer
+from .models import ConditionalVQVAE, PolicyConfig, TokenPolicy, TokenizerConfig, initialize_motion_policy, load_tokenizer
 
 
 def seed_everything(seed: int) -> None:
@@ -633,10 +633,10 @@ def policy_metrics(model: TokenPolicy, loader: DataLoader, device: torch.device,
     total = 0
     batches = tqdm(loader, desc=desc, unit="batch", leave=False) if desc else loader
     for batch in batches:
-        patch, goal, dynamic, distance, history_patches, history_codes, history_metadata, history_mask, labels = _move(
+        patch, goal, dynamic, motion, distance, history_patches, history_codes, history_metadata, history_mask, labels = _move(
             batch,
             device,
-            ("patch", "goal_delta", "dynamic", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
+            ("patch", "goal_delta", "dynamic", "motion", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
         )
         logits = model(
             patch, goal, dynamic, distance,
@@ -644,6 +644,7 @@ def policy_metrics(model: TokenPolicy, loader: DataLoader, device: torch.device,
             history_codes=history_codes,
             history_metadata=history_metadata,
             history_mask=history_mask,
+            motion=motion,
         )
         loss_sum += nn.functional.cross_entropy(logits, labels, reduction="sum")
         correct1 += (logits.argmax(-1) == labels).sum()
@@ -696,8 +697,12 @@ def train_policy(
         for split, dataset in segments.items()
     }
     history_length = int(train_cfg.get("history_length", 4))
+    motion_history_ticks = int(train_cfg.get("motion_history_ticks", 0))
     datasets = {
-        split: TokenPolicyDataset(segments[split], labels[split], history_length=history_length)
+        split: TokenPolicyDataset(
+            segments[split], labels[split], history_length=history_length,
+            motion_history_ticks=motion_history_ticks,
+        )
         for split in segments
     }
     loaders = {
@@ -718,17 +723,26 @@ def train_policy(
         num_layers=int(train_cfg.get("num_layers", 2)),
         feedforward_dim=int(train_cfg.get("feedforward_dim", int(train_cfg["hidden_dim"]) * 4)),
         dropout=float(train_cfg.get("dropout", 0.1)),
+        motion_history_ticks=motion_history_ticks,
     )
-    model = TokenPolicy(config).to(device)
+    checkpoint_path = run_dir / "models" / f"policy_{method}.pt"
+    if motion_history_ticks > 0 and bool(train_cfg.get("warm_start_motion", True)) and checkpoint_path.exists():
+        model = initialize_motion_policy(str(checkpoint_path), motion_history_ticks, device)
+    else:
+        model = TokenPolicy(config).to(device)
     label_counts = torch.bincount(labels["train"], minlength=config.codebook_size).float().to(device)
     policy_weights = label_counts.clamp_min(1).rsqrt()
     policy_weights = policy_weights / policy_weights.mean()
     optimizer = torch.optim.Adam(model.parameters(), lr=float(train_cfg["learning_rate"]))
-    best_loss = math.inf
+    # A motion warm-start initially reproduces the legacy policy exactly.
+    # Preserve that migrated baseline when the short fine-tune does not beat
+    # it instead of unconditionally replacing a known-good checkpoint.
+    baseline_validation = policy_metrics(model, loaders["val"], device, desc="  motion warm-start val")
+    best_loss = baseline_validation["loss"]
+    torch.save(model.checkpoint(), checkpoint_path)
     history = []
-    checkpoint_path = run_dir / "models" / f"policy_{method}.pt"
     target_val_loss, early_stopping_patience, early_stopping_min_delta = _early_stopping_settings(train_cfg)
-    early_stop_best = math.inf
+    early_stop_best = best_loss
     stale_epochs = 0
     stop_reason = None
     epoch_bar = tqdm(range(1, int(train_cfg["epochs"]) + 1), desc=f"Train policy [{method}]", unit="epoch", dynamic_ncols=True)
@@ -737,10 +751,10 @@ def train_policy(
         loss_sum = torch.zeros((), device=device)
         total = 0
         for batch in tqdm(loaders["train"], desc=f"  epoch {epoch} train", unit="batch", leave=False):
-            patch, goal, dynamic, distance, history_patches, history_codes, history_metadata, history_mask, target = _move(
+            patch, goal, dynamic, motion, distance, history_patches, history_codes, history_metadata, history_mask, target = _move(
                 batch,
                 device,
-                ("patch", "goal_delta", "dynamic", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
+                ("patch", "goal_delta", "dynamic", "motion", "distance", "history_patches", "history_codes", "history_metadata", "history_mask", "token"),
             )
             optimizer.zero_grad(set_to_none=True)
             logits = model(
@@ -749,6 +763,7 @@ def train_policy(
                 history_codes=history_codes,
                 history_metadata=history_metadata,
                 history_mask=history_mask,
+                motion=motion,
             )
             loss = nn.functional.cross_entropy(logits, target, weight=policy_weights)
             loss.backward()
@@ -785,6 +800,7 @@ def train_policy(
         "method": method,
         "architecture": "spatial_temporal_transformer",
         "history_length": history_length,
+        "motion_history_ticks": motion_history_ticks,
         "supervision_method": source_method,
         "best_val_loss": best_loss,
         "test": policy_metrics(
@@ -794,6 +810,7 @@ def train_policy(
             desc=f"Test policy [{method}]",
         ),
         "history": history,
+        "warm_start_validation": baseline_validation,
         "training": {
             "epochs_completed": len(history),
             "stopped_early": stop_reason is not None,

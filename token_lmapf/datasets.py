@@ -62,6 +62,7 @@ class SegmentDataset(Dataset):
             self.map_type_names = cached["map_type_names"]
         self.action_values = self.actions
         self._episode_maps: dict[str, np.ndarray] | None = None
+        self._episode_positions: dict[str, list[np.ndarray]] | None = None
 
     def __getstate__(self) -> dict:
         # DataLoader workers re-load the archive on unpickle instead of copying
@@ -113,6 +114,56 @@ class SegmentDataset(Dataset):
                         for record in (json.loads(line),)
                     }
         return self._episode_maps
+
+    def _position_trajectories(self) -> dict[str, list[np.ndarray]]:
+        """Load compact expert positions used to construct causal motion trails."""
+        if self._episode_positions is None:
+            split = self.path.stem.rsplit("_", 1)[-1]
+            episode_path = self.path.parent / f"episodes_{split}.jsonl"
+            self._episode_positions = {}
+            if episode_path.exists():
+                with episode_path.open("r", encoding="utf-8") as handle:
+                    for line in handle:
+                        if not line.strip():
+                            continue
+                        record = json.loads(line)
+                        self._episode_positions[str(record["episode_id"])] = [
+                            np.asarray(agent["positions"], dtype=np.int16) for agent in record["agents"]
+                        ]
+        return self._episode_positions
+
+    def motion_channel(self, index: int, ticks: int) -> torch.Tensor:
+        """Fuse other agents' previous ``ticks`` positions into one channel.
+
+        The newest trail cell has value 1 and older cells decay linearly. The
+        channel is centered on the focal agent's current decision position and
+        never reads positions at or after the decision tick.
+        """
+        rows, cols = self.patch[index].shape[-2:]
+        output = np.zeros((rows, cols), dtype=np.float32)
+        if ticks <= 0:
+            return torch.from_numpy(output[None])
+        episode = str(self.episode_ids[index])
+        trajectories = self._position_trajectories().get(episode)
+        if trajectories is None:
+            return torch.from_numpy(output[None])
+        focal = int(self.agent_ids[index])
+        time = int(self.t_starts[index])
+        center = tuple(int(value) for value in self.start_pos[index])
+        radius_x, radius_y = rows // 2, cols // 2
+        for age in range(1, ticks + 1):
+            source_time = time - age
+            if source_time < 0:
+                break
+            weight = float(ticks - age + 1) / float(ticks)
+            for agent, trajectory in enumerate(trajectories):
+                if agent == focal or source_time >= len(trajectory):
+                    continue
+                x, y = (int(value) for value in trajectory[source_time])
+                local_x, local_y = x - center[0] + radius_x, y - center[1] + radius_y
+                if 0 <= local_x < rows and 0 <= local_y < cols:
+                    output[local_x, local_y] = max(output[local_x, local_y], weight)
+        return torch.from_numpy(output[None])
 
     def static_path_status(self, index: int, actions: list[int]) -> tuple[bool, bool]:
         """Return (in_global_bounds_and_free, did_not_hit_static_obstacle)."""
@@ -174,12 +225,19 @@ class TokenPolicyDataset(Dataset):
     in SegmentDataset's indexed JSONL store and are decoded on demand.
     """
 
-    def __init__(self, segments: SegmentDataset, labels: torch.Tensor, history_length: int = 4):
+    def __init__(
+        self,
+        segments: SegmentDataset,
+        labels: torch.Tensor,
+        history_length: int = 4,
+        motion_history_ticks: int = 0,
+    ):
         if len(segments) != len(labels):
             raise ValueError("segment and label counts differ")
         self.segments = segments
         self.labels = labels.long().cpu()
         self.history_length = int(history_length)
+        self.motion_history_ticks = int(motion_history_ticks)
         if self.history_length < 0:
             raise ValueError("history_length must be non-negative")
         self.history_indices, self.metadata = self._build_history_index()
@@ -228,18 +286,24 @@ class TokenPolicyDataset(Dataset):
     def __getitem__(self, index: int) -> dict[str, torch.Tensor | str | int]:
         item = self.segments[index]
         item["token"] = self.labels[index]
+        item["motion"] = self.segments.motion_channel(index, self.motion_history_ticks)
+        channels = 4 if self.motion_history_ticks > 0 else 3
         if self.history_length:
             indices = self.history_indices[index]
             mask = indices < 0
             patch_shape = item["patch"].shape[-2:]
-            history_patches = torch.zeros((self.history_length, 3, *patch_shape), dtype=torch.float32)
+            history_patches = torch.zeros((self.history_length, channels, *patch_shape), dtype=torch.float32)
             history_codes = torch.zeros(self.history_length, dtype=torch.long)
             history_metadata = torch.zeros((self.history_length, 6), dtype=torch.float32)
             for slot, history_index in enumerate(indices.tolist()):
                 if history_index < 0:
                     continue
                 source = self.segments[int(history_index)]
-                history_patches[slot] = torch.cat([source["patch"], source["dynamic"], source["distance"]], dim=0)
+                parts = [source["patch"], source["dynamic"]]
+                if self.motion_history_ticks > 0:
+                    parts.append(self.segments.motion_channel(int(history_index), self.motion_history_ticks))
+                parts.append(source["distance"])
+                history_patches[slot] = torch.cat(parts, dim=0)
                 history_codes[slot] = self.labels[int(history_index)]
                 history_metadata[slot] = torch.from_numpy(self.metadata[int(history_index)])
             item["history_patches"] = history_patches
@@ -247,7 +311,7 @@ class TokenPolicyDataset(Dataset):
             item["history_metadata"] = history_metadata
             item["history_mask"] = torch.from_numpy(mask)
         else:
-            item["history_patches"] = torch.zeros((0, 3, *item["patch"].shape[-2:]), dtype=torch.float32)
+            item["history_patches"] = torch.zeros((0, channels, *item["patch"].shape[-2:]), dtype=torch.float32)
             item["history_codes"] = torch.zeros(0, dtype=torch.long)
             item["history_metadata"] = torch.zeros((0, 6), dtype=torch.float32)
             item["history_mask"] = torch.zeros(0, dtype=torch.bool)

@@ -55,9 +55,14 @@ def write_report(run_dir: Path, config: dict) -> Path:
             "throughput": _mean(group, "throughput"),
             "decision_reduction": _mean(group, "decision_reduction"),
             "policy_token_mean_length": _mean(group, "policy_token_mean_length"),
+            "prefix_token_commits": _mean(group, "prefix_token_commits"),
             "prefix_token_mean_length": _mean(group, "prefix_token_mean_length"),
-            "pibt_step_ratio": _mean(group, "pibt_step_ratio"),
             "wait_step_ratio": _mean(group, "wait_step_ratio"),
+            "environment_action_reverts": _mean(group, "environment_action_reverts"),
+            "reservation_rejections": _mean(group, "reservation_rejections"),
+            "pibt_resolutions": _mean(group, "pibt_resolutions"),
+            "pibt_failures": _mean(group, "pibt_failures"),
+            "pibt_runtime": _mean(group, "pibt_runtime"),
         }
         for (controller, map_type), group in sorted(grouped.items())
     ]

@@ -129,15 +129,16 @@ def _native_summary(rows: list[dict], requested_steps: int) -> dict:
             "guidance_precompute_runtime": metric_mean("token_guidance_precompute_runtime"),
             "decision_reduction": float(np.mean(decision_reductions)) if decision_reductions else 0.0,
             "policy_token_mean_length": metric_mean("token_policy_mean_length"),
+            "prefix_token_commits": metric_mean("token_prefix_commit_count"),
             "prefix_token_mean_length": metric_mean("token_prefix_mean_length"),
-            "pibt_step_ratio": metric_mean("token_pibt_step_ratio"),
             "wait_step_ratio": metric_mean("token_wait_step_ratio"),
             "interruptions": metric_mean("token_interruptions"),
+            "policy_batches": metric_mean("token_policy_batches"),
+            "environment_action_reverts": metric_mean("environment_action_reverts"),
+            "reservation_rejections": metric_mean("token_reservation_rejections"),
             "pibt_resolutions": metric_mean("token_pibt_resolutions"),
-            "plan_interval": metric_mean("plan_interval"),
-            "plan_rounds": metric_mean("plan_rounds"),
-            "interval_pibt_steps": metric_mean("plan_interval_pibt_steps"),
-            "transaction_rollbacks": metric_mean("token_transaction_rollbacks"),
+            "pibt_failures": metric_mean("token_pibt_failures"),
+            "pibt_runtime": metric_mean("token_pibt_runtime"),
             "episodes": len(group),
             "backend": "pogema-benchmark-native",
         }
@@ -169,22 +170,21 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
         (run_dir / "visualizations").mkdir(parents=True, exist_ok=True)
 
     def make_token_controller():
+        grpo_policy = run_dir / "models" / "policy_event_prefix_grpo.pt"
+        policy_path = grpo_policy if grpo_policy.exists() else run_dir / "models" / f"policy_{method}.pt"
         return TokenLMAPFInference(TokenLMAPFConfig(
             name="TokenLMAPF",
             tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
-            policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
+            policy_path=str(policy_path),
             patch_radius=patch_radius,
-            synchronous_token_boundaries=bool(evaluation.get("synchronous_token_boundaries", True)),
-            plan_interval=int(evaluation.get("plan_interval", 8)),
-            top_k=int(evaluation["top_k"]),
+            plan_interval=int(evaluation.get("plan_interval", 5)),
             inference_threads=int(evaluation.get("inference_threads", 1)),
             device=str(evaluation.get("inference_device", device)),
-            parallel_backend="sequential",
         ))
 
     # The policy weights are immutable; reuse the loaded controller across
-    # environments.  ``after_reset`` resets all episode-local reservations and
-    # counters, while avoiding a costly checkpoint reload for every scenario.
+    # environments. ``after_reset`` resets episode-local state and counters,
+    # while avoiding a costly checkpoint reload for every scenario.
     token_controller = make_token_controller()
     controller_factories = [("RHCR", lambda: build_expert(config)[1]), (f"Token-{method}", lambda: token_controller)]
     rows: list[dict] = []
@@ -259,16 +259,15 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             "policy_token_mean_length": float(row["metrics"].get("token_policy_mean_length", 0.0)),
             "prefix_token_commits": float(row["metrics"].get("token_prefix_commit_count", 0.0)),
             "prefix_token_mean_length": float(row["metrics"].get("token_prefix_mean_length", 0.0)),
-            "pibt_steps": float(row["metrics"].get("token_pibt_steps", 0.0)),
-            "pibt_step_ratio": float(row["metrics"].get("token_pibt_step_ratio", 0.0)),
             "wait_steps": float(row["metrics"].get("token_wait_steps", 0.0)),
             "wait_step_ratio": float(row["metrics"].get("token_wait_step_ratio", 0.0)),
             "interruptions": float(row["metrics"].get("token_interruptions", 0.0)),
+            "policy_batches": float(row["metrics"].get("token_policy_batches", 0.0)),
+            "environment_action_reverts": float(row["metrics"].get("environment_action_reverts", 0.0)),
+            "reservation_rejections": float(row["metrics"].get("token_reservation_rejections", 0.0)),
             "pibt_resolutions": float(row["metrics"].get("token_pibt_resolutions", 0.0)),
-            "plan_interval": float(row["metrics"].get("plan_interval", 0.0)),
-            "plan_rounds": float(row["metrics"].get("plan_rounds", 0.0)),
-            "interval_pibt_steps": float(row["metrics"].get("plan_interval_pibt_steps", 0.0)),
-            "transaction_rollbacks": float(row["metrics"].get("token_transaction_rollbacks", 0.0)),
+            "pibt_failures": float(row["metrics"].get("token_pibt_failures", 0.0)),
+            "pibt_runtime": float(row["metrics"].get("token_pibt_runtime", 0.0)),
         }
         for row in rows
     ]
