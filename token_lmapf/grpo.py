@@ -1,4 +1,4 @@
-"""Joint-token GRPO using the online reservation/PIBT execution semantics."""
+"""Hierarchical multi-agent GRPO with reservation/PIBT execution semantics."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,6 +6,7 @@ from pathlib import Path
 import copy
 import json
 import random
+import time
 
 import numpy as np
 import torch
@@ -152,10 +153,35 @@ class ExecutorSnapshot:
         )
 
 
-def _load_training_worlds(
-    data_dir: Path, num_agents: int, state_stride: int = 8,
-) -> list[CounterfactualWorld]:
-    worlds = []
+@dataclass(frozen=True)
+class HistoricalFrame:
+    tick: int
+    positions: tuple[tuple[int, int], ...]
+    goals: tuple[tuple[int, int], ...]
+    actions: tuple[int, ...]
+
+
+@dataclass
+class TrainingRoot:
+    world: CounterfactualWorld
+    history: tuple[HistoricalFrame, ...]
+    clock: int = 0
+
+
+def _trailing_count(values: list, end: int, expected) -> int:
+    count = 0
+    for index in range(end - 1, -1, -1):
+        if values[index] != expected:
+            break
+        count += 1
+    return count
+
+
+def _load_training_roots(
+    data_dir: Path, num_agents: int, state_stride: int = 8, burn_in_ticks: int = 16,
+    plan_interval: int = 5,
+) -> list[TrainingRoot]:
+    roots = []
     with (data_dir / "episodes_train.jsonl").open("r", encoding="utf-8") as handle:
         for line in handle:
             record = json.loads(line)
@@ -168,9 +194,15 @@ def _load_training_worlds(
                 for agent in agents for target in agent["targets"]
             }
             fields = {target: distance_field(grid, target) for target in all_targets}
-            episode_steps = min(len(agent["positions"]) for agent in agents)
+            episode_steps = min(
+                min(len(agent["positions"]), len(agent["targets"]), len(agent["actions"]) + 1)
+                for agent in agents
+            )
             stride = max(1, int(state_stride))
+            interval = max(1, int(plan_interval))
             for time in range(0, episode_steps, stride):
+                if time % interval != 0:
+                    continue
                 streams = []
                 for agent in agents:
                     stream = []
@@ -179,15 +211,36 @@ def _load_training_worlds(
                         if not stream or value != stream[-1]:
                             stream.append(value)
                     streams.append(stream or [tuple(int(v) for v in agent["targets"][-1])])
-                worlds.append(CounterfactualWorld(
+                world = CounterfactualWorld(
                     grid,
                     [tuple(int(v) for v in agent["positions"][time]) for agent in agents],
                     streams,
                     distance_fields=fields,
-                ))
-    if not worlds:
+                )
+                for index, agent in enumerate(agents):
+                    actions = [int(value) for value in agent["actions"]]
+                    targets = [tuple(int(v) for v in value) for value in agent["targets"]]
+                    world.stall_ticks[index] = _trailing_count(actions, time, WAIT)
+                    world.goal_ages[index] = _trailing_count(targets, time, targets[time])
+                history = []
+                for history_time in range(max(0, time - max(0, int(burn_in_ticks))), time):
+                    history.append(HistoricalFrame(
+                        history_time,
+                        tuple(tuple(int(v) for v in agent["positions"][history_time]) for agent in agents),
+                        tuple(tuple(int(v) for v in agent["targets"][history_time]) for agent in agents),
+                        tuple(int(agent["actions"][history_time]) for agent in agents),
+                    ))
+                roots.append(TrainingRoot(world, tuple(history), time))
+    if not roots:
         raise ValueError(f"no training episode contains grpo.train_num_agents={num_agents}")
-    return worlds
+    return roots
+
+
+def _load_training_worlds(
+    data_dir: Path, num_agents: int, state_stride: int = 8,
+) -> list[CounterfactualWorld]:
+    """Compatibility wrapper for callers that only need the reconstructed world."""
+    return [root.world for root in _load_training_roots(data_dir, num_agents, state_stride, 0)]
 
 
 def _policy_inputs(snapshot: ExecutorSnapshot, agents: list[int], radius: int, device: torch.device):
@@ -215,34 +268,127 @@ def _policy_inputs(snapshot: ExecutorSnapshot, agents: list[int], radius: int, d
     return output
 
 
-def _logits(policy: RecurrentDualTokenPolicy, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-    return policy(batch["patch"], batch["goal"], batch["dynamic"], batch["distance"])
+def _logits(
+    policy: RecurrentDualTokenPolicy, batch: dict[str, torch.Tensor], hidden: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return policy(batch["patch"], batch["goal"], batch["dynamic"], batch["distance"], hidden=hidden)
 
 
 def _logits_and_summaries(
-    policy: RecurrentDualTokenPolicy, batch: dict[str, torch.Tensor],
+    policy: RecurrentDualTokenPolicy, batch: dict[str, torch.Tensor], hidden: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     logits, state, _ = policy(
-        batch["patch"], batch["goal"], batch["dynamic"], batch["distance"], return_state=True
+        batch["patch"], batch["goal"], batch["dynamic"], batch["distance"],
+        hidden=hidden, return_state=True,
     )
     return logits, state
 
 
-def _mixture_probs(logits: torch.Tensor, cfg: dict) -> torch.Tensor:
-    policy_weight = float(cfg.get("policy_sample_probability", 0.7))
-    entropy_weight = float(cfg.get("entropy_sample_probability", 0.2))
-    uniform_weight = 1.0 - policy_weight - entropy_weight
-    if min(policy_weight, entropy_weight, uniform_weight) < 0:
-        raise ValueError("GRPO sampling probabilities must be non-negative and sum to at most one")
-    temperature = float(cfg.get("entropy_temperature", 1.5))
-    if temperature <= 0:
-        raise ValueError("grpo.entropy_temperature must be positive")
-    size = logits.shape[-1]
-    return (
-        policy_weight * torch.softmax(logits, -1)
-        + entropy_weight * torch.softmax(logits / temperature, -1)
-        + uniform_weight * torch.full_like(logits, 1.0 / size)
+def _reset_hidden_on_goal_change(
+    hidden: torch.Tensor | None,
+    previous_goals: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None,
+    current_goals: tuple[tuple[int, int], ...] | list[tuple[int, int]],
+) -> torch.Tensor | None:
+    if hidden is None or previous_goals is None:
+        return hidden
+    changed = [index for index, (old, new) in enumerate(zip(previous_goals, current_goals)) if old != new]
+    if not changed:
+        return hidden
+    reset = hidden.clone()
+    rows = torch.as_tensor(changed, dtype=torch.long, device=reset.device)
+    reset.index_fill_(0, rows, 0)
+    return reset
+
+
+@torch.no_grad()
+def _burn_in_hidden(
+    policy: RecurrentDualTokenPolicy, root: TrainingRoot, radius: int, device: torch.device,
+) -> torch.Tensor | None:
+    """Rebuild the online recurrent state from real frames before the root."""
+    if not root.history:
+        return None
+    snapshot = ExecutorSnapshot(
+        root.world.clone(), [None] * len(root.world.positions), [0] * len(root.world.positions),
+        [None] * len(root.world.positions), [0] * len(root.world.positions),
     )
+    hidden = None
+    previous_goals = None
+    for frame in root.history:
+        snapshot.world.positions = list(frame.positions)
+        snapshot.world.goals = list(frame.goals)
+        hidden = _reset_hidden_on_goal_change(hidden, previous_goals, frame.goals)
+        batch = _policy_inputs(snapshot, list(range(len(frame.positions))), radius, device)
+        _, hidden = _logits_and_summaries(policy, batch, hidden)
+        hidden = hidden.detach()
+        previous_goals = frame.goals
+    return _reset_hidden_on_goal_change(hidden, previous_goals, root.world.goals)
+
+
+@torch.no_grad()
+def _reconstruct_behavior_root(
+    root: TrainingRoot,
+    policy: RecurrentDualTokenPolicy,
+    tokenizer: DynamicDualVQVAE,
+    radius: int,
+    plan_interval: int,
+    device: torch.device,
+) -> ExecutorSnapshot:
+    """Replay real pre-root frames to recover behavior GRU and active token state."""
+    count = len(root.world.positions)
+    snapshot = ExecutorSnapshot(
+        root.world.clone(), [None] * count, [0] * count, [None] * count, [0] * count,
+        clock=root.history[0].tick if root.history else root.clock,
+    )
+    hidden = None
+    previous_goals = None
+    for frame_index, frame in enumerate(root.history):
+        snapshot.clock = frame.tick
+        snapshot.world.positions = list(frame.positions)
+        snapshot.world.goals = list(frame.goals)
+        hidden = _reset_hidden_on_goal_change(hidden, previous_goals, frame.goals)
+        all_agents = list(range(count))
+        full_batch = _policy_inputs(snapshot, all_agents, radius, device)
+        logits, states, _ = policy(
+            full_batch["patch"], full_batch["goal"], full_batch["dynamic"],
+            full_batch["distance"], hidden=hidden, return_state=True,
+        )
+        hidden = states.detach()
+        decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
+        if decisions:
+            rows = torch.as_tensor(decisions, dtype=torch.long, device=device)
+            decision_batch = {name: value.index_select(0, rows) for name, value in full_batch.items()}
+            _issue_codes(
+                snapshot, decisions, logits.index_select(0, rows).argmax(-1), tokenizer,
+                decision_batch, states.index_select(0, rows),
+            )
+        proposed = [
+            WAIT if actions is None else actions[snapshot.cursors[agent]]
+            for agent, actions in enumerate(snapshot.active_actions)
+        ]
+        projected, interventions = _project_with_reservation_pibt(snapshot, proposed)
+        next_frame = root.history[frame_index + 1] if frame_index + 1 < len(root.history) else None
+        next_positions = root.world.positions if next_frame is None else next_frame.positions
+        next_goals = root.world.goals if next_frame is None else next_frame.goals
+        for agent, actual in enumerate(frame.actions):
+            actions = snapshot.active_actions[agent]
+            if actions is None:
+                continue
+            expected = actions[snapshot.cursors[agent]]
+            if agent in interventions or actual != expected or actual != projected[agent]:
+                snapshot.interventions_since_boundary += 1
+                _finalize(snapshot, agent, "interrupted", tokenizer.config.max_len)
+                continue
+            snapshot.cursors[agent] += 1
+            if next_goals[agent] != frame.goals[agent] or next_positions[agent] == frame.goals[agent]:
+                _finalize(snapshot, agent, "completed", tokenizer.config.max_len)
+        snapshot.clock = frame.tick + 1
+        previous_goals = frame.goals
+    snapshot.world = root.world.clone()
+    snapshot.clock = root.clock
+    snapshot.recurrent_hidden = _reset_hidden_on_goal_change(
+        hidden, previous_goals, root.world.goals,
+    )
+    return snapshot
 
 
 def _finalize(snapshot: ExecutorSnapshot, agent: int, status: str, max_len: int) -> None:
@@ -259,10 +405,86 @@ def _decision_agents(snapshot: ExecutorSnapshot, max_len: int, plan_interval: in
         if actions is None or snapshot.cursors[agent] >= len(actions):
             if actions is not None:
                 _finalize(snapshot, agent, "completed", max_len)
-            idle.append(agent)
+            if not snapshot.world.exhausted[agent]:
+                idle.append(agent)
     if snapshot.clock % max(1, int(plan_interval)) != 0:
         return []
     return idle
+
+
+def _sampling_quotas(limit: int, sampling: dict) -> dict[str, int]:
+    """Largest-remainder quotas; exploration wins exact fractional ties."""
+    names = ("decision_boundary", "stalled", "random")
+    weights = np.asarray([float(sampling.get(name, value)) for name, value in zip(
+        names, (0.60, 0.30, 0.10)
+    )], dtype=np.float64)
+    if np.any(weights < 0) or not np.isclose(weights.sum(), 1.0):
+        raise ValueError("grpo.agent_sampling weights must be non-negative and sum to one")
+    exact = limit * weights
+    quotas = np.floor(exact).astype(np.int64)
+    # For the default 16-way 60/30/10 split, boundary and random both have a
+    # .6 remainder. Give the exact tie to exploration, yielding the specified
+    # 9/5/2 allocation instead of depending on floating-point/array order.
+    tie_priority = {"random": 0, "stalled": 1, "decision_boundary": 2}
+    order = sorted(
+        range(len(names)),
+        key=lambda index: (-round(float(exact[index] - quotas[index]), 12), tie_priority[names[index]]),
+    )
+    for index in order[:limit - int(quotas.sum())]:
+        quotas[index] += 1
+    return dict(zip(names, (int(value) for value in quotas)))
+
+
+def _select_sampled_agents(
+    snapshot: ExecutorSnapshot,
+    decision_agents: list[int],
+    limit: int,
+    stall_threshold: int,
+    sampling: dict,
+    rng: random.Random | None = None,
+) -> tuple[list[int], dict[str, int]]:
+    """Select stalled, ordinary-boundary, then random agents without replacement."""
+    rng = rng or random
+    decisions = list(dict.fromkeys(decision_agents))
+    if limit <= 0:
+        raise ValueError("grpo.sampled_agents_per_root must be positive")
+    if len(decisions) <= limit:
+        stalled_count = sum(snapshot.world.stall_ticks[a] >= stall_threshold for a in decisions)
+        return decisions, {
+            "stalled": stalled_count,
+            "decision_boundary": len(decisions) - stalled_count,
+            "random": 0,
+        }
+    quotas = _sampling_quotas(limit, sampling)
+    stalled = [a for a in decisions if snapshot.world.stall_ticks[a] >= stall_threshold]
+    boundary = [a for a in decisions if snapshot.world.stall_ticks[a] < stall_threshold]
+    rng.shuffle(stalled)
+    rng.shuffle(boundary)
+    selected: list[int] = []
+    counts = {"stalled": 0, "decision_boundary": 0, "random": 0}
+
+    take = min(len(stalled), quotas["stalled"])
+    selected.extend(stalled[:take]); counts["stalled"] = take
+    boundary_budget = quotas["decision_boundary"] + (quotas["stalled"] - take)
+    available_boundary = [a for a in boundary if a not in selected]
+    take = min(len(available_boundary), boundary_budget)
+    selected.extend(available_boundary[:take]); counts["decision_boundary"] = take
+
+    high_value_target = quotas["stalled"] + quotas["decision_boundary"]
+    if len(selected) < high_value_target:
+        stalled_refill = [a for a in stalled if a not in selected]
+        take = min(len(stalled_refill), high_value_target - len(selected))
+        selected.extend(stalled_refill[:take]); counts["stalled"] += take
+
+    remaining = [a for a in decisions if a not in selected]
+    random_budget = min(quotas["random"], limit - len(selected), len(remaining))
+    random_pick = rng.sample(remaining, random_budget)
+    selected.extend(random_pick); counts["random"] += random_budget
+    remaining = [a for a in remaining if a not in random_pick]
+    if len(selected) < limit:
+        refill = rng.sample(remaining, min(limit - len(selected), len(remaining)))
+        selected.extend(refill); counts["random"] += len(refill)
+    return selected, counts
 
 
 @torch.no_grad()
@@ -469,6 +691,11 @@ def _safe_executor_tick(
     _, stats = snapshot.world.step(actions, stall_threshold, interventions)
     for agent in stats.completed_agents:
         _finalize(snapshot, agent, "interrupted", max_len)
+    if snapshot.recurrent_hidden is not None and stats.completed_agents:
+        hidden = snapshot.recurrent_hidden.clone()
+        rows = torch.as_tensor(stats.completed_agents, dtype=torch.long, device=hidden.device)
+        hidden.index_fill_(0, rows, 0)
+        snapshot.recurrent_hidden = hidden
     snapshot.clock += 1
     snapshot.interventions_since_boundary += stats.safety_interventions
     return stats
@@ -530,26 +757,25 @@ def _rollout(
     return total
 
 
-def _group_reward(stats: RolloutStats, agents: list[int], weights: dict) -> float:
-    selected = np.asarray(agents, dtype=np.int64)
-    return float(
-        float(weights.get("completion", 2.0)) * stats.per_agent_completion[selected].sum()
-        + float(weights.get("progress", 0.5)) * stats.per_agent_progress[selected].sum()
-        - float(weights.get("safety_intervention", 1.5))
-        * stats.per_agent_safety_intervention[selected].sum()
-        - float(weights.get("stall", 0.5)) * stats.per_agent_stall[selected].sum()
-    )
-
-
 def _agent_rewards(stats: RolloutStats, agents: list[int], weights: dict) -> np.ndarray:
     selected = np.asarray(agents, dtype=np.int64)
     return (
-        float(weights.get("completion", 2.0)) * stats.per_agent_completion[selected]
-        + float(weights.get("progress", 0.5)) * stats.per_agent_progress[selected]
-        - float(weights.get("safety_intervention", 1.5))
+        float(weights.get("completion", 8.0)) * stats.per_agent_completion[selected]
+        + float(weights.get("progress", 0.25)) * stats.per_agent_progress[selected]
+        - float(weights.get("safety_intervention", 3.0))
         * stats.per_agent_safety_intervention[selected]
         - float(weights.get("stall", 0.5)) * stats.per_agent_stall[selected]
     ).astype(np.float32)
+
+
+def _standardize_agent_rewards(rewards: torch.Tensor, epsilon: float = 1e-6) -> torch.Tensor:
+    """Normalize each agent over siblings and make zero-variance columns exact zero."""
+    if rewards.ndim != 2:
+        raise ValueError("agent rewards must have shape [group_size, selected_agents]")
+    centered = rewards - rewards.mean(dim=0, keepdim=True)
+    std = rewards.std(dim=0, unbiased=False, keepdim=True)
+    normalized = centered / std.clamp_min(epsilon)
+    return torch.where(std > epsilon, normalized, torch.zeros_like(normalized))
 
 
 def train_grpo(
@@ -562,25 +788,38 @@ def train_grpo(
     device: torch.device,
     seed: int,
 ) -> tuple[Path, dict]:
-    """Train joint token choices; each sibling resamples only the decision set."""
+    """Train independent sampled-agent tokens against counterfactual sibling futures."""
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     base = load_dynamic_policy(str(policy_path), device)
     if not isinstance(tokenizer, DynamicDualVQVAE):
         raise ValueError("GRPO only supports dynamic_dual tokenizers")
     reference = copy.deepcopy(base).eval()
     checkpoint = run_dir / "models" / "policy_event_prefix_grpo.pt"
-    if bool(cfg.get("resume", True)) and checkpoint.exists():
-        policy = load_dynamic_policy(str(checkpoint), device)
+    training_checkpoint = run_dir / "models" / "policy_event_prefix_grpo_training.pt"
+    training_state = None
+    if bool(cfg.get("resume", True)) and training_checkpoint.exists():
+        training_state = torch.load(training_checkpoint, map_location=device, weights_only=True)
+    resuming = bool(cfg.get("resume", True)) and (training_state is not None or checkpoint.exists())
+    if resuming:
+        if training_state is not None and "state_dict" in training_state:
+            policy = copy.deepcopy(base)
+            policy.load_state_dict(training_state["state_dict"])
+            policy.to(device).eval()
+        else:
+            policy = load_dynamic_policy(str(checkpoint), device)
         if policy.config != base.config:
             raise ValueError("GRPO resume checkpoint does not match the configured supervised policy")
     else:
         policy = copy.deepcopy(base).eval()
-    worlds = _load_training_worlds(
-        data_dir, int(cfg["train_num_agents"]), int(cfg.get("state_stride", 8)),
-    )
     group_size = int(cfg.get("group_size", 8))
-    horizon = int(cfg.get("rollout_horizon", 16))
+    horizon = int(cfg.get("rollout_horizon", 64))
     plan_interval = int(cfg.get("plan_interval", 5))
+    roots = _load_training_roots(
+        data_dir, int(cfg["train_num_agents"]), int(cfg.get("state_stride", 8)),
+        int(cfg.get("gru_burn_in_ticks", 16)), plan_interval,
+    )
+    sampled_limit = int(cfg.get("sampled_agents_per_root", 16))
+    sampling_cfg = cfg.get("agent_sampling", {})
     backbone = list(policy.shared_context.parameters())
     backbone_ids = {id(parameter) for parameter in backbone}
     heads = [parameter for parameter in policy.parameters() if id(parameter) not in backbone_ids]
@@ -588,66 +827,97 @@ def train_grpo(
         {"params": backbone, "lr": float(cfg.get("learning_rate", 1e-5)) * float(cfg.get("backbone_lr_scale", .1))},
         {"params": heads, "lr": float(cfg.get("learning_rate", 1e-5))},
     ])
+    if training_state is not None and "optimizer_state" in training_state:
+        optimizer.load_state_dict(training_state["optimizer_state"])
+        optimizer.param_groups[0]["lr"] = (
+            float(cfg.get("learning_rate", 1e-5)) * float(cfg.get("backbone_lr_scale", .1))
+        )
+        optimizer.param_groups[1]["lr"] = float(cfg.get("learning_rate", 1e-5))
     clip = float(cfg.get("clip_epsilon", 0.2)); beta = float(cfg.get("kl_beta", 0.01))
     reward_weights = cfg.get("reward", {})
+    metrics_path = run_dir / "metrics" / "grpo.json"
     metrics = []
-    for iteration in range(1, int(cfg.get("iterations", 200)) + 1):
+    start_iteration = 1
+    if resuming and metrics_path.exists():
+        previous = json.loads(metrics_path.read_text(encoding="utf-8"))
+        metrics = list(previous.get("iterations", []))
+    if training_state is not None and "metrics" in training_state:
+        metrics = list(training_state["metrics"])
+    if training_state is not None and "state_dict" in training_state:
+        start_iteration = int(training_state["iteration"]) + 1
+    elif metrics:
+        start_iteration = int(metrics[-1]["iteration"]) + 1
+    if start_iteration > 1:
+        random.seed(seed + start_iteration - 1)
+        np.random.seed(seed + start_iteration - 1)
+        torch.manual_seed(seed + start_iteration - 1)
+    for iteration in range(start_iteration, int(cfg.get("iterations", 200)) + 1):
+        iteration_start = time.perf_counter()
         # PPO's behavior policy is frozen for the complete sibling group;
         # the KL anchor remains the original supervised policy.
         old_policy = copy.deepcopy(policy).eval()
-        world = random.choice(worlds).clone()
-        root = ExecutorSnapshot(
-            world, [None] * len(world.positions), [0] * len(world.positions),
-            [None] * len(world.positions), [0] * len(world.positions), None,
+        root_retries = 0
+        for root_sample in random.sample(roots, len(roots)):
+            root = _reconstruct_behavior_root(
+                root_sample, old_policy, tokenizer, patch_radius, plan_interval, device,
+            )
+            decision_set = _decision_agents(root, tokenizer.config.max_len, plan_interval)
+            if decision_set:
+                break
+            root_retries += 1
+        else:
+            raise RuntimeError("no reconstructed GRPO root has an eligible decision agent")
+        agents, sampled_counts = _select_sampled_agents(
+            root, decision_set, sampled_limit, int(cfg.get("stall_threshold", 4)), sampling_cfg,
         )
-        decision_set = _decision_agents(root, tokenizer.config.max_len, plan_interval)
-        # Future-GRPO: siblings differ in one focal agent only. All other
-        # policies, commitments and future rollout randomness remain fixed.
-        agents = [random.choice(decision_set)]
         batch = _policy_inputs(root, agents, patch_radius, device)
         with torch.no_grad():
-            old_logits = _logits(old_policy, batch)
-            reference_logits, reference_summary = _logits_and_summaries(reference, batch)
-            old_dist = torch.distributions.Categorical(probs=_mixture_probs(old_logits, cfg))
-            code_groups = []
-            for _ in range(group_size):
-                code_groups.append(old_dist.sample())
-            # Keep the sibling as a joint sample for rollout/reward, but apply
-            # GRPO per sampled token (analogous to per-token language GRPO).
-            # A product over dozens of agents makes PPO ratios saturate.
-            old_logp = torch.stack([old_dist.log_prob(codes) for codes in code_groups])
-            rewards = []
+            old_hidden = root.recurrent_hidden
+            reference_hidden = _burn_in_hidden(reference, root_sample, patch_radius, device)
+            selected_rows = torch.as_tensor(agents, dtype=torch.long, device=device)
+            selected_old_hidden = None if old_hidden is None else old_hidden.index_select(0, selected_rows)
+            selected_reference_hidden = (
+                None if reference_hidden is None else reference_hidden.index_select(0, selected_rows)
+            )
+            old_logits = _logits(old_policy, batch, selected_old_hidden)
+            reference_logits, reference_summary = _logits_and_summaries(
+                reference, batch, selected_reference_hidden,
+            )
+            old_dist = torch.distributions.Categorical(logits=old_logits)
+            sampled_codes = old_dist.sample((group_size,))
+            old_logp = old_dist.log_prob(sampled_codes)
             agent_rewards = []
             raw = []
-            for codes in code_groups:
-                stats = _rollout(root.clone(), agents, codes, old_policy, tokenizer, patch_radius, horizon,
-                                 int(cfg.get("stall_threshold", 4)), plan_interval, device)
-                reward = _group_reward(stats, agents, reward_weights)
-                rewards.append(reward)
+            for codes in sampled_codes:
+                sibling = root.clone()
+                sibling.recurrent_hidden = None if old_hidden is None else old_hidden.clone()
+                stats = _rollout(
+                    sibling, agents, codes, old_policy, tokenizer, patch_radius, horizon,
+                    int(cfg.get("stall_threshold", 4)), plan_interval, device,
+                )
                 agent_rewards.append(_agent_rewards(stats, agents, reward_weights))
                 raw.append(stats)
-            rewards_t = torch.tensor(rewards, device=device)
             agent_rewards_t = torch.from_numpy(np.stack(agent_rewards)).to(device)
-            advantages = (agent_rewards_t - agent_rewards_t.mean(0, keepdim=True)) / agent_rewards_t.std(
-                0, unbiased=False, keepdim=True
-            ).clamp_min(1e-6)
-            # Online execution is deterministic top-1. Evaluate it as an
-            # explicit no-regression sibling for the auxiliary target, while
-            # keeping it out of PPO ratios because it was not sampled from q.
+            advantages = _standardize_agent_rewards(agent_rewards_t)
             greedy_codes = old_logits.argmax(-1)
+            greedy_sibling = root.clone()
+            greedy_sibling.recurrent_hidden = None if old_hidden is None else old_hidden.clone()
             greedy_stats = _rollout(
-                root.clone(), agents, greedy_codes, old_policy, tokenizer,
+                greedy_sibling, agents, greedy_codes, old_policy, tokenizer,
                 patch_radius, horizon, int(cfg.get("stall_threshold", 4)), plan_interval, device,
             )
-            greedy_reward = _group_reward(greedy_stats, agents, reward_weights)
             greedy_agent_rewards = torch.from_numpy(
                 _agent_rewards(greedy_stats, agents, reward_weights)
             ).to(device)
         for _ in range(int(cfg.get("update_epochs", 1))):
-            logits, policy_summary = _logits_and_summaries(policy, batch)
+            policy_hidden = _burn_in_hidden(policy, root_sample, patch_radius, device)
+            selected_policy_hidden = (
+                None if policy_hidden is None else policy_hidden.index_select(0, selected_rows)
+            )
+            logits, policy_summary = _logits_and_summaries(policy, batch, selected_policy_hidden)
             context_anchor = nn.functional.mse_loss(policy_summary, reference_summary)
-            distribution = torch.distributions.Categorical(probs=_mixture_probs(logits, cfg))
-            logp = torch.stack([distribution.log_prob(codes) for codes in code_groups])
+            distribution = torch.distributions.Categorical(logits=logits)
+            logp = distribution.log_prob(sampled_codes)
             ratio = (logp - old_logp).exp()
             surrogate = torch.minimum(
                 ratio * advantages,
@@ -656,38 +926,47 @@ def train_grpo(
             ref_log_probs = torch.log_softmax(reference_logits, -1)
             policy_log_probs = torch.log_softmax(logits, -1)
             kl = (policy_log_probs.exp() * (policy_log_probs - ref_log_probs)).sum(-1).mean()
-            # The best sibling is a counterfactual label for every agent in
-            # this decision set. This auxiliary term substantially improves
-            # sample efficiency when group rewards are close and normalized
-            # GRPO advantages alone are nearly zero.
-            sampled_codes = torch.stack(code_groups)
-            best_rows = agent_rewards_t.argmax(0)
-            columns = torch.arange(len(agents), device=device)
-            best_codes = sampled_codes[best_rows, columns]
-            sampled_agent_best = agent_rewards_t[best_rows, columns]
-            best_codes = torch.where(
-                greedy_agent_rewards >= sampled_agent_best, greedy_codes, best_codes
-            )
-            distill = nn.functional.cross_entropy(logits, best_codes)
             loss = (
                 -surrogate.mean() + beta * kl
-                + float(cfg.get("best_sibling_weight", 0.25)) * distill
                 + float(cfg.get("context_anchor_weight", 0.01)) * context_anchor
             )
             optimizer.zero_grad(set_to_none=True); loss.backward()
             nn.utils.clip_grad_norm_(policy.parameters(), float(cfg.get("max_grad_norm", 1.0)))
             optimizer.step()
+        selected = np.asarray(agents, dtype=np.int64)
+        completion = np.stack([x.per_agent_completion[selected] for x in raw])
+        progress = np.stack([x.per_agent_progress[selected] for x in raw])
+        safety = np.stack([x.per_agent_safety_intervention[selected] for x in raw])
+        stalls = np.stack([x.per_agent_stall[selected] for x in raw])
+        with torch.no_grad():
+            entropy = distribution.entropy().mean()
+            clip_fraction = ((ratio - 1.0).abs() > clip).float().mean()
+            reward_std_by_agent = agent_rewards_t.std(dim=0, unbiased=False)
+            effective_fraction = (reward_std_by_agent > 1e-6).float().mean()
+            win_rate = (agent_rewards_t > greedy_agent_rewards[None, :]).float().mean()
         row = {
-            "iteration": iteration, "loss": float(loss.detach()), "reward_mean": float(rewards_t.mean()),
-            "reward_std": float(rewards_t.std(unbiased=False)), "kl": float(kl.detach()),
-            "completion_mean": float(np.mean([x.completions for x in raw])),
-            "safety_intervention_mean": float(np.mean([x.safety_interventions for x in raw])),
-            "progress_mean": float(np.mean([x.progress for x in raw])),
-            "decision_agents": len(agents),
-            "best_sibling_loss": float(distill.detach()),
-            "greedy_reward": float(greedy_reward),
-            "sample_beats_greedy": bool(float(rewards_t.max()) > greedy_reward),
+            "iteration": iteration,
+            "learning_rate": float(cfg.get("learning_rate", 1e-5)),
+            "loss": float(loss.detach()),
+            "reward_mean": float(agent_rewards_t.mean()),
+            "reward_std": float(agent_rewards_t.std(unbiased=False)),
+            "completion_mean": float(completion.mean()),
+            "progress_mean": float(progress.mean()),
+            "stall_mean": float(stalls.mean()),
+            "safety_intervention_mean": float(safety.mean()),
+            "decision_agents": len(decision_set),
+            "sampled_agents": len(agents),
+            "sampled_decision_boundary": sampled_counts["decision_boundary"],
+            "sampled_stalled": sampled_counts["stalled"],
+            "sampled_random": sampled_counts["random"],
+            "sampled_vs_greedy_agent_win_rate": float(win_rate),
+            "effective_advantage_agent_fraction": float(effective_fraction),
+            "policy_entropy": float(entropy),
+            "clip_fraction": float(clip_fraction),
+            "kl": float(kl.detach()),
             "context_anchor": float(context_anchor.detach()),
+            "root_retries": root_retries,
+            "iteration_runtime": time.perf_counter() - iteration_start,
         }
         metrics.append(row)
         print(json.dumps(row))
@@ -695,10 +974,22 @@ def train_grpo(
         if save_every > 0 and iteration % save_every == 0:
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             torch.save(policy.checkpoint(), checkpoint.with_name(f"{checkpoint.stem}_iter{iteration:04d}.pt"))
+            torch.save({
+                "iteration": iteration,
+                "state_dict": policy.state_dict(),
+                "optimizer_state": optimizer.state_dict(),
+                "metrics": metrics,
+            }, training_checkpoint)
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     torch.save(policy.checkpoint(), checkpoint)
+    final_iteration = int(metrics[-1]["iteration"]) if metrics else 0
+    torch.save({
+        "iteration": final_iteration,
+        "state_dict": policy.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "metrics": metrics,
+    }, training_checkpoint)
     result = {"config": cfg, "iterations": metrics, "checkpoint": str(checkpoint)}
-    metrics_path = run_dir / "metrics" / "grpo.json"
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     metrics_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return checkpoint, result

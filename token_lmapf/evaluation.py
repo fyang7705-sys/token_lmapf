@@ -140,7 +140,11 @@ def _native_summary(rows: list[dict], requested_steps: int) -> dict:
             "pibt_failures": metric_mean("token_pibt_failures"),
             "pibt_runtime": metric_mean("token_pibt_runtime"),
             "episodes": len(group),
-            "backend": "pogema-benchmark-native",
+            "backend": (
+                "pogema-benchmark-official"
+                if any(row.get("backend") == "pogema-benchmark-official" for row in group)
+                else "pogema-benchmark-native"
+            ),
         }
     return summary
 
@@ -188,7 +192,14 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     # environments. ``after_reset`` resets episode-local state and counters,
     # while avoiding a costly checkpoint reload for every scenario.
     token_controller = make_token_controller()
-    controller_factories = [("RHCR", lambda: build_expert(config)[1]), (f"Token-{method}", lambda: token_controller)]
+    requested_baselines = evaluation.get("baselines", ["RHCR"])
+    if isinstance(requested_baselines, str):
+        requested_baselines = [value.strip() for value in requested_baselines.split(",")]
+    requested_baselines = {str(value) for value in requested_baselines}
+    controller_factories = []
+    if "RHCR" in requested_baselines:
+        controller_factories.append(("RHCR", lambda: build_expert(config)[1]))
+    controller_factories.append((f"Token-{method}", lambda: token_controller))
     rows: list[dict] = []
     animations: list[str] = []
     jobs = list(_native_jobs(config))
@@ -217,7 +228,10 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
                 with_animation=animation,
             )
             env = wrap_global_guidance(create_env_base(env_config))
-            metrics, execution = run_controller(env, factory(), steps)
+            controller = factory()
+            if hasattr(controller, "reset_states"):
+                controller.reset_states()
+            metrics, execution = run_controller(env, controller, steps)
             row = {
                 "controller": controller_name,
                 "experiment": experiment,
@@ -234,6 +248,35 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
                 env.save_animation(str(path), AnimationConfig(save_every_idx_episode=None))
                 animations.append(str(path.relative_to(run_dir)))
             progress.update(1)
+    if "Follower" in requested_baselines:
+        from .pogema_data import collection_experiments
+
+        follower_by_experiment = {}
+        for item in collection_experiments(config):
+            follower_path = benchmark_root / "raw_data_LMAPF" / item["path"].parent.name / "Follower.json"
+            if not follower_path.exists():
+                raise FileNotFoundError(f"official Follower baseline not found: {follower_path}")
+            official = json.loads(follower_path.read_text(encoding="utf-8"))
+            follower_by_experiment[item["name"]] = {
+                (int(row["env_grid_search"]["seed"]), int(row["env_grid_search"]["num_agents"])): row
+                for row in official
+            }
+        for experiment, _, scenario_index, scenario, num_agents in jobs:
+            key = (int(scenario.get("seed", config["seed"])), int(num_agents))
+            record = follower_by_experiment[experiment].get(key)
+            if record is None:
+                continue
+            rows.append({
+                "controller": "Follower",
+                "experiment": experiment,
+                "scenario_index": scenario_index,
+                "map_name": scenario["map_name"],
+                "map_type": experiment,
+                "num_agents": num_agents,
+                "metrics": record["metrics"],
+                "execution": {"steps": steps},
+                "backend": "pogema-benchmark-official",
+            })
     progress.close()
     metrics_dir = run_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)

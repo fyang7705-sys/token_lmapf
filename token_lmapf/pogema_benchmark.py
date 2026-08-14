@@ -172,7 +172,10 @@ def _mean_std_ci(values: list[float]) -> tuple[float, float, float]:
 
 
 def write_comparison(rows: list[dict], benchmark_root: Path, experiment: Path, baselines: list[str], output: Path) -> list[dict]:
-    selected = {(row["env_grid_search"]["num_agents"], row["env_grid_search"]["map_name"]) for row in rows}
+    selected = {
+        (row["env_grid_search"].get("seed"), row["env_grid_search"]["num_agents"])
+        for row in rows
+    }
     category = experiment.parent.name
     combined = list(rows)
     for baseline in baselines:
@@ -180,7 +183,10 @@ def write_comparison(rows: list[dict], benchmark_root: Path, experiment: Path, b
         if not path.exists():
             continue
         records = json.loads(path.read_text(encoding="utf-8"))
-        combined.extend(record for record in records if (record["env_grid_search"].get("num_agents"), record["env_grid_search"].get("map_name")) in selected)
+        combined.extend(
+            record for record in records
+            if (record["env_grid_search"].get("seed"), record["env_grid_search"].get("num_agents")) in selected
+        )
     grouped: dict[str, list[dict]] = {}
     for row in combined:
         grouped.setdefault(row["algorithm"], []).append(row)
@@ -282,7 +288,15 @@ def main(argv: list[str] | None = None) -> None:
                     device=args.device,
                 ))
                 metrics, _ = run_controller(env, controller, args.steps)
-                row = {"metrics": metrics, "env_grid_search": {"num_agents": num_agents, "map_name": scenario["map_name"]}, "algorithm": algorithm}
+                row = {
+                    "metrics": metrics,
+                    "env_grid_search": {
+                        "seed": int(scenario.get("seed", 0)),
+                        "num_agents": num_agents,
+                        "map_name": scenario["map_name"],
+                    },
+                    "algorithm": algorithm,
+                }
                 rows.append(row)
                 all_rows.append(row)
         (args.output / f"{algorithm}.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
