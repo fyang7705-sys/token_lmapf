@@ -339,6 +339,9 @@ def train_ctde(
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         metrics = list(state.get("metrics", []))
         start_iteration = int(state["iteration"]) + 1
+        actor_optimizer.param_groups[0]["lr"] = actor_lr * float(cfg.get("backbone_lr_scale", 0.1))
+        actor_optimizer.param_groups[1]["lr"] = actor_lr
+        critic_optimizer.param_groups[0]["lr"] = float(cfg.get("critic_learning_rate", 3e-4))
 
     clip = float(cfg.get("clip_epsilon", 0.2))
     entropy_weight = float(cfg.get("entropy_weight", 0.01))

@@ -16,6 +16,10 @@ experiments:
       num_agents: [32, 48, 64, 96, 128, 160, 192]
 
 data:
+  train_episodes: 20
+  val_episodes: 18
+  test_episodes: 18
+  episode_steps: 96
   patch_radius: 5
   map_types: [pogema]
 

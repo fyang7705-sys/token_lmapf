@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--grpo-learning-rate", type=float, default=None)
     parser.add_argument("--grpo-resume", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--ctde-iterations", type=int, default=None)
+    parser.add_argument("--ctde-actor-learning-rate", type=float, default=None)
     parser.add_argument("--ctde-resume", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
     config = load_config(args.config)
@@ -112,6 +113,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.ctde_iterations < 1:
             parser.error("--ctde-iterations must be positive")
         config["ctde"]["iterations"] = args.ctde_iterations
+    if args.ctde_actor_learning_rate is not None:
+        if args.ctde_actor_learning_rate <= 0:
+            parser.error("--ctde-actor-learning-rate must be positive")
+        config["ctde"]["actor_learning_rate"] = args.ctde_actor_learning_rate
     if args.ctde_resume is not None:
         config["ctde"]["resume"] = args.ctde_resume
     run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
