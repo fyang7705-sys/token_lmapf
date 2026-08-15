@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> None:
             checkpoint, result = train_ctde(
                 tokenizer, source, Path(config.get("data_dir", "data")), run_dir,
                 config["ctde"], int(config["data"]["patch_radius"]),
-                device, int(config["seed"]),
+                device, int(config["seed"]), full_config=config,
             )
             print(json.dumps({"ctde_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
         if command == "evaluate-offline":

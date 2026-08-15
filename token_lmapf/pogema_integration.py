@@ -32,8 +32,31 @@ if Extra is not None:
         plan_interval: int = 5
         inference_threads: int = 1
         device: str = "auto"
-        interrupt_threshold: float = 0.5
+        # Post-commit policy interruption is DISABLED by default. The SFT
+        # interrupt head is trained to predict "first action == WAIT", and
+        # PPO/CTDE training never optimizes it, so interrupting committed
+        # tokens online makes deployment diverge from the RL training
+        # semantics (tokens run until the safety executor intervenes).
+        # Set < 1.0 (e.g. 0.5) to re-enable the legacy behavior.
+        interrupt_threshold: float = 2.0
         interrupt_min_ticks: int = 1
+        # Experiment knob: cap committed token length (steps). 0 = never issue
+        # tokens (pure one-step PIBT fill), N = commit at most N steps of a
+        # token then fill until the next boundary. None keeps the policy's
+        # full committed length.
+        token_commit_cap: int | None = None
+        # Experiment knob: PIBT fill ranks moves by static field progress
+        # minus ``fill_congestion_weight`` times the destination's dynamic
+        # congestion (occupied 4-neighbors of the destination cell, current
+        # tick). 0.0 keeps the legacy static ranking. Mirrors Follower's
+        # dynamic cost: routes around dense cells without a re-planner.
+        fill_congestion_weight: float = 0.0
+        # Only a full policy token at least this long (committed actions)
+        # re-issues immediately off the shared boundary after finishing
+        # naturally; shorter natural finishes fall back to PIBT fill. 0 keeps
+        # the unconditional re-issue. Since the learned policy tokens average
+        # ~1.2 ticks, a threshold of 2+ is the interesting range.
+        natural_reissue_min_length: int = 0
 else:
     class TokenLMAPFConfig:  # pragma: no cover - documentation fallback
         pass
@@ -96,6 +119,9 @@ class TokenLMAPFInference:
         self.policy_batches = 0
         self.global_guidance_uses = 0
         self.global_distance_fields: dict[tuple[int, int], np.ndarray] = {}
+        self._global_grid: np.ndarray | None = None
+        self._goal_to_index: dict[tuple[int, int], int] = {}
+        self._guidance_stack: np.ndarray | None = None
         self.global_distance_field_cache_misses = 0
         self.global_guidance_precomputed = 0
         self.guidance_precompute_runtime = 0.0
@@ -111,6 +137,10 @@ class TokenLMAPFInference:
         self.last_policy_agents: list[int] = []
         self.recurrent_hidden: torch.Tensor | None = None
         self._dynamic_frame: dict | None = None
+        self._priority_order: list[int] = []
+        # Tokens re-issued off the shared plan boundary after a full
+        # (non-truncated) policy token finished naturally.
+        self.off_boundary_reissues = 0
 
     def after_reset(self) -> None:
         pass
@@ -173,6 +203,7 @@ class TokenLMAPFInference:
             if "global_obstacles" not in obs:
                 continue
             grid = np.asarray(obs["global_obstacles"], dtype=np.uint8)
+            self._global_grid = grid
             targets = {goal for stream in self.target_streams for goal in stream}
             if "global_target_xy" in obs:
                 targets.add(tuple(int(v) for v in obs["global_target_xy"]))
@@ -191,6 +222,12 @@ class TokenLMAPFInference:
             fields[goal] = field
             self.global_distance_field_cache_misses += 1
             self.global_guidance_precomputed += 1
+        # Whole-batch view used by _batch_distance_channel: one int32 stack of
+        # all per-goal fields plus a goal -> row map, rebuilt whenever a field
+        # is added (init and the rare on-demand fallback path).
+        goal_keys = sorted(fields)
+        self._goal_to_index = {goal: index for index, goal in enumerate(goal_keys)}
+        self._guidance_stack = np.stack([fields[goal] for goal in goal_keys]) if goal_keys else None
         self.guidance_precompute_runtime += time.perf_counter() - start
 
     def _synchronize(self, agent: int, obs: dict) -> tuple[tuple[int, int], tuple[int, int]]:
@@ -335,14 +372,94 @@ class TokenLMAPFInference:
         del observations
         return self._dynamic_candidates(agents)
 
+    def _batch_observation_arrays(
+        self, observations: list[dict],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Batch every agent's observation fields into one set of numpy arrays.
+
+        Semantically identical to per-agent ``_observation_arrays`` (FOV
+        obstacle patch with the in-view goal sentinel, ego-zeros dynamics
+        channel, per-goal cost-to-go deltas, normalized relative goal) but
+        built with a handful of whole-batch operations instead of one Python
+        loop per agent per tick.
+        """
+        radius = self.cfg.patch_radius
+        size = 2 * radius + 1
+        count = len(observations)
+        positions = np.asarray([state.position for state in self.states], dtype=np.int64).reshape(count, 2)
+        goals = np.asarray([state.goal for state in self.states], dtype=np.int64).reshape(count, 2)
+
+        patches = np.asarray([obs["obstacles"] for obs in observations], dtype=np.float32)
+        local_goal = goals - positions + radius
+        visible = (
+            (local_goal[:, 0] >= 0) & (local_goal[:, 0] < size)
+            & (local_goal[:, 1] >= 0) & (local_goal[:, 1] < size)
+        )
+        rows = np.flatnonzero(visible)
+        patches[rows, local_goal[rows, 0], local_goal[rows, 1]] = -1.0
+
+        dynamics = np.asarray([obs["agents"] for obs in observations], dtype=np.float32)
+        dynamics[:, radius, radius] = 0.0
+
+        distances = self._batch_distance_channel(positions, goals, radius, size)
+
+        relative = goals - positions
+        goal_np = np.clip(relative.astype(np.float32) / size, -2, 2)
+        return patches, dynamics, distances, goal_np
+
+    def _batch_distance_channel(
+        self, positions: np.ndarray, goals: np.ndarray, radius: int, size: int,
+    ) -> np.ndarray:
+        """Project the precomputed per-goal global fields into all FOVs at once."""
+        if self._guidance_stack is None or self._global_grid is None:
+            # Environments without the global guidance wrapper never produce
+            # guidance; the legacy per-agent path returns zeros for them too.
+            return np.zeros((len(positions), size, size), dtype=np.float32)
+        fields = self.global_distance_fields
+        missing = {tuple(goal) for goal in goals} - set(fields)
+        if missing:
+            self._precompute_guidance(self._global_grid, missing)
+            fields = self.global_distance_fields
+        index = self._goal_to_index
+        goal_idx = np.fromiter(
+            (index[tuple(goal)] for goal in goals), dtype=np.int64, count=len(goals),
+        )
+        stack = self._guidance_stack
+        assert stack is not None
+        limit = np.iinfo(np.int32).max
+        offsets = np.arange(-radius, radius + 1, dtype=np.int64)
+        yy = positions[:, 0][:, None, None] + offsets[None, :, None]  # (N, H, 1)
+        xx = positions[:, 1][:, None, None] + offsets[None, None, :]  # (N, 1, W)
+        height, width = stack.shape[1], stack.shape[2]
+        in_patch = (yy >= 0) & (yy < height) & (xx >= 0) & (xx < width)
+        windows = stack[
+            goal_idx[:, None, None],
+            np.clip(yy, 0, height - 1),
+            np.clip(xx, 0, width - 1),
+        ]
+        windows = np.where(in_patch, windows, limit)
+        current = stack[goal_idx, positions[:, 0], positions[:, 1]]
+        guidance = np.ones((len(positions), size, size), dtype=np.float32)
+        cells = (windows < limit) & (current < limit)[:, None, None]
+        if np.any(cells):
+            clip = 20
+            guidance[cells] = np.clip(
+                windows[cells].astype(np.int64) - np.broadcast_to(
+                    current[:, None, None], windows.shape,
+                )[cells].astype(np.int64),
+                -clip, clip,
+            ).astype(np.float32) / float(clip)
+        self.global_guidance_uses += len(positions)
+        return guidance
+
     @torch.inference_mode()
     def _advance_dynamic_context(self, observations: list[dict]) -> None:
         """Advance every agent's GRU once per environment tick in one batch."""
-        prepared = [self._observation_arrays(obs, agent) for agent, obs in enumerate(observations)]
-        patches = torch.from_numpy(np.stack([item[0] for item in prepared])[:, None]).to(self.device)
-        dynamics = torch.from_numpy(np.stack([item[1] for item in prepared])[:, None]).to(self.device)
-        distances = torch.from_numpy(np.stack([item[2] for item in prepared])[:, None]).to(self.device)
-        goals = torch.from_numpy(np.stack([item[3] for item in prepared])).to(self.device)
+        patches, dynamics, distances, goals = self._batch_observation_arrays(observations)
+        patches = torch.from_numpy(patches[:, None]).to(self.device)
+        dynamics = torch.from_numpy(dynamics[:, None]).to(self.device)
+        distances = torch.from_numpy(distances[:, None]).to(self.device)
+        goals = torch.from_numpy(goals).to(self.device)
         start = time.perf_counter()
         logits, state, interrupt = self.policy(
             patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
@@ -380,7 +497,7 @@ class TokenLMAPFInference:
         return self.clock - self.states[agent].task_start_time, -agent
 
     def _is_plan_boundary(self) -> bool:
-        return self.clock % max(1, int(getattr(self.cfg, "plan_interval", 5))) == 0
+        return self.clock % max(1, self.cfg.plan_interval) == 0
 
     def _record_conflicts(self, conflicts: list[Conflict]) -> None:
         self.reservation_rejections += int(bool(conflicts))
@@ -392,19 +509,59 @@ class TokenLMAPFInference:
             action for action in preferred if action in ACTION_TO_DELTA and action != WAIT
         ))
         moves = [action for action in ACTION_TO_DELTA if action != WAIT and action not in ordered]
-        moves.sort(key=lambda action: (-self._field_progress(agent, [action]), action))
+        weight = float(self.cfg.fill_congestion_weight)
+        if weight > 0.0:
+            moves.sort(key=lambda action: (
+                -(self._field_progress(agent, [action]) - weight * self._congestion(agent, action)), action))
+        else:
+            moves.sort(key=lambda action: (-self._field_progress(agent, [action]), action))
         return ordered + moves + [WAIT]
+
+    def _congestion(self, agent: int, action: int) -> float:
+        """Dynamic congestion at the destination cell: double weight for the
+        cell itself being occupied (Follower's num_occupations semantics —
+        its A* adds the destination's occupancy count to the edge cost) plus
+        one per occupied 4-neighbor, excluding the agent's own cell."""
+        end = apply_action(self.states[agent].position, action)
+        occ = getattr(self, "_occupancy", {})
+        score = 2.0 * float(occ.get(end, 0))
+        x, y = end
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            if occ.get((x + dx, y + dy), 0):
+                score += 1.0
+        if occ.get(self.states[agent].position, 0):
+            score -= 1.0
+        return score
 
     def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
         source = "wait" if action == WAIT else "pibt"
         candidate = CandidateToken(
             self.policy.config.codebook_size, (action,), source
         )
-        path = self._absolute_path(observations[agent], self.states[agent].position, candidate.actions)
-        if path is None:
+        # Inline the single-step case of _safe_prefix_path: PIBT candidates are
+        # always one action, so skip the general path machinery in the hot loop.
+        start = self.states[agent].position
+        destination = apply_action(start, action)
+        grid = observations[agent].get("global_obstacles")
+        if grid is None:
+            local_grid = np.asarray(observations[agent]["obstacles"])
+            radius = self.cfg.patch_radius
+            x = destination[0] - start[0] + radius
+            y = destination[1] - start[1] + radius
+            legal = (
+                0 <= x < local_grid.shape[0] and 0 <= y < local_grid.shape[1]
+                and int(local_grid[x, y]) == 0
+            )
+        else:
+            legal = (
+                0 <= destination[0] < grid.shape[0]
+                and 0 <= destination[1] < grid.shape[1]
+                and int(grid[destination]) == 0
+            )
+        if not legal:
             self.static_rejections += 1
             return None
-        return self._active_from_candidate(agent, candidate, path)
+        return self._active_from_candidate(agent, candidate, [start, destination])
 
     def _run_local_pibt(
         self,
@@ -524,10 +681,20 @@ class TokenLMAPFInference:
         """Persistent top-1 tokens with single-tick reservation and PIBT safety."""
         self.reservations = ReservationTable()
         self.last_policy_agents = []
+        # Per-tick dynamic occupancy for the congestion-aware fill ranking.
+        self._occupancy = {}
+        for state in self.states:
+            key = (int(state.position[0]), int(state.position[1]))
+            self._occupancy[key] = self._occupancy.get(key, 0) + 1
         issue_boundary = self._is_plan_boundary()
         fallback: set[int] = set()
         idle: list[int] = []
         recurrent_resets: list[int] = []
+        # Agents whose token finished naturally (full, non-truncated policy
+        # token executed to its end). They re-issue a token immediately
+        # instead of falling back to PIBT fill.
+        natural_finishes: set[int] = set()
+        order_dirty = False
         for agent, obs in enumerate(observations):
             state = self.states[agent]
             actual_position, observed_goal = self._synchronize(agent, obs)
@@ -540,6 +707,7 @@ class TokenLMAPFInference:
                 self.goal_changes += int(new_task)
                 if new_task:
                     state.goal, state.task_start_time = observed_goal, self.clock
+                    order_dirty = True
                     recurrent_resets.append(agent)
                 self._finalize_active_token(agent, status="interrupted")
                 fallback.add(agent)
@@ -548,8 +716,17 @@ class TokenLMAPFInference:
             state.goal = observed_goal
             active = state.active
             if active is not None and active.finished:
+                # Only a full, non-truncated policy token earns an immediate
+                # re-issue; a truncated (prefix) token ends in PIBT fill, as
+                # its execution already failed the safety check once. An
+                # optional minimum committed length guards against the short
+                # learned tokens degenerating into per-tick re-decisions.
+                min_natural = max(1, self.cfg.natural_reissue_min_length)
+                natural = active.source == "policy" and len(active.actions) >= min_natural
                 self._finalize_active_token(agent, status="completed")
                 active = None
+                if natural:
+                    natural_finishes.add(agent)
             if active is None:
                 idle.append(agent)
             else:
@@ -560,21 +737,38 @@ class TokenLMAPFInference:
                     self.async_fallbacks += 1
                     fallback.add(agent)
 
+        # Priority order (clock - task_start_time, -agent) is invariant across
+        # ticks unless a task_start_time changes, so cache the full ordering
+        # and recompute only on goal changes or agent-count changes.
+        if order_dirty or len(self._priority_order) != len(self.states):
+            self._priority_order = sorted(range(len(self.states)), key=self._priority, reverse=True)
+
         self._reset_recurrent_agents(recurrent_resets)
 
         self._advance_dynamic_context(observations)
         assert self._dynamic_frame is not None
         for agent, state in enumerate(self.states):
-            if state.active is not None and state.active.cursor >= int(getattr(self.cfg, "interrupt_min_ticks", 1)) and float(
+            if state.active is not None and state.active.cursor >= self.cfg.interrupt_min_ticks and float(
                 torch.sigmoid(self._dynamic_frame["interrupt"][agent])
-            ) > float(getattr(self.cfg, "interrupt_threshold", 0.5)):
+            ) > self.cfg.interrupt_threshold:
                 self._finalize_active_token(agent, status="interrupted")
                 self.interruptions += 1
                 fallback.add(agent)
                 if agent not in idle:
                     idle.append(agent)
 
-        plan_roots = [] if not issue_boundary else [agent for agent in idle if agent not in fallback]
+        cap = self.cfg.token_commit_cap
+        # Tokens are normally issued on the shared plan boundary; additionally,
+        # an agent whose full policy token finished naturally re-issues one
+        # immediately instead of falling back to PIBT fill (truncated tokens
+        # and interruptions still fall back, since those executions already
+        # failed their safety check once).
+        plan_roots = (
+            []
+            if cap == 0
+            else [agent for agent in idle if agent not in fallback
+                  and (issue_boundary or agent in natural_finishes)]
+        )
         if plan_roots:
             candidates = self._candidates_batch(observations, sorted(plan_roots))
             self.decisions += len(plan_roots)
@@ -594,6 +788,10 @@ class TokenLMAPFInference:
                     fallback.add(agent)
                     self.async_fallbacks += 1
                     continue
+                if cap is not None:
+                    # Experiment: commit at most ``cap`` steps, then one-step
+                    # PIBT fills carry the agent until the next boundary.
+                    safe_actions = safe_actions[:cap]
                 truncated = len(safe_actions) < len(candidate.actions)
                 committed = CandidateToken(
                     candidate.code,
@@ -609,16 +807,19 @@ class TokenLMAPFInference:
                 else:
                     self.policy_token_commits += 1
                     self.policy_token_lengths.append(len(safe_actions))
+                if not issue_boundary:
+                    self.off_boundary_reissues += 1
 
-        # A token may finish before the next shared issue boundary (for
-        # example, after committing a one-step safe prefix). Keep such agents
-        # moving with one-step PIBT instead of pinning them in place. They
-        # return to policy control at the next boundary.
+        # Agents whose token ended by truncation (a safe-prefix commit, an
+        # interruption, or a rejected plan) have no active token and are kept
+        # moving by one-step PIBT fill. Full policy tokens that finished
+        # naturally were re-issued above and already hold an active token, so
+        # they do not reach this fallback.
         fallback.update(
             agent for agent, state in enumerate(self.states)
             if state.active is None
         )
-        for agent in sorted(range(len(self.states)), key=self._priority, reverse=True):
+        for agent in self._priority_order:
             if agent in fallback:
                 continue
             state = self.states[agent]
@@ -636,7 +837,7 @@ class TokenLMAPFInference:
                 fallback.add(agent)
 
         transaction = PlanningTransaction(self.reservations)
-        for agent in sorted(fallback, key=self._priority, reverse=True):
+        for agent in (candidate for candidate in self._priority_order if candidate in fallback):
             # A higher-priority root may already have assigned this agent
             # while resolving its inherited-priority component.
             if transaction.plans.get(agent) is not None:
@@ -717,7 +918,7 @@ class TokenLMAPFInference:
             "token_async_fallbacks": float(self.async_fallbacks),
             "token_transaction_commits": float(self.transaction_commits),
             "token_mean_local_recovery_size": float(np.mean(self.local_recovery_sizes)) if self.local_recovery_sizes else 0.0,
-            "plan_interval": float(getattr(self.cfg, "plan_interval", 5)),
+            "plan_interval": float(self.cfg.plan_interval),
             "plan_interval_pibt_steps": float(self.interval_pibt_steps),
             "token_inference_batches": float(len(self.inference_batch_sizes)),
             "token_mean_inference_batch_size": float(np.mean(self.inference_batch_sizes)) if self.inference_batch_sizes else 0.0,

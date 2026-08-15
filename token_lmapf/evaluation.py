@@ -77,12 +77,46 @@ def _write_online_views(rows: list[dict], run_dir: Path) -> None:
     }
     run_views(_online_view_rows(rows), views, eval_dir=run_dir / "figures")
 
-def _native_jobs(config: dict):
-    """Yield held-out benchmark scenarios using the same split rule as collection."""
+def _held_out_splits(data_cfg: dict) -> dict[str, tuple[int, int]]:
+    """Scenario offsets of the train/val/test episode windows.
+
+    Collection writes episodes in split order, so the held-out windows are
+    contiguous and disjoint: train ``[0, T)``, val ``[T, T+V)``, test
+    ``[T+V, T+V+E)``. The final evaluation reads the test window; validation
+    runs during CTDE training read the val window and never touch test
+    scenarios, so checkpoint selection cannot leak into the final evaluation.
+    """
+    train = int(data_cfg.get("train_episodes", 20))
+    val = int(data_cfg.get("val_episodes", 18))
+    test = int(data_cfg.get("test_episodes", 18))
+    if min(train, val, test) < 0:
+        raise ValueError("data episode split counts must be non-negative")
+    return {"train": (0, train), "val": (train, val), "test": (train + val, test)}
+
+
+def _native_jobs(
+    config: dict,
+    *,
+    start_offset: int | None = None,
+    count: int | None = None,
+    agent_counts: list[int] | None = None,
+):
+    """Yield held-out benchmark scenarios using the same split rule as collection.
+
+    ``start_offset``/``count``/``agent_counts`` default to the final test
+    window; override them to build the lighter fixed validation set used
+    during training (see token_lmapf.ctde._validation_jobs).
+    """
     from .pogema_data import collection_experiments
 
-    count = int(config["evaluation"]["episodes"])
-    start_offset = int(config["data"]["train_episodes"]) + int(config["data"]["val_episodes"])
+    test_start, _ = _held_out_splits(config["data"])["test"]
+    start_offset = test_start if start_offset is None else int(start_offset)
+    count = int(config["evaluation"]["episodes"]) if count is None else int(count)
+    agent_grid = (
+        [int(value) for value in agent_counts]
+        if agent_counts is not None
+        else None
+    )
     for experiment in collection_experiments(config):
         raw = yaml.safe_load(experiment["path"].read_text(encoding="utf-8"))
         maps = yaml.safe_load((experiment["path"].parent / "maps.yaml").read_text(encoding="utf-8"))
@@ -95,7 +129,7 @@ def _native_jobs(config: dict):
             raise ValueError(
                 f"not enough held-out scenarios for {experiment['name']}: requested {count}, found {len(selected)}"
             )
-        for num_agents in experiment["num_agents"]:
+        for num_agents in agent_grid or experiment["num_agents"]:
             for relative_index, scenario in enumerate(selected):
                 yield experiment["name"], maps, first + relative_index, scenario, int(num_agents)
 
@@ -189,8 +223,16 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             plan_interval=int(evaluation.get("plan_interval", 5)),
             inference_threads=int(evaluation.get("inference_threads", 1)),
             device=str(evaluation.get("inference_device", device)),
-            interrupt_threshold=float(evaluation.get("interrupt_threshold", 0.5)),
+            # Post-commit policy interruption is DISABLED by default, matching
+            # TokenLMAPFConfig: the SFT interrupt head was never optimized by
+            # PPO/CTDE, and interrupting committed tokens with it measurably
+            # hurt throughput (+18.4% at a192 with it off). Set < 1.0 (e.g.
+            # 0.5) to re-enable the legacy behavior.
+            interrupt_threshold=float(evaluation.get("interrupt_threshold", 2.0)),
             interrupt_min_ticks=int(evaluation.get("interrupt_min_ticks", 1)),
+            token_commit_cap=evaluation.get("token_commit_cap"),
+            fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
+            natural_reissue_min_length=int(evaluation.get("natural_reissue_min_length", 0)),
         ))
 
     # The policy weights are immutable; reuse the loaded controller across

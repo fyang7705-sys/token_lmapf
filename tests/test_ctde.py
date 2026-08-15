@@ -1,13 +1,21 @@
+from pathlib import Path
+
 import numpy as np
+import pytest
 import torch
+import yaml
 
 from token_lmapf.ctde import (
     CentralizedIndividualCritic,
     DecisionTransition,
+    _checkpoint_decision,
     _individual_tick_rewards,
+    _logits_difference,
     _sample_stratified_roots,
+    _validation_jobs,
     _variable_duration_gae,
 )
+from token_lmapf.evaluation import _held_out_splits, _native_jobs
 from token_lmapf.grpo import RolloutStats
 
 
@@ -85,3 +93,60 @@ def test_stratified_root_sampling_covers_each_density():
     selected = _sample_stratified_roots(roots, [32, 48, 64], 4)
     counts = [len(root.world.positions) for root in selected]
     assert {32, 48, 64}.issubset(counts)
+
+
+def test_held_out_splits_are_disjoint_and_contiguous():
+    splits = _held_out_splits({"train_episodes": 20, "val_episodes": 18, "test_episodes": 18})
+    assert splits == {"train": (0, 20), "val": (20, 18), "test": (38, 18)}
+    train_start, train_count = splits["train"]
+    val_start, val_count = splits["val"]
+    test_start, test_count = splits["test"]
+    assert val_start == train_start + train_count
+    assert test_start == val_start + val_count
+    with pytest.raises(ValueError):
+        _held_out_splits({"train_episodes": -1})
+
+
+def test_logits_difference_counts_disagreement_and_kl():
+    torch.manual_seed(11)
+    logits = torch.randn(6, 5)
+    assert _logits_difference(logits, logits.clone()) == (0, 0.0)
+    flipped = logits.clone()
+    flipped[0] = -flipped[0]
+    disagreements, kl = _logits_difference(logits, flipped)
+    assert 1 <= disagreements <= 6
+    assert kl >= 0.0
+    with pytest.raises(ValueError):
+        _logits_difference(torch.randn(2, 3), torch.randn(2, 4))
+
+
+def test_checkpoint_decision_patience_logic():
+    assert _checkpoint_decision(1.0, 1.5, 0, 4) == (True, 0, False)
+    # A tie does not count as an improvement.
+    assert _checkpoint_decision(1.5, 1.5, 0, 4) == (False, 1, False)
+    assert _checkpoint_decision(1.5, 1.4, 3, 4) == (False, 4, True)
+    # Improvement resets patience even late in training.
+    assert _checkpoint_decision(1.5, 1.9, 3, 4) == (True, 0, False)
+    with pytest.raises(ValueError):
+        _checkpoint_decision(0.0, 1.0, 0, 0)
+
+
+def test_validation_jobs_use_val_split_and_never_test_scenarios(monkeypatch):
+    repo_root = Path(__file__).resolve().parent.parent
+    config_path = repo_root / "configs" / "dynamic_dual_ctde_ablate_comp16.yaml"
+    experiment = repo_root / "pogema-benchmark" / "algorithms" / "experiments" / "03-warehouse" / "03-warehouse-lmapf.yaml"
+    if not (config_path.exists() and experiment.exists()):
+        pytest.skip("benchmark experiment files not checked out")
+    monkeypatch.chdir(repo_root)
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    val_jobs = _validation_jobs(config)
+    val_indices = [job[2] for job in val_jobs]
+    # Val window is [train_episodes, train_episodes + val_episodes) = [20, 24),
+    # repeated once per configured agent count.
+    assert sorted(set(val_indices)) == [20, 21, 22, 23]
+    assert {job[4] for job in val_jobs} == {32, 64, 128, 192}
+    assert len(val_jobs) == 16
+    test_jobs = list(_native_jobs(config))
+    test_indices = {job[2] for job in test_jobs}
+    # Checkpoint selection on the val window can never touch final test scenarios.
+    assert set(val_indices).isdisjoint(test_indices)
