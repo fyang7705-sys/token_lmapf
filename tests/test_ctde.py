@@ -60,7 +60,9 @@ def test_variable_duration_gae_uses_only_same_agent_sequence():
     second = [_transition(100.0, -500.0, 3)]
     _variable_duration_gae([first, second], np.array([5.0, 7.0]), gamma=0.9, gae_lambda=0.8)
     last_delta = 4.0 + 0.9 * 5.0 - 3.0
-    expected = 2.0 + 0.9**2 * 3.0 - 1.0 + 0.9**2 * 0.8 * last_delta
+    # Time-consistent semi-Markov trace: (gamma*lambda)^d over the option
+    # span, not gamma^d * lambda (phase-1 spec).
+    expected = 2.0 + 0.9**2 * 3.0 - 1.0 + (0.9 * 0.8) ** 2 * last_delta
     assert np.isclose(first[-1].advantage, last_delta)
     assert np.isclose(first[0].advantage, expected)
     before = [item.advantage for item in first]

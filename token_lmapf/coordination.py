@@ -14,6 +14,14 @@ class CandidateToken:
     code: int
     actions: tuple[int, ...]
     source: TokenSource = "policy"
+    # Phase-2 oracle (2A): fixed option duration in ticks. When set, the
+    # token executes exactly this many decoded atoms and then finalizes
+    # without consulting the stop head (oracle duration replaces the learned
+    # stop decision).
+    oracle_remaining: int | None = None
+    # Online-dual mode: the decoder's termination head fired on the first
+    # decoded atom, so the token ends right after it (no stepwise append).
+    terminate_after: bool = False
 
 
 @dataclass
@@ -24,6 +32,10 @@ class ActiveToken:
     source: TokenSource
     progress: float
     cursor: int = 0
+    # Online-dual mode: the decoder termination head fired on the last
+    # decoded atom — once this atom executes, the token ends and the agent
+    # re-decides (no stop-head check, no further stepwise appends).
+    terminate_after: bool = False
 
     @property
     def finished(self) -> bool:
@@ -41,6 +53,10 @@ class AgentExecutionState:
     goal: XY
     task_start_time: int
     active: ActiveToken | None = None
+    # Phase-2 oracle (2A): ticks remaining of a fixed-duration oracle token.
+    # None = normal stop-head semantics. Decremented per decoded atom; on 0
+    # the token finalizes as completed without consulting the stop head.
+    oracle_remaining: int | None = None
 
 
 @dataclass(frozen=True)

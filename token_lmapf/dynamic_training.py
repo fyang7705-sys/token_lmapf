@@ -30,6 +30,10 @@ def _loader(dataset, cfg: dict, device: torch.device, shuffle: bool) -> DataLoad
     )
 
 
+def _progress(iterable, cfg: dict, desc: str):
+    return tqdm(iterable, desc=desc, leave=False) if bool(cfg.get("progress", True)) else iterable
+
+
 def _to(batch: dict, device: torch.device, *names: str):
     return [batch[name].to(device, non_blocking=device.type == "cuda") for name in names]
 
@@ -57,9 +61,8 @@ class RecurrentContextDataset(torch.utils.data.Dataset):
         key = (episode, target)
         if key not in self._fields:
             self._fields[key] = distance_field(grid, target)
-        frames = []
-        for source_time in range(now - self.burn_in - self.recurrence + 1, now + 1):
-            tick = max(0, source_time)
+
+        def build_frame(tick: int) -> torch.Tensor:
             ego_trace = trajectories[focal]
             position = tuple(int(v) for v in ego_trace[min(tick, len(ego_trace) - 1)])
             patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
@@ -72,9 +75,24 @@ class RecurrentContextDataset(torch.utils.data.Dataset):
                 if 0 <= x < rows and 0 <= y < cols:
                     dynamic[x, y] = 1.0
             guidance = distance_patch_from_field(self._fields[key], position, radius)
-            frames.append(torch.from_numpy(np.stack((patch, dynamic, guidance)).astype(np.float32)))
+            return torch.from_numpy(np.stack((patch, dynamic, guidance)).astype(np.float32))
+
+        decision_frames = self.segments.decision_frames()
+        frames = []
+        stop_labels = []
+        for source_time in range(now - self.burn_in - self.recurrence + 1, now + 1):
+            tick = max(0, source_time)
+            frames.append(build_frame(tick))
+            # The stop label is the decision-frame flag: 1 iff the focal agent
+            # starts a segment at this tick. Every tick carries a label (the
+            # pre-segment ticks belong to the previous segment -> 0).
+            stop_labels.append(float((episode, focal, tick) in decision_frames))
         item["context_sequence"] = torch.stack(frames)
+        item["stop_labels"] = torch.tensor(stop_labels, dtype=torch.float32)
         item["burn_in"] = torch.tensor(self.burn_in, dtype=torch.long)
+        # Stepwise decode frames: the per-tick observed frames now..now+max_len-1
+        # (one per decode step, real expert observations like the online path).
+        item["decode_frames"] = torch.stack([build_frame(now + step) for step in range(self.segments.max_len)])
         return item
 
 
@@ -87,7 +105,7 @@ def _tokenizer_config(data_cfg: dict, cfg: dict) -> DynamicTokenizerConfig:
         hidden_dim=int(cfg.get("hidden_dim", 256)), max_len=int(data_cfg["max_segment_len"]),
         commitment_beta=float(cfg.get("commitment_beta", .25)),
         reconstruction_weight=float(cfg.get("reconstruction_weight", 1.0)),
-        length_weight=float(cfg.get("length_weight", .5)), diversity_weight=float(cfg.get("diversity_weight", .1)),
+        diversity_weight=float(cfg.get("diversity_weight", .1)),
         token_margin_weight=float(cfg.get("token_margin_weight", .5)), token_margin=float(cfg.get("token_margin", .25)),
         cycle_weight=float(cfg.get("cycle_weight", .25)), geometry_weight=float(cfg.get("geometry_weight", .25)),
         coordination_weight=float(cfg.get("coordination_weight", .25)), decoder_heads=int(cfg.get("decoder_heads", 4)),
@@ -104,8 +122,12 @@ def _tokenizer_step(model: DynamicDualVQVAE, batch: dict, device: torch.device):
     sequence = batch.get("context_sequence")
     if sequence is not None:
         sequence = sequence.to(device, non_blocking=device.type == "cuda")
+    decode_frames = batch.get("decode_frames")
+    if decode_frames is not None:
+        decode_frames = decode_frames.to(device, non_blocking=device.type == "cuda")
     return model(
-        patch, distance, actions, lengths, semantics, dynamic=dynamic, goal_delta=goal,
+        patch, distance, actions, lengths, semantics, dynamic=dynamic,
+        decode_frames=decode_frames, goal_delta=goal,
         context_sequence=sequence, burn_in=int(batch.get("burn_in", torch.tensor([0]))[0]),
     )
 
@@ -114,7 +136,7 @@ def _tokenizer_step(model: DynamicDualVQVAE, batch: dict, device: torch.device):
 def dynamic_tokenizer_metrics(model: DynamicDualVQVAE, loader: DataLoader, device: torch.device) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
-    samples = tokens = correct = exact = length_correct = geometry_cycle_correct = coordination_cycle_correct = 0
+    samples = tokens = correct = exact = geometry_cycle_correct = coordination_cycle_correct = 0
     geometry_swap_changed = coordination_swap_changed = 0
     geometry_codes: list[torch.Tensor] = []
     coordination_codes: list[torch.Tensor] = []
@@ -128,7 +150,6 @@ def dynamic_tokenizer_metrics(model: DynamicDualVQVAE, loader: DataLoader, devic
         correct += int(((predicted == targets) & mask).sum())
         tokens += int(mask.sum())
         exact += int((((predicted == targets) | ~mask).all(1)).sum())
-        length_correct += int((output["length_logits"].argmax(-1) == output["length_targets"]).sum())
         geometry_cycle_correct += int((output["geometry_cycle_logits"].argmax(-1) == output["geometry_codes"]).sum())
         coordination_cycle_correct += int((output["coordination_cycle_logits"].argmax(-1) == output["coordination_codes"]).sum())
         geometry_swap_changed += int((output["geometry_swap_logits"].argmax(-1) != predicted).any(1).sum())
@@ -145,7 +166,11 @@ def dynamic_tokenizer_metrics(model: DynamicDualVQVAE, loader: DataLoader, devic
     result = {"loss": sums["loss"] / max(samples, 1), "true_vs_swap_gap": sums["true_vs_swap_gap"] / max(samples, 1)}
     result.update({
         "token_accuracy": correct / max(tokens, 1), "exact_reconstruction": exact / max(samples, 1),
-        "length_accuracy": length_correct / max(samples, 1),
+        # codebook_usage: unique codes / codebook size per validation pass. If
+        # either ratio stays below 0.6, raise reconstruction/token_margin
+        # weights and retrain (codebook collapse guard).
+        "codebook_usage": (geo.unique().numel() / model.config.geometry_codebook_size
+                           + coord.unique().numel() / model.config.coordination_codebook_size) / 2,
         "geometry_active_ratio": geo.unique().numel() / model.config.geometry_codebook_size,
         "coordination_active_ratio": coord.unique().numel() / model.config.coordination_codebook_size,
         "geometry_perplexity": perplexity(geo, model.config.geometry_codebook_size),
@@ -160,7 +185,7 @@ def dynamic_tokenizer_metrics(model: DynamicDualVQVAE, loader: DataLoader, devic
 
 def train_dynamic_tokenizer(
     data_dir: Path, run_dir: Path, method: str, data_cfg: dict, cfg: dict,
-    device: torch.device, seed: int,
+    device: torch.device, seed: int, init_from: Path | None = None,
 ):
     seed_everything(seed)
     raw_datasets = {
@@ -168,11 +193,20 @@ def train_dynamic_tokenizer(
         for split in ("train", "val", "test")
     }
     datasets = {
-        split: RecurrentContextDataset(data, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)))
+        split: RecurrentContextDataset(
+            data, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)),
+        )
         for split, data in raw_datasets.items()
     }
     loaders = {split: _loader(data, cfg, device, split == "train") for split, data in datasets.items()}
     model = DynamicDualVQVAE(_tokenizer_config(data_cfg, cfg)).to(device)
+    if init_from is not None:
+        # Warm start from a previous checkpoint: the architecture is
+        # identical, only the decode-conditioning input distribution changes.
+        checkpoint = torch.load(str(init_from), map_location=device, weights_only=False)
+        missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
+        if missing or unexpected:
+            raise ValueError(f"warm-start checkpoint mismatch: missing={missing}, unexpected={unexpected}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("learning_rate", 3e-4)))
     best, best_state, history = math.inf, None, []
     for epoch in range(1, int(cfg.get("epochs", 20)) + 1):
@@ -209,7 +243,9 @@ def evaluate_dynamic_tokenizer_checkpoint(
     from .dynamic_models import load_dynamic_tokenizer
     model = load_dynamic_tokenizer(str(checkpoint_path), device)
     segments = SegmentDataset(data_dir / f"segments_{method}_test.jsonl", int(data_cfg["max_segment_len"]))
-    dataset = RecurrentContextDataset(segments, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)))
+    dataset = RecurrentContextDataset(
+            segments, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)),
+        )
     metrics = dynamic_tokenizer_metrics(model, _loader(dataset, cfg, device, False), device)
     path = run_dir / "metrics" / f"tokenizer_{method}_recheck.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,10 +263,15 @@ class DynamicPolicyDataset(torch.utils.data.Dataset):
 
 
 @torch.no_grad()
-def _labels(tokenizer: DynamicDualVQVAE, segments: SegmentDataset, cfg: dict, device: torch.device):
+def _labels(
+    tokenizer: DynamicDualVQVAE, segments: SegmentDataset, cfg: dict,
+    device: torch.device, desc: str = "labels",
+):
     output = []
-    recurrent = RecurrentContextDataset(segments, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)))
-    for batch in _loader(recurrent, cfg, device, False):
+    recurrent = RecurrentContextDataset(
+            segments, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)),
+        )
+    for batch in _progress(_loader(recurrent, cfg, device, False), cfg, desc):
         patch, dynamic, distance, actions, lengths = _to(batch, device, "patch", "dynamic", "distance", "actions", "length")
         encoded = tokenizer.encode(
             patch, distance, actions, lengths, dynamic,
@@ -249,18 +290,18 @@ def dynamic_policy_metrics(
     totals = {name: 0.0 for name in (
         "loss", "joint_top1", "joint_top5", "geometry_top1",
         "coordination_given_geometry_top1", "first_action_accuracy",
-        "action_accuracy", "length_accuracy", "exact_action_sequence", "endpoint_accuracy",
+        "action_accuracy", "exact_action_sequence", "endpoint_accuracy", "stop_accuracy",
     )}
-    total = action_total = 0
+    total = action_total = stop_total = 0
     deltas = torch.tensor([ACTION_TO_DELTA[i] for i in range(len(ACTION_TO_DELTA))], device=device)
     for batch in loader:
         patch, dynamic, distance, goal, target, actions, lengths = _to(
             batch, device, "patch", "dynamic", "distance", "goal_delta", "token", "actions", "length"
         )
         sequence = batch["context_sequence"].to(device, non_blocking=device.type == "cuda")
-        logits, state, _ = model(
-            patch, goal, dynamic, distance, context_sequence=sequence,
-            burn_in=int(batch["burn_in"][0]), return_state=True,
+        burn_in = int(batch["burn_in"][0])
+        logits, _, _ = model(
+            patch, goal, dynamic, distance, context_sequence=sequence, burn_in=burn_in, return_state=True,
         )
         size = len(target)
         geometry_size = model.config.geometry_codebook_size
@@ -279,28 +320,40 @@ def dynamic_policy_metrics(
             (joint[torch.arange(size, device=device), target_geometry].argmax(-1) == target_coordination).sum()
         )
 
-        decoded_logits, decoded_length_logits = tokenizer.decode_outputs(
-            patch, distance, tokenizer.geometry_codebook(predicted_geometry),
-            tokenizer.coordination_codebook(predicted_coordination), dynamic, state,
+        # Stepwise decode of the predicted code under the policy's own states,
+        # mirroring the online path: decode step s conditions on h(now+s).
+        decode_frames = batch["decode_frames"].to(device, non_blocking=device.type == "cuda")
+        _, states = model.shared_context.unroll(
+            torch.cat((sequence, decode_frames[:, 1:]), 1), burn_in=burn_in, return_states=True
+        )
+        offset = sequence.shape[1] - 1
+        decode_states = states[:, offset : offset + decode_frames.shape[1]]
+        decoded_logits = tokenizer.decode_steps(
+            decode_frames, decode_states,
+            tokenizer.geometry_codebook(predicted_geometry),
+            tokenizer.coordination_codebook(predicted_coordination),
         )
         predicted_actions = decoded_logits.argmax(-1)
-        predicted_lengths = decoded_length_logits.argmax(-1) + 1
         expert_mask = torch.arange(actions.shape[1], device=device)[None] < lengths[:, None]
         action_matches = predicted_actions == actions
         totals["first_action_accuracy"] += int(action_matches[:, 0].sum())
         totals["action_accuracy"] += int((action_matches & expert_mask).sum())
         action_total += int(expert_mask.sum())
-        totals["length_accuracy"] += int((predicted_lengths == lengths).sum())
-        totals["exact_action_sequence"] += int(
-            ((predicted_lengths == lengths) & (action_matches | ~expert_mask).all(-1)).sum()
-        )
-        predicted_mask = torch.arange(actions.shape[1], device=device)[None] < predicted_lengths[:, None]
-        predicted_endpoint = (deltas[predicted_actions] * predicted_mask[..., None]).sum(1)
+        totals["exact_action_sequence"] += int((action_matches | ~expert_mask).all(-1).sum())
+        predicted_endpoint = (deltas[predicted_actions] * expert_mask[..., None]).sum(1)
         expert_endpoint = (deltas[actions] * expert_mask[..., None]).sum(1)
         totals["endpoint_accuracy"] += int((predicted_endpoint == expert_endpoint).all(-1).sum())
+
+        # Stop head: every context tick carries a decision-frame label
+        # (sigmoid(stop) > 0.5 iff the logit is positive).
+        stop_logits = model.stop_head(states[:, : offset + 1]).squeeze(-1)
+        stop_labels = batch["stop_labels"].to(device, non_blocking=device.type == "cuda")
+        totals["stop_accuracy"] += int(((stop_logits > 0) == (stop_labels > 0.5)).sum())
+        stop_total += stop_labels.numel()
         total += size
     result = {name: value / max(total, 1) for name, value in totals.items()}
     result["action_accuracy"] = totals["action_accuracy"] / max(action_total, 1)
+    result["stop_accuracy"] = totals["stop_accuracy"] / max(stop_total, 1)
     return result
 
 
@@ -312,7 +365,7 @@ def train_dynamic_policy(
     segments = {split: SegmentDataset(data_dir / f"segments_{source_method}_{split}.jsonl", int(data_cfg["max_segment_len"])) for split in ("train", "val", "test")}
     datasets = {
         split: DynamicPolicyDataset(
-            data, _labels(tokenizer, data, cfg, device),
+            data, _labels(tokenizer, data, cfg, device, f"{method} labels {split}"),
             int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)),
         )
         for split, data in segments.items()
@@ -363,24 +416,40 @@ def train_dynamic_policy(
     for epoch in range(start_epoch, max_epochs + 1):
         model.train(); total = seen = 0
         for batch in tqdm(loaders["train"], desc=f"dual policy {epoch}", leave=False):
-            patch, dynamic, distance, goal, target, actions = _to(
-                batch, device, "patch", "dynamic", "distance", "goal_delta", "token", "actions"
+            patch, dynamic, distance, goal, target = _to(
+                batch, device, "patch", "dynamic", "distance", "goal_delta", "token"
             )
             sequence = batch["context_sequence"].to(device, non_blocking=device.type == "cuda")
             optimizer.zero_grad(set_to_none=True)
             burn_in = int(batch["burn_in"][0])
-            logits, state, interrupt = model(
+            logits, state, _ = model(
                 patch, goal, dynamic, distance, context_sequence=sequence, burn_in=burn_in, return_state=True
             )
             loss = F.cross_entropy(logits, target)
-            interrupt_target = (actions[:, 0] == 0).to(interrupt.dtype)
-            interrupt_loss = F.binary_cross_entropy_with_logits(interrupt, interrupt_target)
+            # Stop head supervision: decision-frame flags over all context
+            # ticks. States are detached so the stop head reads the real
+            # per-tick representation without reshaping it.
+            #
+            # NOTE: no pos_weight rebalancing. With a pos_weight of ~6.7 the
+            # optimal sigmoid under BCE sits at p* = pi*w/(pi*w+1-pi) ~= 0.50,
+            # exactly on the 0.5 stop threshold: the head learned to fire a
+            # stop almost every tick (online token_policy_mean_length 1.61,
+            # throughput halved). Plain BCE keeps p* = pi ~= 0.13, well below
+            # threshold, so stops fire only on evidence. Set stop_pos_weight
+            # > 1 only if recall turns out too low (tokens never end).
             with torch.no_grad():
+                _, states = model.shared_context.unroll(sequence, burn_in=burn_in, return_states=True)
                 reference_state = tokenizer.shared_context.unroll(sequence, burn_in=burn_in)
+            stop_labels = batch["stop_labels"].to(device, non_blocking=device.type == "cuda")
+            stop_logits = model.stop_head(states).squeeze(-1)
+            stop_loss = F.binary_cross_entropy_with_logits(
+                stop_logits, stop_labels,
+                pos_weight=torch.tensor(float(cfg.get("stop_pos_weight", 1.0)), device=stop_logits.device),
+            )
             anchor = F.mse_loss(state, reference_state)
             objective = (
                 loss + float(cfg.get("context_anchor_weight", .01)) * anchor
-                + float(cfg.get("interrupt_weight", .1)) * interrupt_loss
+                + float(cfg.get("stop_weight", .1)) * stop_loss
             )
             objective.backward(); nn.utils.clip_grad_norm_(model.parameters(), 5.0); optimizer.step()
             total += float(loss.detach()) * len(target); seen += len(target)
@@ -411,5 +480,257 @@ def train_dynamic_policy(
               "completed_epochs": history[-1]["epoch"] if history else 0,
               "test_samples": len(datasets["test"]),
               "test": dynamic_policy_metrics(model, tokenizer, loaders["test"], device), "history": history}
+    metrics.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return checkpoint, result
+
+
+class ContinuousEventDataset(torch.utils.data.Dataset):
+    """One sample = one (episode, agent) continuous expert trajectory.
+
+    The event segments tile the whole trajectory; per tick we carry the
+    active segment's code, the action target, the termination label (1 at
+    the last action of each segment, plain BCE at training), the covered
+    mask and the segment-start mask. Frames are the per-tick observed
+    patches/dynamics/distances, same construction as
+    ``RecurrentContextDataset``. Both GRUs unroll over the full sequence
+    from a zero state (they only reset at episode start), so there is no
+    per-sample burn-in.
+    """
+
+    def __init__(self, segments: SegmentDataset, codes: torch.Tensor, max_ticks: int = 128):
+        self.segments, self.codes = segments, codes
+        self.max_ticks = int(max_ticks)
+        groups: dict[tuple[str, int], list[int]] = {}
+        for index in range(len(segments)):
+            groups.setdefault((str(segments.episode_ids[index]), int(segments.agent_ids[index])), []).append(index)
+        self.groups = [
+            (episode, agent, sorted(indices, key=lambda i: int(segments.t_starts[i])))
+            for (episode, agent), indices in groups.items()
+        ]
+        self._fields: dict = {}
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def _fields_for(self, episode: str, target: tuple[int, int]):
+        key = (episode, target)
+        if key not in self._fields:
+            self._fields[key] = distance_field(self.segments._global_maps()[episode], target)
+        return self._fields[key]
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        import numpy as np
+        segments = self.segments
+        episode, focal, indices = self.groups[index]
+        first = segments[indices[0]]
+        tick_end = min(
+            int(segments.t_starts[indices[-1]]) + int(segments.lengths[indices[-1]]), self.max_ticks
+        )
+        rows, cols = first["patch"].shape[-2:]
+        radius = rows // 2
+        trajectories = segments._position_trajectories()[episode]
+        grid = segments._global_maps()[episode]
+        target = tuple(int(v) for v in segments.target[indices[0]])
+        field = self._fields_for(episode, target)
+
+        def build_frame(tick: int) -> torch.Tensor:
+            position = tuple(int(v) for v in trajectories[focal][min(tick, len(trajectories[focal]) - 1)])
+            patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
+            dynamic = np.zeros((rows, cols), dtype=np.float32)
+            for agent, trajectory in enumerate(trajectories):
+                if agent == focal:
+                    continue
+                other = tuple(int(v) for v in trajectory[min(tick, len(trajectory) - 1)])
+                x, y = other[0] - position[0] + radius, other[1] - position[1] + radius
+                if 0 <= x < rows and 0 <= y < cols:
+                    dynamic[x, y] = 1.0
+            guidance = distance_patch_from_field(field, position, radius)
+            return torch.from_numpy(np.stack((patch, dynamic, guidance)).astype(np.float32))
+
+        codes = torch.zeros(tick_end, dtype=torch.long)
+        actions = torch.zeros(tick_end, dtype=torch.long)
+        termination = torch.zeros(tick_end)
+        covered = torch.zeros(tick_end, dtype=torch.bool)
+        starts = torch.zeros(tick_end, dtype=torch.bool)
+        for i in indices:
+            start = int(segments.t_starts[i])
+            length = int(segments.lengths[i])
+            end = min(start + length, tick_end)
+            if start >= end:
+                continue
+            codes[start:end] = int(self.codes[i])
+            actions[start:end] = torch.tensor(segments.actions[i][: end - start], dtype=torch.long)
+            termination[end - 1] = 1.0
+            covered[start:end] = True
+            starts[start] = True
+        return {
+            "frames": torch.stack([build_frame(tick) for tick in range(tick_end)]),
+            "codes": codes, "actions": actions, "termination": termination,
+            "covered": covered, "segment_starts": starts,
+        }
+
+
+def _pad_collate(batch: list[dict]) -> dict[str, torch.Tensor]:
+    """Pad continuous samples to the batch's longest trajectory."""
+    ticks = [item["frames"].shape[0] for item in batch]
+    max_ticks = max(ticks)
+    frames = torch.zeros(len(batch), max_ticks, *batch[0]["frames"].shape[1:])
+    codes = torch.zeros(len(batch), max_ticks, dtype=torch.long)
+    actions = torch.zeros(len(batch), max_ticks, dtype=torch.long)
+    termination = torch.zeros(len(batch), max_ticks)
+    covered = torch.zeros(len(batch), max_ticks, dtype=torch.bool)
+    starts = torch.zeros(len(batch), max_ticks, dtype=torch.bool)
+    for b, item in enumerate(batch):
+        t = item["frames"].shape[0]
+        frames[b, :t] = item["frames"]
+        codes[b, :t] = item["codes"]
+        actions[b, :t] = item["actions"]
+        termination[b, :t] = item["termination"]
+        covered[b, :t] = item["covered"]
+        starts[b, :t] = item["segment_starts"]
+    return {
+        "frames": frames, "codes": codes, "actions": actions,
+        "termination": termination, "covered": covered, "segment_starts": starts,
+    }
+
+
+def _online_dual_metrics(system, loader: DataLoader, device: torch.device) -> dict[str, float]:
+    system.eval()
+    sums = {
+        "high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0,
+        "high_accuracy": 0.0, "action_accuracy": 0.0, "termination_accuracy": 0.0,
+    }
+    counts = {"high": 0, "action": 0, "term": 0}
+    for batch in loader:
+        out = system.unroll(
+            batch["frames"].to(device),
+            batch["codes"].to(device), batch["actions"].to(device),
+            batch["termination"].to(device), batch["covered"].to(device),
+            batch["segment_starts"].to(device),
+        )
+        high_count = int(out["start_count"])
+        action_count = int(out["covered_count"])
+        term_count = int(out["termination_total"])
+        if high_count:
+            sums["high_loss"] += float(out["high_loss"]) * high_count
+            sums["high_accuracy"] += float(out["high_accuracy"]) * high_count
+            counts["high"] += high_count
+        if action_count:
+            sums["action_loss"] += float(out["action_loss"]) * action_count
+            sums["action_accuracy"] += float(out["action_accuracy"]) * action_count
+            counts["action"] += action_count
+        if term_count:
+            sums["termination_loss"] += float(out["termination_loss"]) * term_count
+            sums["termination_accuracy"] += float(out["termination_accuracy"]) * term_count
+            counts["term"] += term_count
+    return {
+        "high_loss": sums["high_loss"] / max(counts["high"], 1),
+        "action_loss": sums["action_loss"] / max(counts["action"], 1),
+        "termination_loss": sums["termination_loss"] / max(counts["term"], 1),
+        "high_accuracy": sums["high_accuracy"] / max(counts["high"], 1),
+        "action_accuracy": sums["action_accuracy"] / max(counts["action"], 1),
+        "termination_accuracy": sums["termination_accuracy"] / max(counts["term"], 1),
+    }
+
+
+def train_online_dual_sft(
+    tokenizer_path: Path, policy_path: Path, data_dir: Path, run_dir: Path, method: str,
+    data_cfg: dict, cfg: dict, device: torch.device, seed: int,
+):
+    """Offline SFT of the online-dual system on continuous expert trajectories.
+
+    Both GRUs initialize from the shared GRU weights (via the tokenizer and
+    SFT-policy checkpoints); the shared CNN and both codebooks stay frozen
+    (docs/onlineML.md §2.2). Low-level loss = action CE + lambda_T * plain
+    termination BCE (no pos_weight); high-level loss = code CE at segment
+    starts.
+    """
+    from .dynamic_models import OnlineDualToken, load_dynamic_policy, load_dynamic_tokenizer
+
+    seed_everything(seed + 2)
+    cfg = {"batch_size": 16, "num_workers": 0, **cfg}
+    tokenizer = load_dynamic_tokenizer(str(tokenizer_path), device)
+    policy = load_dynamic_policy(str(policy_path), device)
+    system = OnlineDualToken(tokenizer, policy).to(device)
+    for name, param in system.named_parameters():
+        if name.startswith("backbone") or "codebook" in name:
+            param.requires_grad_(False)
+    segments = {
+        split: SegmentDataset(data_dir / f"segments_event_{split}.jsonl", int(data_cfg["max_segment_len"]))
+        for split in ("train", "val", "test")
+    }
+    codes = {
+        split: _labels(tokenizer, data, cfg, device, f"online dual SFT labels {split}")
+        for split, data in segments.items()
+    }
+    datasets = {
+        split: ContinuousEventDataset(data, codes[split], int(cfg.get("max_ticks", 128)))
+        for split, data in segments.items()
+    }
+    loaders = {
+        split: DataLoader(
+            data, batch_size=int(cfg.get("batch_size", 16)), shuffle=split == "train",
+            num_workers=int(cfg.get("num_workers", 0)), pin_memory=device.type == "cuda",
+            collate_fn=_pad_collate,
+        )
+        for split, data in datasets.items()
+    }
+    optimizer = torch.optim.AdamW(
+        [p for p in system.parameters() if p.requires_grad], lr=float(cfg.get("learning_rate", 3e-4))
+    )
+    termination_weight = float(cfg.get("termination_weight", 1.0))
+    checkpoint = run_dir / "models" / f"online_dual_{method}.pt"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    metrics = run_dir / "metrics" / f"online_dual_{method}.json"
+    metrics.parent.mkdir(parents=True, exist_ok=True)
+    best, best_state, history, stale = math.inf, None, [], 0
+    patience = int(cfg.get("early_stopping_patience", 6))
+    for epoch in range(1, int(cfg.get("epochs", 12)) + 1):
+        system.train()
+        total = seen = 0
+        for batch in tqdm(loaders["train"], desc=f"online dual SFT {epoch}", leave=False):
+            optimizer.zero_grad(set_to_none=True)
+            out = system.unroll(
+                batch["frames"].to(device, non_blocking=device.type == "cuda"),
+                batch["codes"].to(device, non_blocking=device.type == "cuda"),
+                batch["actions"].to(device, non_blocking=device.type == "cuda"),
+                batch["termination"].to(device, non_blocking=device.type == "cuda"),
+                batch["covered"].to(device, non_blocking=device.type == "cuda"),
+                batch["segment_starts"].to(device, non_blocking=device.type == "cuda"),
+                termination_weight=termination_weight,
+            )
+            out["loss"].backward()
+            nn.utils.clip_grad_norm_([p for p in system.parameters() if p.requires_grad], 5.0)
+            optimizer.step()
+            total += float(out["loss"].detach()) * len(batch["frames"])
+            seen += len(batch["frames"])
+        validation = _online_dual_metrics(system, loaders["val"], device)
+        composite = validation["high_loss"] + validation["action_loss"] + validation["termination_loss"]
+        row = {"epoch": epoch, "train_loss": total / max(seen, 1), **{f"val_{k}": v for k, v in validation.items()}}
+        history.append(row)
+        print(json.dumps(row))
+        if composite < best - 0.001:
+            best, stale = composite, 0
+            best_state = {k: v.detach().cpu().clone() for k, v in system.state_dict().items()}
+        else:
+            stale += 1
+        if patience > 0 and stale >= patience:
+            print(json.dumps({"early_stop": True, "epoch": epoch, "best_val_composite": best}))
+            break
+    if best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in system.state_dict().items()}
+    system.load_state_dict(best_state)
+    system.to(device).eval()
+    ckpt = system.checkpoint()
+    # The frozen twin's weights travel with the checkpoint: load_online_dual
+    # rebuilds the twin from the config alone, which would be random (garbage
+    # branch codes) without an explicit restore.
+    ckpt["twin_state_dict"] = tokenizer.state_dict()
+    torch.save(ckpt, checkpoint)
+    result = {
+        "method": method, "architecture": "online_dual", "best_val_composite": best,
+        "test": _online_dual_metrics(system, loaders["test"], device), "history": history,
+        "frozen": "backbone,geometry_codebook,coordination_codebook",
+    }
     metrics.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return checkpoint, result

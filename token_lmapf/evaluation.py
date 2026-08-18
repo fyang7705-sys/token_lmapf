@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import random
 import re
 import typing
 from collections import defaultdict
@@ -163,10 +164,8 @@ def _native_summary(rows: list[dict], requested_steps: int) -> dict:
             "guidance_precompute_runtime": metric_mean("token_guidance_precompute_runtime"),
             "decision_reduction": float(np.mean(decision_reductions)) if decision_reductions else 0.0,
             "policy_token_mean_length": metric_mean("token_policy_mean_length"),
-            "prefix_token_commits": metric_mean("token_prefix_commit_count"),
-            "prefix_token_mean_length": metric_mean("token_prefix_mean_length"),
+            "stop_reissues": metric_mean("token_stop_reissues"),
             "wait_step_ratio": metric_mean("token_wait_step_ratio"),
-            "interruptions": metric_mean("token_interruptions"),
             "policy_batches": metric_mean("token_policy_batches"),
             "environment_action_reverts": metric_mean("environment_action_reverts"),
             "reservation_rejections": metric_mean("token_reservation_rejections"),
@@ -199,7 +198,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
 
     benchmark_root = Path(config.get("pogema", {}).get("benchmark_root", "pogema-benchmark"))
     create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    method = "event_prefix"
+    method = "event"
     evaluation = config["evaluation"]
     steps = int(evaluation["steps"])
     patch_radius = int(config["data"]["patch_radius"])
@@ -207,32 +206,56 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     if animation:
         (run_dir / "visualizations").mkdir(parents=True, exist_ok=True)
 
-    def make_token_controller():
-        ctde_policy = run_dir / "models" / "policy_event_prefix_ctde.pt"
-        grpo_policy = run_dir / "models" / "policy_event_prefix_grpo.pt"
+    def make_token_controller(
+        code_source: str = "policy", oracle_duration: str = "segment",
+        shuffle_mode: str = "both",
+    ):
+        ctde_policy = run_dir / "models" / f"policy_{method}_ctde.pt"
+        grpo_policy = run_dir / "models" / f"policy_{method}_grpo.pt"
+        sft_policy = bool(evaluation.get("sft_policy", False))
         policy_path = (
-            ctde_policy if ctde_policy.exists()
+            run_dir / "models" / f"policy_{method}.pt" if sft_policy
+            else ctde_policy if ctde_policy.exists()
             else grpo_policy if grpo_policy.exists()
             else run_dir / "models" / f"policy_{method}.pt"
         )
+        oracle = evaluation.get("oracle", {}) or {}
+        # Online-dual evaluation (docs/onlineML.md): when system_path is set
+        # the controller loads the dual-GRU system checkpoint instead of the
+        # legacy tokenizer+policy pair. Oracle/shuffled rows work the same —
+        # the oracle codes come from the frozen twin tokenizer, and code
+        # perturbations are applied before the system's decoder.
+        system_path = evaluation.get("system_path", "")
+        if system_path:
+            system_path = str((run_dir / system_path) if not Path(system_path).is_absolute() else Path(system_path))
         return TokenLMAPFInference(TokenLMAPFConfig(
             name="TokenLMAPF",
             tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
             policy_path=str(policy_path),
+            system_path=system_path,
             patch_radius=patch_radius,
-            plan_interval=int(evaluation.get("plan_interval", 5)),
             inference_threads=int(evaluation.get("inference_threads", 1)),
             device=str(evaluation.get("inference_device", device)),
-            # Post-commit policy interruption is DISABLED by default, matching
-            # TokenLMAPFConfig: the SFT interrupt head was never optimized by
-            # PPO/CTDE, and interrupting committed tokens with it measurably
-            # hurt throughput (+18.4% at a192 with it off). Set < 1.0 (e.g.
-            # 0.5) to re-enable the legacy behavior.
-            interrupt_threshold=float(evaluation.get("interrupt_threshold", 2.0)),
-            interrupt_min_ticks=int(evaluation.get("interrupt_min_ticks", 1)),
+            # The stop head decides when a running token ends; the decision
+            # happens at the first tick after a stop fires (idle = decision).
+            stop_threshold=float(evaluation.get("stop_threshold", 0.5)),
+            decode_legality_mask=bool(evaluation.get("decode_legality_mask", False)),
             token_commit_cap=evaluation.get("token_commit_cap"),
             fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
-            natural_reissue_min_length=int(evaluation.get("natural_reissue_min_length", 0)),
+            # Phase-2 oracle evaluation: code_source replaces the policy's
+            # code with RHCR-encoded oracle codes (or a shuffled ablation),
+            # oracle_duration "segment"/"stop" selects 2A/2B, and
+            # oracle_test_agents restricts the token chain to a subset while
+            # RHCR runs the rest (mixed environment). shuffle_mode selects
+            # the deterministic code derangement for the shuffled rows.
+            code_source=code_source,
+            oracle_duration=oracle_duration,
+            oracle_test_agents=oracle.get("test_agents"),
+            oracle_seed=int(oracle.get("seed", config["seed"])),
+            oracle_min_len=int(oracle.get("min_len", 3)),
+            shuffle_mode=str(shuffle_mode),
+            shuffle_delta_geo=int(oracle.get("shuffle_delta_geo", 7)),
+            shuffle_delta_coord=int(oracle.get("shuffle_delta_coord", 5)),
         ))
 
     # The policy weights are immutable; reuse the loaded controller across
@@ -247,6 +270,28 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     if "RHCR" in requested_baselines:
         controller_factories.append(("RHCR", lambda: build_expert(config)[1]))
     controller_factories.append((f"Token-{method}", lambda: token_controller))
+    oracle = evaluation.get("oracle", {}) or {}
+    if oracle.get("enabled", False):
+        # Phase-2 oracle upper bound: RHCR-encoded codes executed by the
+        # frozen stepwise decoder — 2A expert-segment duration, 2B frozen
+        # SFT stop — plus the shuffled-code semantics ablation. Experiment
+        # 2.1 replaces the intra-batch shuffled row with deterministic code
+        # derangement rows (oracle.shuffle_modes: [geo, coord, both, ...]);
+        # without that list the legacy single "Shuffled" row is kept.
+        oracle_a = make_token_controller("oracle", "segment")
+        oracle_b = make_token_controller("oracle", "stop")
+        controller_factories.append(("Oracle-A", lambda: oracle_a))
+        controller_factories.append(("Oracle-B", lambda: oracle_b))
+        shuffle_modes = oracle.get("shuffle_modes")
+        if shuffle_modes:
+            for shuffle_mode in shuffle_modes:
+                shuffled = make_token_controller("shuffled", "segment", str(shuffle_mode))
+                controller_factories.append((
+                    f"Shuffled-{str(shuffle_mode).capitalize()}", lambda c=shuffled: c,
+                ))
+        else:
+            shuffled = make_token_controller("shuffled", "segment")
+            controller_factories.append(("Shuffled", lambda: shuffled))
     rows: list[dict] = []
     animations: list[str] = []
     jobs = list(_native_jobs(config))
@@ -276,6 +321,15 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             )
             env = wrap_global_guidance(create_env_base(env_config))
             controller = factory()
+            if oracle.get("enabled", False) and oracle.get("randomize_test_agent", True):
+                # Phase-2 mixed environments randomize the token-chain
+                # identity per episode; the same identity serves every
+                # controller row so the rows stay comparable.
+                identity = random.Random(
+                    int(scenario.get("seed", config["seed"])) + scenario_index
+                ).randrange(num_agents)
+                if hasattr(controller, "set_token_agents"):
+                    controller.set_token_agents([identity])
             if hasattr(controller, "reset_states"):
                 controller.reset_states()
             metrics, execution = run_controller(env, controller, steps)
@@ -349,11 +403,9 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             "decision_reduction": 1.0 - float(row["metrics"].get("token_decisions", 0.0)) / max(steps * row["num_agents"], 1),
             "policy_token_commits": float(row["metrics"].get("token_policy_commit_count", 0.0)),
             "policy_token_mean_length": float(row["metrics"].get("token_policy_mean_length", 0.0)),
-            "prefix_token_commits": float(row["metrics"].get("token_prefix_commit_count", 0.0)),
-            "prefix_token_mean_length": float(row["metrics"].get("token_prefix_mean_length", 0.0)),
+            "stop_reissues": float(row["metrics"].get("token_stop_reissues", 0.0)),
             "wait_steps": float(row["metrics"].get("token_wait_steps", 0.0)),
             "wait_step_ratio": float(row["metrics"].get("token_wait_step_ratio", 0.0)),
-            "interruptions": float(row["metrics"].get("token_interruptions", 0.0)),
             "policy_batches": float(row["metrics"].get("token_policy_batches", 0.0)),
             "environment_action_reverts": float(row["metrics"].get("environment_action_reverts", 0.0)),
             "reservation_rejections": float(row["metrics"].get("token_reservation_rejections", 0.0)),

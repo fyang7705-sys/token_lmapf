@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader
 from .constants import ACTION_TO_DELTA, WAIT
 from .datasets import SegmentDataset
 from .dynamic_models import load_dynamic_policy, load_dynamic_tokenizer
+from .dynamic_training import RecurrentContextDataset
 from .training import resolve_device
 
 
@@ -44,8 +45,12 @@ def diagnose(run_dir: Path, method: str, device: torch.device, top_k: int = 10) 
     data_root = run_dir / "data"
     if not data_root.exists() and config.get("source_run"):
         data_root = Path(config["source_run"]) / "data"
-    dataset = SegmentDataset(data_root / f"segments_{method}_test.jsonl", int(config["data"]["max_segment_len"]))
-    loader = DataLoader(dataset, batch_size=int(config["tokenizer"]["batch_size"]), shuffle=False)
+    segments = SegmentDataset(data_root / f"segments_{method}_test.jsonl", int(config["data"]["max_segment_len"]))
+    train_cfg = config["tokenizer"]
+    dataset = RecurrentContextDataset(
+        segments, int(train_cfg.get("burn_in", 4)), int(train_cfg.get("recurrence", 8)),
+    )
+    loader = DataLoader(dataset, batch_size=int(train_cfg["batch_size"]), shuffle=False, num_workers=0)
     tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{method}.pt"), device)
     policy = load_dynamic_policy(str(run_dir / "models" / f"policy_{method}.pt"), device)
     counts = {
@@ -71,31 +76,59 @@ def diagnose(run_dir: Path, method: str, device: torch.device, top_k: int = 10) 
         goal_delta = batch["goal_delta"].to(device)
         dynamic = batch["dynamic"].to(device)
         distance = batch["distance"].to(device)
-        labels = tokenizer.encode_codes(patch, distance, actions, lengths)
-        logits = policy(patch, goal_delta, dynamic, distance)
+        sequence = batch["context_sequence"].to(device, non_blocking=device.type == "cuda")
+        burn_in = int(batch["burn_in"][0])
+        decode_frames = batch["decode_frames"].to(device, non_blocking=device.type == "cuda")
+        # Label codes: encode the expert segment (teacher forcing).
+        encoded = tokenizer.encode(
+            patch, distance, actions, lengths, dynamic,
+            context_sequence=sequence, burn_in=burn_in,
+        )
+        geometry_labels, coordination_labels = encoded[2], encoded[5]
+        labels = tokenizer.join_codes(geometry_labels, coordination_labels)
+        logits, _, _ = policy(
+            patch, goal_delta, dynamic, distance, context_sequence=sequence, burn_in=burn_in,
+            return_state=True,
+        )
         k = min(top_k, logits.shape[-1])
         top = logits.topk(k, dim=-1).indices
         counts["label_top1"] += int((top[:, 0] == labels).sum())
         counts["label_top5"] += int((top[:, : min(5, k)] == labels[:, None]).any(dim=-1).sum())
         counts["label_top10"] += int((top == labels[:, None]).any(dim=-1).sum())
-        oracle_decoded = tokenizer.decode_codes(patch, distance, labels)
-        top_decoded = tokenizer.decode_codes(
-            patch[:, None].expand(-1, k, -1, -1, -1).reshape(-1, *patch.shape[1:]),
-            distance[:, None].expand(-1, k, -1, -1, -1).reshape(-1, *distance.shape[1:]),
-            top.reshape(-1),
+        # Stepwise decode: each step conditions on h(now+s), the unrolled state
+        # of the expert's real observation stream (mirrors the online path).
+        _, states = tokenizer.shared_context.unroll(
+            torch.cat((sequence, decode_frames[:, 1:]), 1), burn_in=burn_in, return_states=True,
         )
+        offset = sequence.shape[1] - 1
+        decode_states = states[:, offset : offset + decode_frames.shape[1]]
+        oracle_decoded = tokenizer.decode_steps(
+            decode_frames, decode_states,
+            tokenizer.geometry_codebook(geometry_labels),
+            tokenizer.coordination_codebook(coordination_labels),
+        ).argmax(-1)
+        top_geometry, top_coordination = tokenizer.split_codes(top.reshape(-1))
+        top_decoded = tokenizer.decode_steps(
+            decode_frames[:, None].expand(-1, k, -1, -1, -1, -1).reshape(-1, *decode_frames.shape[1:]),
+            decode_states[:, None].expand(-1, k, -1, -1).reshape(-1, *decode_states.shape[1:]),
+            tokenizer.geometry_codebook(top_geometry),
+            tokenizer.coordination_codebook(top_coordination),
+        ).argmax(-1)
         for index in range(len(labels)):
             sample_index = int(batch["index"][index])
-            record = dataset.record(sample_index)
+            record = segments.record(sample_index)
             truth = [int(action) for action in record["actions"]]
             goal = tuple(int(value) for value in record["goal_delta"])
-            oracle = oracle_decoded[index]
+            oracle = [int(action) for action in oracle_decoded[index][: len(truth)]]
             full, known, _ = _path_metrics(patch[index].cpu(), oracle, goal)
             counts["oracle_exact"] += int(oracle == truth)
             counts["oracle_fully_valid"] += int(full)
             counts["oracle_known_safe"] += int(known)
             oracle_length += len(oracle)
-            candidates = top_decoded[index * k : (index + 1) * k]
+            candidates = [
+                [int(action) for action in top_decoded[index * k + row][: len(truth)]]
+                for row in range(k)
+            ]
             first = candidates[0]
             full, known, progress = _path_metrics(patch[index].cpu(), first, goal)
             counts["top1_fully_valid"] += int(full)
@@ -134,7 +167,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
     device = resolve_device(args.device)
-    results = [diagnose(args.run, "event_prefix", device, args.top_k)]
+    results = [diagnose(args.run, "event", device, args.top_k)]
     output = args.output or args.run / "metrics" / "diagnostics.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(results, indent=2), encoding="utf-8")

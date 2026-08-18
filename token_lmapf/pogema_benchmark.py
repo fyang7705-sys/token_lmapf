@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import importlib.metadata
 import json
 import math
@@ -47,16 +46,6 @@ def wrap_global_guidance(env):
     return GlobalGuidanceWrapper(env)
 
 
-def _sha256(path: Path) -> str | None:
-    if not path.exists():
-        return None
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def write_manifest(args: argparse.Namespace, maps_path: Path, output: Path) -> Path:
     try:
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -77,12 +66,12 @@ def write_manifest(args: argparse.Namespace, maps_path: Path, output: Path) -> P
         "packages": installed,
         "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
         "inputs": {
-            "experiment_sha256": _sha256(args.experiment),
-            "maps_sha256": _sha256(maps_path),
-            "model_sha256": {
+            "experiment": str(args.experiment),
+            "maps": str(maps_path),
+            "models": {
                 method: {
-                    "tokenizer": _sha256(args.models_run / "models" / f"tokenizer_{method}.pt"),
-                    "policy": _sha256(args.models_run / "models" / f"policy_{method}.pt"),
+                    "tokenizer": str(args.models_run / "models" / f"tokenizer_{method}.pt"),
+                    "policy": str(args.models_run / "models" / f"policy_{method}.pt"),
                 }
                 for method in methods
             },

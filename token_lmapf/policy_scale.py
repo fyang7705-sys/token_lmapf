@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import platform
 import shutil
@@ -13,10 +12,6 @@ import yaml
 
 from .models import load_tokenizer
 from .training import resolve_device, train_policy
-
-
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -52,7 +47,6 @@ def main(argv: list[str] | None = None) -> None:
         "python": platform.python_version(),
         "torch": torch.__version__,
         "source_tokenizer": str(source_tokenizer),
-        "source_tokenizer_sha256": _sha256(source_tokenizer),
         "method": method,
         "epochs": args.epochs,
         "hidden_dim": config["policy"]["hidden_dim"],

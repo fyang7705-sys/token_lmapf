@@ -113,17 +113,18 @@ def test_behavior_policy_old_ratio_is_one():
     assert torch.allclose((current - old).exp(), torch.ones_like(old))
 
 
-def test_policy_decisions_only_occur_on_plan_boundaries():
+def test_idle_agents_decide_every_tick_without_boundary_gate():
     world = CounterfactualWorld(np.zeros((3, 3), dtype=np.uint8), [(1, 1)], [[(1, 2)]])
     snapshot = ExecutorSnapshot(
         world, [None], [0], [None], [0], clock=1,
     )
-    assert _decision_agents(snapshot, max_len=4, plan_interval=5) == []
+    # No plan boundary: an idle agent decides immediately on every tick.
+    assert _decision_agents(snapshot, max_len=4, plan_interval=5) == [0]
     snapshot.clock = 5
     assert _decision_agents(snapshot, max_len=4, plan_interval=5) == [0]
 
 
-def test_grpo_issuance_commits_raw_token_safe_prefix():
+def test_grpo_issuance_commits_one_atom_token():
     grid = np.zeros((3, 4), dtype=np.uint8)
     grid[1, 2] = 1
     world = CounterfactualWorld(grid, [(1, 0)], [[(2, 3)]])
@@ -133,13 +134,23 @@ def test_grpo_issuance_commits_raw_token_safe_prefix():
 
     class FakeTokenizer:
         config = type("Config", (), {"max_len": 3})()
+        coordination_codebook_size = 2
 
-        @staticmethod
-        def decode_codes(_patch, _distance, _codes, static_safe, dynamic, recurrent_context):
-            assert static_safe is False
-            assert dynamic.shape == _patch.shape
+        def split_codes(self, codes):
+            return codes // 2, codes % 2
+
+        def geometry_codebook(self, codes):
+            return codes[:, None].float()
+
+        def coordination_codebook(self, codes):
+            return torch.zeros(len(codes), 1)
+
+        def decode_step(self, patch, distance, geometry, coordination, dynamic=None, recurrent_context=None):
+            assert dynamic.shape == patch.shape
             assert recurrent_context.shape == (1, 16)
-            return [[4, 4, 2]]
+            logits = torch.zeros(patch.shape[0], 5)
+            logits[:, 4] = 10.0  # RIGHT
+            return logits
 
     batch = {
         "patch": torch.zeros(1, 1, 3, 3), "dynamic": torch.zeros(1, 1, 3, 3),
@@ -147,6 +158,7 @@ def test_grpo_issuance_commits_raw_token_safe_prefix():
     }
     _issue_codes(snapshot, [0], torch.tensor([1]), FakeTokenizer(), batch, torch.ones(1, 16))
     assert snapshot.active_actions[0] == (4,)
+    assert snapshot.active_codes[0] == 1
 
 
 def test_finalize_clears_active_token_without_legacy_history():
@@ -226,12 +238,12 @@ def test_sampling_all_candidates_when_fewer_than_budget():
     assert counts == {"stalled": 1, "decision_boundary": 2, "random": 0}
 
 
-def test_exhausted_and_non_boundary_agents_are_never_decisions():
+def test_exhausted_agents_never_decide_and_idle_is_immediate():
     snapshot = _selection_snapshot(3)
     snapshot.world.exhausted[1] = True
     assert _decision_agents(snapshot, 4, 5) == [0, 2]
     snapshot.clock = 1
-    assert _decision_agents(snapshot, 4, 5) == []
+    assert _decision_agents(snapshot, 4, 5) == [0, 2]
 
 
 def test_agent_grpo_shapes_zero_variance_and_independent_ratios():
@@ -302,11 +314,23 @@ def test_rollout_projects_static_vertex_and_edge_conflicts():
 
     class FakeTokenizer:
         config = type("Config", (), {"max_len": 1})()
+        coordination_codebook_size = 2
 
-        @staticmethod
-        def decode_codes(patch, distance, codes, static_safe, dynamic, recurrent_context):
-            del patch, distance, static_safe, dynamic, recurrent_context
-            return [[4] if int(code) == 0 else [3] for code in codes]
+        def split_codes(self, codes):
+            return codes // 2, codes % 2
+
+        def geometry_codebook(self, codes):
+            return torch.zeros(len(codes), 1)
+
+        def coordination_codebook(self, codes):
+            return codes[:, None].float()
+
+        def decode_step(self, patch, distance, geometry, coordination, dynamic=None, recurrent_context=None):
+            del patch, distance, geometry, dynamic, recurrent_context
+            actions = torch.where(coordination[:, 0] < 0.5, torch.tensor(4.0), torch.tensor(3.0))
+            logits = torch.zeros(len(coordination), 5)
+            logits.scatter_(1, actions.long()[:, None], 10.0)
+            return logits
 
     stats = _rollout(
         snapshot, [0, 1], torch.tensor([0, 1]), FakePolicy(), FakeTokenizer(),
@@ -331,17 +355,29 @@ def test_behavior_reconstruction_preserves_inflight_token_at_root_boundary():
 
     class FakeTokenizer:
         config = type("Config", (), {"max_len": 10})()
+        coordination_codebook_size = 2
 
-        @staticmethod
-        def decode_codes(patch, distance, codes, static_safe, dynamic, recurrent_context):
-            del patch, distance, codes, static_safe, dynamic, recurrent_context
-            return [[4] * 10]
+        def split_codes(self, codes):
+            return codes // 2, codes % 2
+
+        def geometry_codebook(self, codes):
+            return torch.zeros(len(codes), 1)
+
+        def coordination_codebook(self, codes):
+            return torch.zeros(len(codes), 1)
+
+        def decode_step(self, patch, distance, geometry, coordination, dynamic=None, recurrent_context=None):
+            logits = torch.zeros(patch.shape[0], 5)
+            logits[:, 4] = 10.0  # RIGHT
+            return logits
 
     snapshot = _reconstruct_behavior_root(
         root, FakePolicy(), FakeTokenizer(), radius=1, plan_interval=5, device=torch.device("cpu"),
     )
     assert snapshot.clock == 5
-    assert snapshot.active_actions[0] == (4,) * 10
+    # Stepwise replay: one atom issued at the first tick, then one appended
+    # per tick (5 frames -> 5 atoms executed, cursor at the append frontier).
+    assert snapshot.active_actions[0] == (4,) * 5
     assert snapshot.cursors[0] == 5
     assert _decision_agents(snapshot, max_len=10, plan_interval=5) == []
 

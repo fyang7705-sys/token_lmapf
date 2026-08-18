@@ -332,8 +332,10 @@ def _reconstruct_behavior_root(
     radius: int,
     plan_interval: int,
     device: torch.device,
+    stop_threshold: float = 0.5,
 ) -> ExecutorSnapshot:
     """Replay real pre-root frames to recover behavior GRU and active token state."""
+    del plan_interval
     count = len(root.world.positions)
     snapshot = ExecutorSnapshot(
         root.world.clone(), [None] * count, [0] * count, [None] * count, [0] * count,
@@ -348,12 +350,17 @@ def _reconstruct_behavior_root(
         hidden = _reset_hidden_on_goal_change(hidden, previous_goals, frame.goals)
         all_agents = list(range(count))
         full_batch = _policy_inputs(snapshot, all_agents, radius, device)
-        logits, states, _ = policy(
+        logits, states, stop_logits = policy(
             full_batch["patch"], full_batch["goal"], full_batch["dynamic"],
             full_batch["distance"], hidden=hidden, return_state=True,
         )
         hidden = states.detach()
-        decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
+        # Stepwise per-tick semantics, mirroring the online controller: the
+        # stop head may end a running token on this tick's states, idle
+        # agents decide immediately (no plan boundary), then each surviving
+        # running token gets one decoded atom appended before execution.
+        _stop_completed(snapshot, stop_logits, stop_threshold, tokenizer.config.max_len)
+        decisions = _decision_agents(snapshot, tokenizer.config.max_len)
         if decisions:
             rows = torch.as_tensor(decisions, dtype=torch.long, device=device)
             decision_batch = {name: value.index_select(0, rows) for name, value in full_batch.items()}
@@ -361,8 +368,10 @@ def _reconstruct_behavior_root(
                 snapshot, decisions, logits.index_select(0, rows).argmax(-1), tokenizer,
                 decision_batch, states.index_select(0, rows),
             )
+        _append_running_steps(snapshot, all_agents, tokenizer, full_batch, states)
         proposed = [
-            WAIT if actions is None else actions[snapshot.cursors[agent]]
+            WAIT if actions is None or snapshot.cursors[agent] >= len(actions)
+            else actions[snapshot.cursors[agent]]
             for agent, actions in enumerate(snapshot.active_actions)
         ]
         projected, interventions = _project_with_reservation_pibt(snapshot, proposed)
@@ -400,16 +409,76 @@ def _finalize(snapshot: ExecutorSnapshot, agent: int, status: str, max_len: int)
 
 
 def _decision_agents(snapshot: ExecutorSnapshot, max_len: int, plan_interval: int = 5) -> list[int]:
-    idle = []
+    """Idle agents that decide this tick (stepwise semantics).
+
+    An agent with no active token — never issued, ended by the stop head
+    (the caller checks this tick's stop logits first), or interrupted by the
+    safety executor — decides immediately; there is no plan boundary. A
+    running token awaiting its next appended atom (cursor == len) is NOT
+    idle: only the stop head ends tokens, never cursor exhaustion.
+    """
+    del max_len, plan_interval
+    return [
+        agent for agent, actions in enumerate(snapshot.active_actions)
+        if actions is None and not snapshot.world.exhausted[agent]
+    ]
+
+
+def _stop_completed(
+    snapshot: ExecutorSnapshot, stop_logits: torch.Tensor, threshold: float, max_len: int,
+) -> list[int]:
+    """Finalize running tokens whose stop head fires on this tick's states.
+
+    Returns the agents whose stop decision fired this tick (used by the
+    CTDE rollouts to train the stop head with the token's advantage).
+    """
+    stopped: list[int] = []
     for agent, actions in enumerate(snapshot.active_actions):
-        if actions is None or snapshot.cursors[agent] >= len(actions):
-            if actions is not None:
-                _finalize(snapshot, agent, "completed", max_len)
-            if not snapshot.world.exhausted[agent]:
-                idle.append(agent)
-    if snapshot.clock % max(1, int(plan_interval)) != 0:
-        return []
-    return idle
+        if actions is not None and float(torch.sigmoid(stop_logits[agent].detach())) > threshold:
+            _finalize(snapshot, agent, "completed", max_len)
+            stopped.append(agent)
+    return stopped
+
+
+@torch.no_grad()
+def _append_running_steps(
+    snapshot: ExecutorSnapshot, agents: list[int], tokenizer: DynamicDualVQVAE,
+    batch: dict[str, torch.Tensor], states: torch.Tensor,
+) -> None:
+    """Append one decoded atom to each running token this tick.
+
+    A running token has executed all committed atoms (cursor == len); its
+    next atom is decoded from the current tick's frame and GRU state,
+    conditioned on the token's own code — the training image of online
+    stepwise decoding. Tokens whose decoded atom is statically illegal are
+    finalized; the PIBT executor carries them this tick.
+    """
+    running = [
+        agent for agent in agents
+        if snapshot.active_actions[agent] is not None
+        and snapshot.cursors[agent] >= len(snapshot.active_actions[agent])
+    ]
+    if not running:
+        return
+    rows = torch.as_tensor(running, dtype=torch.long, device=states.device)
+    codes = torch.as_tensor(
+        [snapshot.active_codes[agent] for agent in running],
+        dtype=torch.long, device=states.device,
+    )
+    gc, cc = tokenizer.split_codes(codes)
+    logits = tokenizer.decode_step(
+        batch["patch"].index_select(0, rows),
+        batch["distance"].index_select(0, rows),
+        tokenizer.geometry_codebook(gc), tokenizer.coordination_codebook(cc),
+        dynamic=batch["dynamic"].index_select(0, rows),
+        recurrent_context=states.index_select(0, rows),
+    )
+    for row, agent in enumerate(running):
+        action = int(logits[row].argmax(-1))
+        if not _valid_atomic_action(snapshot, agent, action):
+            _finalize(snapshot, agent, "interrupted", tokenizer.config.max_len)
+            continue
+        snapshot.active_actions[agent] = snapshot.active_actions[agent] + (action,)
 
 
 def _sampling_quotas(limit: int, sampling: dict) -> dict[str, int]:
@@ -492,30 +561,18 @@ def _issue_codes(
     snapshot: ExecutorSnapshot, agents: list[int], codes: torch.Tensor,
     tokenizer: DynamicDualVQVAE, batch: dict[str, torch.Tensor], summaries: torch.Tensor,
 ) -> None:
-    # Preserve the raw token. Safety is an executor concern: commit its
-    # longest legal prefix instead of rewriting individual decoder actions.
-    decoded = tokenizer.decode_codes(
-        batch["patch"], batch["distance"], codes, static_safe=False,
+    """Commit a one-atom token: stepwise decoding decodes only the first step."""
+    gc, cc = tokenizer.split_codes(codes)
+    first_logits = tokenizer.decode_step(
+        batch["patch"], batch["distance"],
+        tokenizer.geometry_codebook(gc), tokenizer.coordination_codebook(cc),
         dynamic=batch["dynamic"], recurrent_context=summaries,
     )
-    for row, (agent, actions) in enumerate(zip(agents, decoded)):
-        position = snapshot.world.positions[agent]
-        safe: list[int] = []
-        for action in actions:
-            if action not in ACTION_TO_DELTA:
-                break
-            destination = apply_action(position, action)
-            inside = (
-                0 <= destination[0] < snapshot.world.grid.shape[0]
-                and 0 <= destination[1] < snapshot.world.grid.shape[1]
-            )
-            if not inside or snapshot.world.grid[destination] != 0:
-                break
-            safe.append(action)
-            position = destination
-        if not safe:
-            continue
-        snapshot.active_actions[agent] = tuple(safe)
+    first_actions = first_logits.argmax(-1)
+    for row, agent in enumerate(agents):
+        if not _valid_atomic_action(snapshot, agent, int(first_actions[row])):
+            continue  # idle this tick; the PIBT executor carries it
+        snapshot.active_actions[agent] = (int(first_actions[row]),)
         snapshot.active_codes[agent] = int(codes[row])
         snapshot.active_starts[agent] = snapshot.world._distance(agent, snapshot.world.positions[agent])
         snapshot.cursors[agent] = 0
@@ -706,6 +763,7 @@ def _rollout(
     snapshot: ExecutorSnapshot, branch_agents: list[int], branch_codes: torch.Tensor,
     policy: RecurrentDualTokenPolicy, tokenizer: DynamicDualVQVAE, radius: int, horizon: int,
     stall_threshold: int, plan_interval: int, device: torch.device,
+    stop_threshold: float = 0.5,
 ) -> RolloutStats:
     count = len(snapshot.world.positions)
     total = RolloutStats(
@@ -716,19 +774,19 @@ def _rollout(
     )
     first = True
     for _ in range(horizon):
-        decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
         all_agents = list(range(count))
         full_batch = _policy_inputs(snapshot, all_agents, radius, device)
-        logits_all, states_all, _ = policy(
+        logits_all, states_all, stop_all = policy(
             full_batch["patch"], full_batch["goal"], full_batch["dynamic"], full_batch["distance"],
             hidden=snapshot.recurrent_hidden, return_state=True,
         )
         snapshot.recurrent_hidden = states_all.detach()
+        _stop_completed(snapshot, stop_all, stop_threshold, tokenizer.config.max_len)
+        decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
         if decisions:
             rows = torch.tensor(decisions, device=device)
             batch = {name: value.index_select(0, rows) for name, value in full_batch.items()}
             logits, summaries = logits_all.index_select(0, rows), states_all.index_select(0, rows)
-        if decisions:
             codes = logits.argmax(-1)
             if first:
                 codes = codes.clone()
@@ -736,13 +794,13 @@ def _rollout(
                     if agent in decisions:
                         codes[decisions.index(agent)] = branch_codes[branch_row]
             _issue_codes(snapshot, decisions, codes, tokenizer, batch, summaries)
+        _append_running_steps(snapshot, all_agents, tokenizer, full_batch, states_all)
         first = False
-        proposed = []
-        for agent, actions in enumerate(snapshot.active_actions):
-            if actions is None:
-                proposed.append(WAIT)
-            else:
-                proposed.append(actions[snapshot.cursors[agent]])
+        proposed = [
+            WAIT if actions is None or snapshot.cursors[agent] >= len(actions)
+            else actions[snapshot.cursors[agent]]
+            for agent, actions in enumerate(snapshot.active_actions)
+        ]
         stats = _safe_executor_tick(
             snapshot, proposed, tokenizer.config.max_len, stall_threshold
         )
@@ -794,8 +852,8 @@ def train_grpo(
     if not isinstance(tokenizer, DynamicDualVQVAE):
         raise ValueError("GRPO only supports dynamic_dual tokenizers")
     reference = copy.deepcopy(base).eval()
-    checkpoint = run_dir / "models" / "policy_event_prefix_grpo.pt"
-    training_checkpoint = run_dir / "models" / "policy_event_prefix_grpo_training.pt"
+    checkpoint = run_dir / "models" / "policy_event_grpo.pt"
+    training_checkpoint = run_dir / "models" / "policy_event_grpo_training.pt"
     training_state = None
     if bool(cfg.get("resume", True)) and training_checkpoint.exists():
         training_state = torch.load(training_checkpoint, map_location=device, weights_only=True)
@@ -814,6 +872,7 @@ def train_grpo(
     group_size = int(cfg.get("group_size", 8))
     horizon = int(cfg.get("rollout_horizon", 64))
     plan_interval = int(cfg.get("plan_interval", 5))
+    stop_threshold = float(cfg.get("stop_threshold", 0.5))
     roots = _load_training_roots(
         data_dir, int(cfg["train_num_agents"]), int(cfg.get("state_stride", 8)),
         int(cfg.get("gru_burn_in_ticks", 16)), plan_interval,
@@ -822,7 +881,14 @@ def train_grpo(
     sampling_cfg = cfg.get("agent_sampling", {})
     backbone = list(policy.shared_context.parameters())
     backbone_ids = {id(parameter) for parameter in backbone}
-    heads = [parameter for parameter in policy.parameters() if id(parameter) not in backbone_ids]
+    # The stop head is frozen during RL: decision timing is set by SFT; RL
+    # optimizes only the code distribution. Joint stop optimization is a
+    # later extension.
+    stop_head_ids = {id(parameter) for parameter in policy.stop_head.parameters()}
+    heads = [
+        parameter for parameter in policy.parameters()
+        if id(parameter) not in backbone_ids and id(parameter) not in stop_head_ids
+    ]
     optimizer = torch.optim.Adam([
         {"params": backbone, "lr": float(cfg.get("learning_rate", 1e-5)) * float(cfg.get("backbone_lr_scale", .1))},
         {"params": heads, "lr": float(cfg.get("learning_rate", 1e-5))},
@@ -860,6 +926,7 @@ def train_grpo(
         for root_sample in random.sample(roots, len(roots)):
             root = _reconstruct_behavior_root(
                 root_sample, old_policy, tokenizer, patch_radius, plan_interval, device,
+                stop_threshold=stop_threshold,
             )
             decision_set = _decision_agents(root, tokenizer.config.max_len, plan_interval)
             if decision_set:
@@ -894,6 +961,7 @@ def train_grpo(
                 stats = _rollout(
                     sibling, agents, codes, old_policy, tokenizer, patch_radius, horizon,
                     int(cfg.get("stall_threshold", 4)), plan_interval, device,
+                    stop_threshold=stop_threshold,
                 )
                 agent_rewards.append(_agent_rewards(stats, agents, reward_weights))
                 raw.append(stats)
@@ -905,6 +973,7 @@ def train_grpo(
             greedy_stats = _rollout(
                 greedy_sibling, agents, greedy_codes, old_policy, tokenizer,
                 patch_radius, horizon, int(cfg.get("stall_threshold", 4)), plan_interval, device,
+                stop_threshold=stop_threshold,
             )
             greedy_agent_rewards = torch.from_numpy(
                 _agent_rewards(greedy_stats, agents, reward_weights)

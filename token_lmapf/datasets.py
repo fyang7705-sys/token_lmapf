@@ -63,6 +63,7 @@ class SegmentDataset(Dataset):
         self.action_values = self.actions
         self._episode_maps: dict[str, np.ndarray] | None = None
         self._episode_positions: dict[str, list[np.ndarray]] | None = None
+        self._decision_frames: set[tuple[str, int, int]] | None = None
 
     def __getstate__(self) -> dict:
         # DataLoader workers re-load the archive on unpickle instead of copying
@@ -131,6 +132,21 @@ class SegmentDataset(Dataset):
                             np.asarray(agent["positions"], dtype=np.int16) for agent in record["agents"]
                         ]
         return self._episode_positions
+
+    def decision_frames(self) -> set[tuple[str, int, int]]:
+        """Per-agent expert decision frames: {(episode, agent_id, tick)}.
+
+        One entry per segment start: the tick where that agent's token is
+        issued. Used as the stop-head supervision (a tick is a decision frame
+        iff the focal agent starts a new segment there), so the learned stop
+        timing matches the expert's own re-plan cadence.
+        """
+        if self._decision_frames is None:
+            self._decision_frames = {
+                (str(episode), int(agent), int(tick))
+                for episode, agent, tick in zip(self.episode_ids, self.agent_ids, self.t_starts)
+            }
+        return self._decision_frames
 
     def motion_channel(self, index: int, ticks: int) -> torch.Tensor:
         """Fuse other agents' previous ``ticks`` positions into one channel.

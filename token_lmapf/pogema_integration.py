@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from pathlib import Path
 import time
@@ -7,9 +7,10 @@ from typing import Literal
 import numpy as np
 import torch
 
-from .constants import ACTION_TO_DELTA, WAIT, apply_action
+from .constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT, apply_action
+from .data import _boundary
 from .coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
-from .dynamic_models import load_dynamic_policy, load_dynamic_tokenizer
+from .dynamic_models import load_dynamic_policy, load_dynamic_tokenizer, load_online_dual
 from .geometry import distance_field, distance_patch_from_field, mark_target_patch
 from .reservation import Conflict, ReservationTable
 
@@ -26,24 +27,30 @@ if Extra is not None:
         name: Literal["TokenLMAPF"] = "TokenLMAPF"
         tokenizer_path: str
         policy_path: str
+        # Online-dual system (docs/onlineML.md §8): when set, loads the
+        # dual-GRU checkpoint instead of the legacy tokenizer+policy pair.
+        # The system owns both GRUs, the shared CNN and the decoder; token
+        # endings come from the decoder's termination head (no stop head).
+        system_path: str = ""
         patch_radius: int = 5
-        # Match runs/pogema_rhcr_20260812_211310: newly idle agents receive
-        # top-1 policy tokens only at five-tick issue boundaries.
-        plan_interval: int = 5
         inference_threads: int = 1
         device: str = "auto"
-        # Post-commit policy interruption is DISABLED by default. The SFT
-        # interrupt head is trained to predict "first action == WAIT", and
-        # PPO/CTDE training never optimizes it, so interrupting committed
-        # tokens online makes deployment diverge from the RL training
-        # semantics (tokens run until the safety executor intervenes).
-        # Set < 1.0 (e.g. 0.5) to re-enable the legacy behavior.
-        interrupt_threshold: float = 2.0
-        interrupt_min_ticks: int = 1
-        # Experiment knob: cap committed token length (steps). 0 = never issue
-        # tokens (pure one-step PIBT fill), N = commit at most N steps of a
-        # token then fill until the next boundary. None keeps the policy's
-        # full committed length.
+        # Stepwise decoding: a committed token carries only its first decoded
+        # action; each subsequent tick the policy's stop head decides, from
+        # the current tick's GRU state, whether the token ends here
+        # (sigmoid(stop) > stop_threshold -> finalize completed and re-issue
+        # immediately) or whether one more atom is decoded and appended.
+        stop_threshold: float = 0.5
+        # Inference legality mask (ablation, default off — measured net
+        # negative on the 100% row: 0.709 vs 0.775, the decoder's second-best
+        # atom is worse than the PIBT fill it replaces): statically illegal
+        # atoms (bounds/obstacles) are set to -inf before argmax at decision
+        # and append time. Mirrors _safe_prefix_path's static checks; dynamic
+        # conflicts still go to the PIBT executor.
+        decode_legality_mask: bool = False
+        # Ablation gate: 0 never issues policy tokens (pure one-step PIBT
+        # fill). Any other value is meaningless as a commit cap now — stepwise
+        # decoding commits exactly one atom per decision.
         token_commit_cap: int | None = None
         # Experiment knob: PIBT fill ranks moves by static field progress
         # minus ``fill_congestion_weight`` times the destination's dynamic
@@ -51,12 +58,34 @@ if Extra is not None:
         # tick). 0.0 keeps the legacy static ranking. Mirrors Follower's
         # dynamic cost: routes around dense cells without a re-planner.
         fill_congestion_weight: float = 0.0
-        # Only a full policy token at least this long (committed actions)
-        # re-issues immediately off the shared boundary after finishing
-        # naturally; shorter natural finishes fall back to PIBT fill. 0 keeps
-        # the unconditional re-issue. Since the learned policy tokens average
-        # ~1.2 ticks, a threshold of 2+ is the interesting range.
-        natural_reissue_min_length: int = 0
+        # Phase-2 oracle evaluation. ``code_source``:
+        #   "policy"   — the policy's top-1 code (default; unchanged path)
+        #   "oracle"   — RHCR is re-invoked from the current real state and
+        #                its expert action segment is encoded with the frozen
+        #                tokenizer encoder into the code
+        #   "shuffled" — the policy's top-1 codes permuted across the batch
+        #                (semantics-ablation control)
+        # ``oracle_duration`` ("segment" = 2A fixed expert-segment length,
+        # "stop" = 2B frozen SFT stop head) only applies to code_source
+        # "oracle". ``oracle_test_agents``: None = every agent runs the token
+        # chain (100% oracle); [] = none; otherwise the listed agents run the
+        # chain and every other agent executes the internal RHCR controller's
+        # action (mixed environment, phase-2 spec).
+        code_source: str = "policy"
+        oracle_duration: str = "segment"
+        oracle_test_agents: list[int] | None = None
+        oracle_seed: int = 7
+        # Soft-boundary guard of the oracle segment rule (data.event_min_len).
+        oracle_min_len: int = 3
+        # Shuffled-code ablation mode (code_source "shuffled"): deterministic
+        # derangement g' = (g + Δg) mod G, c' = (c + Δc) mod C with Δ ≠ 0 — a
+        # bijection with no fixed point, valid for any batch size (the old
+        # intra-batch permutation is the identity for a single test agent).
+        # "zero" blanks the code embeddings fed to the decoder; "fixed" pins
+        # every agent to the same code.
+        shuffle_mode: str = "both"
+        shuffle_delta_geo: int = 7
+        shuffle_delta_coord: int = 5
 else:
     class TokenLMAPFConfig:  # pragma: no cover - documentation fallback
         pass
@@ -64,6 +93,25 @@ else:
 
 def _device(name: str) -> torch.device:
     return torch.device("cuda" if name == "auto" and torch.cuda.is_available() else ("cpu" if name == "auto" else name))
+
+
+def _oracle_segment(
+    actions: list[int], positions: list[tuple[int, int]],
+    goal: tuple[int, int], grid: np.ndarray,
+    max_len: int, event_min_len: int,
+) -> int:
+    """First event boundary in an RHCR action stream (same rule as data.py).
+
+    ``positions`` are the projected future positions (start + actions);
+    ``goal`` is the agent's current target, constant inside the segment.
+    Returns the segment length in ticks (1..len(actions)).
+    """
+    targets = [goal] * (len(actions) + 1)
+    for t in range(1, len(actions)):
+        why = _boundary(actions, positions, targets, grid, 0, t, max_len, event_min_len)
+        if why is not None:
+            return t
+    return len(actions)
 
 
 class TokenLMAPFInference:
@@ -77,15 +125,43 @@ class TokenLMAPFInference:
             # costs more than these kernels; one thread is measurably faster
             # and makes online timing reproducible.
             torch.set_num_threads(int(cfg.inference_threads))
-        self.tokenizer = load_dynamic_tokenizer(str(Path(cfg.tokenizer_path).resolve()), self.device)
-        self.policy = load_dynamic_policy(str(Path(cfg.policy_path).resolve()), self.device)
-        # One physical CNN-GRU is authoritative online. The decoder reads
-        # the policy state and the same spatial backbone.
-        self.tokenizer.shared_context = self.policy.shared_context
+        if cfg.system_path:
+            # Online-dual system: the twin tokenizer is a frozen encoder-only
+            # copy kept for oracle code queries; the system owns both GRUs,
+            # the shared CNN and the decoder. There is no separate policy.
+            self.system, self.tokenizer = load_online_dual(
+                str(Path(cfg.system_path).resolve()), self.device
+            )
+            self.policy = None
+        else:
+            self.system = None
+            self.tokenizer = load_dynamic_tokenizer(str(Path(cfg.tokenizer_path).resolve()), self.device)
+            self.policy = load_dynamic_policy(str(Path(cfg.policy_path).resolve()), self.device)
+            # One physical CNN-GRU is authoritative online. The decoder reads
+            # the policy state and the same spatial backbone.
+            self.tokenizer.shared_context = self.policy.shared_context
         # Persist static-map guidance across episode resets. The controller is
         # reused by native POGEMA evaluation, while the byte key prevents
         # fields from one map ever being applied to another.
         self._map_guidance_cache: dict[tuple[tuple[int, int], bytes], dict[tuple[int, int], np.ndarray]] = {}
+        self._rhcr_controller = None
+        self._rhcr_action_cache: list[int] | None = None
+        # Episode-persistent RHCR instance for oracle code queries. Every
+        # decision re-initializes it from the live state via the injected
+        # after_reset frame, so reusing the C++ controller is equivalent to
+        # constructing a fresh one while skipping the per-decision construction cost.
+        self._oracle_rhcr = None
+        self._token_agents: set[int] | None = None
+        test_agents = self.cfg.oracle_test_agents
+        if test_agents is not None:
+            self._token_agents = set(int(agent) for agent in test_agents)
+            if self._token_agents:
+                from rhcr_cpp.rhcr import RHCRConfig, RHCRInference
+
+                self._rhcr_controller = RHCRInference(RHCRConfig(
+                    name="RHCR", simulation_window=5, planning_window=10,
+                    time_limit=10, low_level_planner="SIPP", solver="PBS",
+                ))
         self.reset_states()
 
     def reset_states(self) -> None:
@@ -93,9 +169,12 @@ class TokenLMAPFInference:
         self.origins: list[tuple[int, int]] = []
         self.target_streams: list[list[tuple[int, int]]] = []
         self.reservations = ReservationTable()
+        self._oracle_target_streams = None
+        self._oracle_horizon = None
         self.clock = 0
         self.decisions = 0
         self.interruptions = 0
+        self.stop_reissues = 0
         self.policy_token_lengths: list[int] = []
         self.position_mismatches = 0
         self.goal_changes = 0
@@ -108,12 +187,9 @@ class TokenLMAPFInference:
         self.pibt_failures = 0
         self.transaction_commits = 0
         self.policy_token_commits = 0
-        self.prefix_token_commits = 0
-        self.prefix_token_lengths: list[int] = []
         self.wait_steps = 0
         self.pibt_steps = 0
         self.async_fallbacks = 0
-        self.interval_pibt_steps = 0
         self.local_recovery_sizes: list[int] = []
         self.inference_batch_sizes: list[int] = []
         self.policy_batches = 0
@@ -136,11 +212,28 @@ class TokenLMAPFInference:
         self.pibt_runtime = 0.0
         self.last_policy_agents: list[int] = []
         self.recurrent_hidden: torch.Tensor | None = None
+        # Online-dual: decoder-GRU state, reset together with the policy GRU
+        # (both only at episode start / task change, never at token switch).
+        self.low_recurrent_hidden: torch.Tensor | None = None
         self._dynamic_frame: dict | None = None
         self._priority_order: list[int] = []
-        # Tokens re-issued off the shared plan boundary after a full
-        # (non-truncated) policy token finished naturally.
-        self.off_boundary_reissues = 0
+        self.shuffle_logit_deltas: list[float] = []
+        self.shuffle_action_changes: list[float] = []
+
+    def set_token_agents(self, agents: list[int] | None) -> None:
+        """Swap the token-chain membership of a mixed phase-2 environment.
+
+        Phase-2 evaluation randomizes which agent runs the token chain per
+        episode (``oracle_test_agents`` config only seeds the controller, the
+        per-episode identity comes from ``evaluation.oracle.randomize_test_agent``).
+        The priority-order cache keys on pool size only, so membership swaps
+        with an equal-size pool must invalidate it explicitly.
+        """
+        self._token_agents = None if agents is None else set(int(a) for a in agents)
+        self._priority_order = []
+        # Per-episode identity rotation also restarts RHCR episode state.
+        if getattr(self, "_rhcr_controller", None) is not None and hasattr(self._rhcr_controller, "reset"):
+            self._rhcr_controller.reset(None)
 
     def after_reset(self) -> None:
         pass
@@ -361,6 +454,9 @@ class TokenLMAPFInference:
             self.policy_token_executed_lengths.append(int(active.cursor))
         if state.active is active:
             state.active = None
+            # A finalized token's fixed-duration counter (oracle 2A) dies with
+            # it; a fresh decision starts from the new candidate's length.
+            state.oracle_remaining = None
 
     @torch.inference_mode()
     def _candidates_batch(
@@ -369,8 +465,7 @@ class TokenLMAPFInference:
         agents: list[int],
     ) -> dict[int, list[CandidateToken]]:
         """Score/decode all newly idle agents in one inference batch."""
-        del observations
-        return self._dynamic_candidates(agents)
+        return self._dynamic_candidates(observations, agents)
 
     def _batch_observation_arrays(
         self, observations: list[dict],
@@ -461,43 +556,325 @@ class TokenLMAPFInference:
         distances = torch.from_numpy(distances[:, None]).to(self.device)
         goals = torch.from_numpy(goals).to(self.device)
         start = time.perf_counter()
-        logits, state, interrupt = self.policy(
-            patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
-        )
-        self.policy_inference_runtime += time.perf_counter() - start
-        self.recurrent_hidden = state.detach()
-        self._dynamic_frame = {
-            "patches": patches, "dynamics": dynamics, "distances": distances,
-            "logits": logits, "state": state, "interrupt": interrupt,
-        }
+        if self.system is not None:
+            # Online-dual: one shared-CNN forward, both GRUs advance. The
+            # policy GRU state selects the next code; the decoder GRU state
+            # conditions the next atom (docs/onlineML.md §8). No stop head —
+            # token endings come from the decoder's termination head.
+            logits, state, low_state, spatial = self.system.advance(
+                patches, dynamics, distances,
+                self.recurrent_hidden, self.low_recurrent_hidden,
+            )
+            self.policy_inference_runtime += time.perf_counter() - start
+            self.recurrent_hidden = state.detach()
+            self.low_recurrent_hidden = low_state.detach()
+            self._dynamic_frame = {
+                "patches": patches, "dynamics": dynamics, "distances": distances,
+                "logits": logits, "state": state, "low_state": low_state,
+                "spatial": spatial,
+            }
+        else:
+            logits, state, stop = self.policy(
+                patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
+            )
+            self.policy_inference_runtime += time.perf_counter() - start
+            self.recurrent_hidden = state.detach()
+            self._dynamic_frame = {
+                "patches": patches, "dynamics": dynamics, "distances": distances,
+                "logits": logits, "state": state, "stop": stop,
+            }
         self.policy_batches += 1
 
     @torch.inference_mode()
-    def _dynamic_candidates(self, agents: list[int]):
+    def _dynamic_candidates(self, observations: list[dict], agents: list[int]):
         if self._dynamic_frame is None:
             raise RuntimeError("dynamic recurrent frame was not advanced")
         frame = self._dynamic_frame
         rows = torch.tensor(agents, device=self.device, dtype=torch.long)
         logits = frame["logits"].index_select(0, rows)
         states = frame["state"].index_select(0, rows)
-        top_codes = logits.argmax(-1)
+        codes = logits.argmax(-1)
+        shuffle_reference = None
+        if self.cfg.code_source == "shuffled":
+            # Experiment-2.1 semantics ablation: deterministic code
+            # derangement g' = (g + Δg) mod G, c' = (c + Δc) mod C (Δ ≠ 0) —
+            # a bijection with no fixed point, valid for any batch size (the
+            # old intra-batch permutation is the identity for a single test
+            # agent). "zero" blanks the code embeddings fed to the decoder;
+            # "fixed" pins every agent to the same code.
+            shuffle_reference = codes.clone()
+            if self.cfg.shuffle_mode == "fixed":
+                fixed_code = (
+                    self.cfg.shuffle_delta_geo * self.tokenizer.config.coordination_codebook_size
+                    + self.cfg.shuffle_delta_coord
+                )
+                codes = torch.full_like(codes, fixed_code)
+            else:
+                gc0, cc0 = self.tokenizer.split_codes(codes)
+                if self.cfg.shuffle_mode in ("geo", "both"):
+                    gc0 = (gc0 + self.cfg.shuffle_delta_geo) % self.tokenizer.config.geometry_codebook_size
+                if self.cfg.shuffle_mode in ("coord", "both"):
+                    cc0 = (cc0 + self.cfg.shuffle_delta_coord) % self.tokenizer.config.coordination_codebook_size
+                codes = self.tokenizer.join_codes(gc0, cc0)
+        oracle_remaining_map: dict[int, int | None] = {}
+        if self.cfg.code_source == "oracle":
+            plan = self._oracle_codes(observations, agents)
+            for row, agent in enumerate(agents):
+                code, segment_length = plan[agent]
+                codes[row] = code
+                if self.cfg.oracle_duration == "segment":
+                    oracle_remaining_map[agent] = segment_length
+                else:
+                    oracle_remaining_map[agent] = None
+        gc, cc = self.tokenizer.split_codes(codes)
+        zero_codes = shuffle_reference is not None and self.cfg.shuffle_mode == "zero"
         start = time.perf_counter()
-        decoded = self.tokenizer.decode_codes(
-            frame["patches"].index_select(0, rows), frame["distances"].index_select(0, rows), top_codes,
-            static_safe=False, dynamic=frame["dynamics"].index_select(0, rows), recurrent_context=states,
-        )
+        if self.system is not None:
+            decoded, termination = self.system.decode(
+                frame["spatial"].index_select(0, rows),
+                torch.zeros_like(self.system.geometry_codebook(gc)) if zero_codes else self.system.geometry_codebook(gc),
+                torch.zeros_like(self.system.coordination_codebook(cc)) if zero_codes else self.system.coordination_codebook(cc),
+                frame["low_state"].index_select(0, rows),
+            )
+        else:
+            decoded = self.tokenizer.decode_step(
+                frame["patches"].index_select(0, rows),
+                frame["distances"].index_select(0, rows),
+                torch.zeros_like(self.tokenizer.geometry_codebook(gc)) if zero_codes else self.tokenizer.geometry_codebook(gc),
+                torch.zeros_like(self.tokenizer.coordination_codebook(cc)) if zero_codes else self.tokenizer.coordination_codebook(cc),
+                dynamic=frame["dynamics"].index_select(0, rows),
+                recurrent_context=states,
+            )
+            termination = None
         self.decoder_runtime += time.perf_counter() - start
-        output = {
-            agent: [CandidateToken(int(top_codes[row]), tuple(decoded[row]))]
+        if shuffle_reference is not None:
+            # Three-level comparison: the perturbation must change the
+            # decoder's action logits (level 1) and the proposed atom
+            # (level 2); throughput/reverts (level 3) come from the episode
+            # metrics. If logits change but throughput does not, the PIBT
+            # executor or the environment fallback is masking the code.
+            ogc, occ = self.tokenizer.split_codes(shuffle_reference)
+            if self.system is not None:
+                orig_logits, _ = self.system.decode(
+                    frame["spatial"].index_select(0, rows),
+                    self.system.geometry_codebook(ogc),
+                    self.system.coordination_codebook(occ),
+                    frame["low_state"].index_select(0, rows),
+                )
+            else:
+                orig_logits = self.tokenizer.decode_step(
+                    frame["patches"].index_select(0, rows),
+                    frame["distances"].index_select(0, rows),
+                    self.tokenizer.geometry_codebook(ogc),
+                    self.tokenizer.coordination_codebook(occ),
+                    dynamic=frame["dynamics"].index_select(0, rows),
+                    recurrent_context=states,
+                )
+            self.shuffle_logit_deltas.append(float((decoded - orig_logits).abs().mean()))
+            self.shuffle_action_changes.append(
+                float((decoded.argmax(-1) != orig_logits.argmax(-1)).float().mean())
+            )
+        first_actions = self._legal_action_logits(decoded, observations, agents).argmax(-1)
+        return {
+            agent: [
+                CandidateToken(
+                    int(codes[row]), (int(first_actions[row]),),
+                    oracle_remaining=oracle_remaining_map.get(agent),
+                    terminate_after=bool(
+                        termination is not None
+                        and float(torch.sigmoid(termination[row])) > self.cfg.stop_threshold
+                    ),
+                )
+            ]
             for row, agent in enumerate(agents)
         }
-        return output
+
+    @torch.inference_mode()
+    def _oracle_codes(
+        self, observations: list[dict], agents: list[int],
+    ) -> dict[int, tuple[int, int]]:
+        """Encode RHCR's fresh plan as oracle codes for the test agents.
+
+        Phase-2 oracle: a temporary RHCR controller is initialized from the
+        current real state (forcing a new plan) and replayed forward up to
+        ``max_len`` ticks. Each test agent's future action stream is cut by
+        the same event boundary rule used to segment the expert training
+        data, and the first segment is encoded with the frozen tokenizer
+        encoder, conditioned on the decision frame's patch/distance/dynamic
+        and the current GRU state (exactly the SFT encoding contract).
+        Returns {agent: (code, segment_length)}.
+        """
+        from rhcr_cpp.rhcr import RHCRConfig, RHCRInference
+
+        frame = self._dynamic_frame
+        assert frame is not None
+        max_len = self.tokenizer.config.max_len
+        rhcr = self._oracle_rhcr
+        if rhcr is None:
+            self._oracle_rhcr = rhcr = RHCRInference(RHCRConfig(
+                name="RHCR", simulation_window=5, planning_window=10,
+                time_limit=10, low_level_planner="SIPP", solver="PBS",
+            ))
+        # The environment only marks after_reset on the first act of an
+        # episode; inject it so the temporary controller re-initializes
+        # from the current live state. max_episode_steps is likewise only
+        # present on the first frame, but RHCR needs it to build its agent,
+        # so cache it when present and re-inject it on later decisions.
+        horizon = observations[0].get("max_episode_steps")
+        if horizon is not None:
+            self._oracle_horizon = int(horizon)
+        else:
+            horizon = getattr(self, "_oracle_horizon", None)
+            if horizon is None:
+                raise RuntimeError("RHCR oracle initialization needs max_episode_steps")
+        # global_lifelong_targets_xy is also dropped after the reset frame.
+        # RHCR's C++ update_goal_locations reads goal_locations[k][+1] past a
+        # one-element stream, so a mid-episode re-init with only the current
+        # target reads garbage and dies in heuristics.at(). Cache the full
+        # stream from the reset frame and re-inject it, exactly matching the
+        # tick-0 initialization the mixed-mode controller performs.
+        stream_0 = observations[0].get("global_lifelong_targets_xy")
+        if stream_0 is not None:
+            streams = self._oracle_target_streams = [
+                obs["global_lifelong_targets_xy"] for obs in observations
+            ]
+        else:
+            streams = getattr(self, "_oracle_target_streams", None)
+            if streams is None:
+                streams = [[obs["global_target_xy"]] for obs in observations]
+        init_observations = [
+            {
+                **obs, "after_reset": True, "max_episode_steps": horizon,
+                "global_lifelong_targets_xy": streams[i],
+            }
+            for i, obs in enumerate(observations)
+        ]
+        rhcr.act(init_observations)
+        steps = [[int(action) for action in rhcr.act(observations)] for _ in range(max_len)]
+        grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
+        plan: dict[int, tuple[int, int]] = {}
+        for agent in agents:
+            future_actions = [steps[tick][agent] for tick in range(max_len)]
+            future_positions = [tuple(self.states[agent].position)]
+            for action in future_actions:
+                future_positions.append(apply_action(future_positions[-1], action))
+            length = _oracle_segment(
+                future_actions, future_positions, self.states[agent].goal,
+                grid, max_len, int(self.cfg.oracle_min_len or 3),
+            )
+            actions_t = torch.tensor(
+                [future_actions[:length]], device=self.device, dtype=torch.long,
+            )
+            lengths_t = torch.tensor([length], device=self.device, dtype=torch.long)
+            row = torch.tensor([agent], device=self.device, dtype=torch.long)
+            _, _, gc, _, _, cc, _ = self.tokenizer.encode(
+                frame["patches"].index_select(0, row),
+                frame["distances"].index_select(0, row),
+                actions_t, lengths_t,
+                dynamic=frame["dynamics"].index_select(0, row),
+                recurrent_hidden=frame["state"].index_select(0, row),
+            )
+            plan[agent] = (int(self.tokenizer.join_codes(gc, cc).item()), length)
+        return plan
+
+    @torch.inference_mode()
+    def _legal_action_logits(
+        self, logits: torch.Tensor, observations: list[dict], agents: list[int]
+    ) -> torch.Tensor:
+        """Set statically illegal atoms (out of bounds / obstacles) to -inf.
+
+        WAIT stays legal, so the masked argmax always yields an atom that
+        passes ``_safe_prefix_path``; the decoder is forced to its best legal
+        alternative instead of tripping the static-illegal fallback (PIBT).
+        Only the static checks are mirrored — dynamic conflicts are still the
+        executor's job. No-op when ``decode_legality_mask`` is off.
+        """
+        if not getattr(self.cfg, "decode_legality_mask", False):
+            return logits
+        masked = logits.clone()
+        for row, agent in enumerate(agents):
+            position = self.states[agent].position
+            legal = [
+                len(self._safe_prefix_path(observations[agent], position, (action,))[0]) == 1
+                for action in range(NUM_ACTIONS)
+            ]
+            masked[row] = masked[row].masked_fill(
+                ~torch.tensor(legal, device=masked.device, dtype=torch.bool), float("-inf")
+            )
+        return masked
+
+    def _decode_running_steps(self, observations: list[dict], fallback: set[int]) -> None:
+        """Append one decoded atom to every running policy token this tick.
+
+        A running token has executed all of its committed atoms
+        (cursor == len(actions)); its next atom is decoded now from the
+        current tick's real frames and GRU state, conditioned on the token's
+        own code — the online image of training's stepwise teacher forcing,
+        where each decode step sees the observation frame of the tick it
+        acts on. An atom that is statically illegal ends the token and hands
+        the agent to PIBT fill.
+        """
+        frame = self._dynamic_frame
+        if frame is None:
+            raise RuntimeError("dynamic recurrent frame was not advanced")
+        running = [
+            agent for agent, state in enumerate(self.states)
+            if state.active is not None and state.active.source == "policy"
+            and state.active.cursor >= len(state.active.actions)
+        ]
+        if not running:
+            return
+        rows = torch.tensor(running, device=self.device, dtype=torch.long)
+        codes = torch.tensor(
+            [self.states[agent].active.code for agent in running],
+            device=self.device, dtype=torch.long,
+        )
+        gc, cc = self.tokenizer.split_codes(codes)
+        start = time.perf_counter()
+        if self.system is not None:
+            # Online-dual: one decode step under the current frame's spatial
+            # features and the decoder-GRU state; the termination head says
+            # whether the token ends after this atom (docs/onlineML.md §3).
+            logits, termination = self.system.decode(
+                frame["spatial"].index_select(0, rows),
+                self.system.geometry_codebook(gc),
+                self.system.coordination_codebook(cc),
+                frame["low_state"].index_select(0, rows),
+            )
+        else:
+            logits = self.tokenizer.decode_step(
+                frame["patches"].index_select(0, rows),
+                frame["distances"].index_select(0, rows),
+                self.tokenizer.geometry_codebook(gc),
+                self.tokenizer.coordination_codebook(cc),
+                dynamic=frame["dynamics"].index_select(0, rows),
+                recurrent_context=frame["state"].index_select(0, rows),
+            )
+            termination = None
+        self.decoder_runtime += time.perf_counter() - start
+        for row, (agent, action) in enumerate(zip(
+            running, self._legal_action_logits(logits, observations, running).argmax(-1).tolist()
+        )):
+            state = self.states[agent]
+            active = state.active
+            assert active is not None
+            safe_actions, path = self._safe_prefix_path(observations[agent], state.position, (action,))
+            if not safe_actions:
+                self._finalize_active_token(agent, active, status="interrupted")
+                self.interruptions += 1
+                self.static_rejections += 1
+                self.async_fallbacks += 1
+                fallback.add(agent)
+                continue
+            active.actions = active.actions + (action,)
+            active.path = active.path + tuple(path[1:])
+            if termination is not None and float(torch.sigmoid(termination[row])) > self.cfg.stop_threshold:
+                # The token ends right after this atom: no further appends;
+                # the sync loop finalizes it once the atom executes.
+                active.terminate_after = True
 
     def _priority(self, agent: int) -> tuple[int, int]:
         return self.clock - self.states[agent].task_start_time, -agent
-
-    def _is_plan_boundary(self) -> bool:
-        return self.clock % max(1, self.cfg.plan_interval) == 0
 
     def _record_conflicts(self, conflicts: list[Conflict]) -> None:
         self.reservation_rejections += int(bool(conflicts))
@@ -535,8 +912,12 @@ class TokenLMAPFInference:
 
     def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
         source = "wait" if action == WAIT else "pibt"
+        codebook_size = (
+            self.policy.config.codebook_size if self.policy is not None
+            else self.system.geometry_codebook.num_embeddings * self.system.coordination_codebook.num_embeddings
+        )
         candidate = CandidateToken(
-            self.policy.config.codebook_size, (action,), source
+            codebook_size, (action,), source
         )
         # Inline the single-step case of _safe_prefix_path: PIBT candidates are
         # always one action, so skip the general path machinery in the hot loop.
@@ -676,7 +1057,12 @@ class TokenLMAPFInference:
         rows = torch.as_tensor(agents, dtype=torch.long, device=hidden.device)
         hidden.index_fill_(0, rows, 0)
         self.recurrent_hidden = hidden
+        if self.low_recurrent_hidden is not None:
+            low = self.low_recurrent_hidden.clone()
+            low.index_fill_(0, rows, 0)
+            self.low_recurrent_hidden = low
 
+    @torch.inference_mode()
     def _act_async_top1_pibt(self, observations, rewards=None) -> list[int]:
         """Persistent top-1 tokens with single-tick reservation and PIBT safety."""
         self.reservations = ReservationTable()
@@ -686,18 +1072,20 @@ class TokenLMAPFInference:
         for state in self.states:
             key = (int(state.position[0]), int(state.position[1]))
             self._occupancy[key] = self._occupancy.get(key, 0) + 1
-        issue_boundary = self._is_plan_boundary()
         fallback: set[int] = set()
         idle: list[int] = []
         recurrent_resets: list[int] = []
-        # Agents whose token finished naturally (full, non-truncated policy
-        # token executed to its end). They re-issue a token immediately
-        # instead of falling back to PIBT fill.
-        natural_finishes: set[int] = set()
         order_dirty = False
         for agent, obs in enumerate(observations):
             state = self.states[agent]
             actual_position, observed_goal = self._synchronize(agent, obs)
+            if getattr(self, "_token_agents", None) is not None and agent not in self._token_agents:
+                # RHCR-controlled agent in a mixed phase-2 environment: its
+                # position must stay current for occupancy/PIBT awareness,
+                # but it never runs the token chain.
+                state.position = state.planned_position = actual_position
+                state.goal = observed_goal
+                continue
             mismatch = actual_position != state.planned_position
             reward = 0.0 if rewards is None else float(rewards[agent])
             new_task = observed_goal != state.goal or reward > 0
@@ -716,22 +1104,30 @@ class TokenLMAPFInference:
             state.goal = observed_goal
             active = state.active
             if active is not None and active.finished:
-                # Only a full, non-truncated policy token earns an immediate
-                # re-issue; a truncated (prefix) token ends in PIBT fill, as
-                # its execution already failed the safety check once. An
-                # optional minimum committed length guards against the short
-                # learned tokens degenerating into per-tick re-decisions.
-                min_natural = max(1, self.cfg.natural_reissue_min_length)
-                natural = active.source == "policy" and len(active.actions) >= min_natural
-                self._finalize_active_token(agent, status="completed")
-                active = None
-                if natural:
-                    natural_finishes.add(agent)
+                if active.source == "policy" and not active.terminate_after:
+                    # A policy token with all committed atoms executed is not
+                    # finished: stepwise decoding appends one atom per tick
+                    # until the stop head fires (legacy mode, checked below)
+                    # or the decoder termination head fired on the last atom
+                    # (online-dual mode, ``terminate_after`` set). Tokens
+                    # without the flag stay active — this is the normal
+                    # per-tick state.
+                    pass
+                else:
+                    # The decoder termination head fired on the last atom
+                    # (dual mode) or the token is a one-step PIBT/wait fill:
+                    # executing the final atom ends the token and makes the
+                    # agent idle for a fresh decision.
+                    if active.source == "policy":
+                        self.policy_token_lengths.append(int(active.cursor))
+                        self.stop_reissues += 1
+                    self._finalize_active_token(agent, status="completed")
+                    active = None
             if active is None:
                 idle.append(agent)
             else:
                 action = active.next_action
-                if action is None or self._absolute_path(obs, state.position, (action,)) is None:
+                if action is not None and self._absolute_path(obs, state.position, (action,)) is None:
                     self._finalize_active_token(agent, status="interrupted")
                     self.interruptions += 1
                     self.async_fallbacks += 1
@@ -739,35 +1135,65 @@ class TokenLMAPFInference:
 
         # Priority order (clock - task_start_time, -agent) is invariant across
         # ticks unless a task_start_time changes, so cache the full ordering
-        # and recompute only on goal changes or agent-count changes.
-        if order_dirty or len(self._priority_order) != len(self.states):
-            self._priority_order = sorted(range(len(self.states)), key=self._priority, reverse=True)
+        # and recompute only on goal changes or agent-count changes. In mixed
+        # phase-2 environments only the token-chain agents are ordered.
+        pool = range(len(self.states)) if getattr(self, "_token_agents", None) is None else sorted(self._token_agents)
+        if order_dirty or len(self._priority_order) != len(pool):
+            self._priority_order = sorted(pool, key=self._priority, reverse=True)
 
         self._reset_recurrent_agents(recurrent_resets)
 
         self._advance_dynamic_context(observations)
         assert self._dynamic_frame is not None
+        # The stop head decides, from this tick's GRU state, whether each
+        # running policy token ends here (legacy single-GRU mode only). A
+        # stop finalizes the token as a completed execution and makes the
+        # agent idle for an immediate re-issue — there is no fixed issue
+        # boundary. Online-dual mode has no stop head: token endings come
+        # from the decoder termination head (handled in the sync loop and
+        # ``_decode_running_steps``). Oracle 2A tokens (oracle_remaining
+        # set) bypass the stop head entirely.
+        if self.system is None:
+            for agent, state in enumerate(self.states):
+                active = state.active
+                if (active is not None and active.source == "policy"
+                        and state.oracle_remaining is None
+                        and float(torch.sigmoid(self._dynamic_frame["stop"][agent])) > self.cfg.stop_threshold):
+                    self._finalize_active_token(agent, active, status="completed")
+                    self.stop_reissues += 1
+                    self.policy_token_lengths.append(int(active.cursor))
+                    fallback.discard(agent)
+                    if agent not in idle:
+                        idle.append(agent)
+        # Phase-2 oracle 2A: fixed-duration tokens consume one atom per tick
+        # and finalize once the expert segment is exhausted — without the
+        # stop head. The last atom executed this tick, so the agent is idle
+        # and re-decides immediately (fresh oracle code).
         for agent, state in enumerate(self.states):
-            if state.active is not None and state.active.cursor >= self.cfg.interrupt_min_ticks and float(
-                torch.sigmoid(self._dynamic_frame["interrupt"][agent])
-            ) > self.cfg.interrupt_threshold:
-                self._finalize_active_token(agent, status="interrupted")
-                self.interruptions += 1
-                fallback.add(agent)
+            if state.oracle_remaining is None or state.oracle_remaining <= 0:
+                continue
+            active = state.active
+            if active is None or active.source != "policy":
+                continue
+            state.oracle_remaining -= 1
+            if state.oracle_remaining == 0:
+                self._finalize_active_token(agent, active, status="completed")
+                self.policy_token_lengths.append(int(active.cursor))
+                fallback.discard(agent)
                 if agent not in idle:
                     idle.append(agent)
+        # Append one decoded atom to the surviving running tokens, strictly
+        # after the stop check (stopped tokens are no longer active).
+        self._decode_running_steps(observations, fallback)
 
         cap = self.cfg.token_commit_cap
-        # Tokens are normally issued on the shared plan boundary; additionally,
-        # an agent whose full policy token finished naturally re-issues one
-        # immediately instead of falling back to PIBT fill (truncated tokens
-        # and interruptions still fall back, since those executions already
-        # failed their safety check once).
+        # Every idle agent decides immediately: no plan boundary, no
+        # natural-finish gate. Only the token_commit_cap == 0 ablation (pure
+        # PIBT fill) suppresses decisions.
         plan_roots = (
             []
             if cap == 0
-            else [agent for agent in idle if agent not in fallback
-                  and (issue_boundary or agent in natural_finishes)]
+            else [agent for agent in idle if agent not in fallback]
         )
         if plan_roots:
             candidates = self._candidates_batch(observations, sorted(plan_roots))
@@ -788,33 +1214,17 @@ class TokenLMAPFInference:
                     fallback.add(agent)
                     self.async_fallbacks += 1
                     continue
-                if cap is not None:
-                    # Experiment: commit at most ``cap`` steps, then one-step
-                    # PIBT fills carry the agent until the next boundary.
-                    safe_actions = safe_actions[:cap]
-                truncated = len(safe_actions) < len(candidate.actions)
-                committed = CandidateToken(
-                    candidate.code,
-                    safe_actions,
-                    "prefix" if truncated else "policy",
-                )
+                committed = CandidateToken(candidate.code, safe_actions, "policy")
                 self.states[agent].active = self._active_from_candidate(
                     agent, committed, path
                 )
-                if truncated:
-                    self.prefix_token_commits += 1
-                    self.prefix_token_lengths.append(len(safe_actions))
-                else:
-                    self.policy_token_commits += 1
-                    self.policy_token_lengths.append(len(safe_actions))
-                if not issue_boundary:
-                    self.off_boundary_reissues += 1
+                self.states[agent].active.terminate_after = candidate.terminate_after
+                self.states[agent].oracle_remaining = candidate.oracle_remaining
+                self.policy_token_commits += 1
 
-        # Agents whose token ended by truncation (a safe-prefix commit, an
-        # interruption, or a rejected plan) have no active token and are kept
-        # moving by one-step PIBT fill. Full policy tokens that finished
-        # naturally were re-issued above and already hold an active token, so
-        # they do not reach this fallback.
+        # Agents whose token was interrupted (a statically illegal appended
+        # atom, a reservation conflict, or a rejected plan) or never decided
+        # have no active token and are kept moving by one-step PIBT fill.
         fallback.update(
             agent for agent, state in enumerate(self.states)
             if state.active is None
@@ -842,7 +1252,6 @@ class TokenLMAPFInference:
             # while resolving its inherited-priority component.
             if transaction.plans.get(agent) is not None:
                 continue
-            self.interval_pibt_steps += 1
             if not self._run_local_pibt(agent, (), observations, transaction):
                 if not self._stage_component_wait(agent, observations, transaction):
                     raise RuntimeError("async PIBT fallback has no collision-free WAIT transaction")
@@ -863,6 +1272,12 @@ class TokenLMAPFInference:
             state.planned_position = apply_action(state.position, action)
             active.cursor += 1
         self.clock += 1
+        if getattr(self, "_rhcr_action_cache", None) is not None:
+            # Mixed phase-2 environment: the internal RHCR controller
+            # executes every non-token agent's action directly.
+            for agent in range(len(actions)):
+                if self._token_agents is not None and agent not in self._token_agents:
+                    actions[agent] = int(self._rhcr_action_cache[agent])
         return actions
 
     def _active_from_candidate(
@@ -886,16 +1301,23 @@ class TokenLMAPFInference:
             self.prepare(observations)
         self._prepared_for_first_act = False
 
+        if getattr(self, "_rhcr_controller", None) is not None:
+            # Mixed phase-2 environment: advance the internal RHCR controller
+            # for the non-token agents before the token chain runs.
+            self._rhcr_action_cache = self._rhcr_controller.act(observations)
+
         return self._act_async_top1_pibt(observations, rewards)
 
     def get_additional_info(self) -> dict[str, float]:
-        action_commits = self.policy_token_commits + self.prefix_token_commits + self.pibt_steps + self.wait_steps
+        action_commits = self.policy_token_commits + self.pibt_steps + self.wait_steps
         return {
             "token_decisions": float(self.decisions),
             "token_policy_commit_count": float(self.policy_token_commits),
+            # Committed length is one atom by construction; token_policy_mean_length
+            # instead reports the executed length at stop time — the learned
+            # re-plan period of the stop head.
             "token_policy_mean_length": float(np.mean(self.policy_token_lengths)) if self.policy_token_lengths else 0.0,
-            "token_prefix_commit_count": float(self.prefix_token_commits),
-            "token_prefix_mean_length": float(np.mean(self.prefix_token_lengths)) if self.prefix_token_lengths else 0.0,
+            "token_stop_reissues": float(self.stop_reissues),
             "token_wait_steps": float(self.wait_steps),
             "token_wait_step_ratio": self.wait_steps / max(action_commits, 1),
             "token_full_policy_completion_rate": self.full_policy_token_completions / max(self.policy_token_commits, 1),
@@ -904,7 +1326,8 @@ class TokenLMAPFInference:
             "token_policy_runtime": self.policy_inference_runtime,
             "token_decoder_runtime": self.decoder_runtime,
             "token_pibt_runtime": self.pibt_runtime,
-            "token_interruptions": float(self.interruptions),
+            "shuffle_logit_delta": float(np.mean(self.shuffle_logit_deltas)) if self.shuffle_logit_deltas else 0.0,
+            "shuffle_action_change_rate": float(np.mean(self.shuffle_action_changes)) if self.shuffle_action_changes else 0.0,
             "token_position_mismatches": float(self.position_mismatches),
             "token_goal_changes": float(self.goal_changes),
             "token_static_rejections": float(self.static_rejections),
@@ -918,8 +1341,6 @@ class TokenLMAPFInference:
             "token_async_fallbacks": float(self.async_fallbacks),
             "token_transaction_commits": float(self.transaction_commits),
             "token_mean_local_recovery_size": float(np.mean(self.local_recovery_sizes)) if self.local_recovery_sizes else 0.0,
-            "plan_interval": float(self.cfg.plan_interval),
-            "plan_interval_pibt_steps": float(self.interval_pibt_steps),
             "token_inference_batches": float(len(self.inference_batch_sizes)),
             "token_mean_inference_batch_size": float(np.mean(self.inference_batch_sizes)) if self.inference_batch_sizes else 0.0,
             "token_policy_batches": float(self.policy_batches),

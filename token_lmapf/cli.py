@@ -18,7 +18,7 @@ from .grpo import train_grpo
 from .ctde import train_ctde
 
 
-TOKENIZER_METHOD = "event_prefix"
+TOKENIZER_METHOD = "event"
 
 
 def load_config(path: Path) -> dict:
@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None) -> None:
     snapshot(args.config, config, run_dir)
     device = resolve_device(config.get("device", "auto"))
 
-    valid_commands = {"generate", "train-tokenizer", "train-policy", "train-grpo", "train-ctde", "evaluate-offline", "evaluate", "all", "doctor"}
+    valid_commands = {"generate", "train-tokenizer", "train-policy", "train-grpo", "train-ctde", "train-online-dual-sft", "train-online-dual", "evaluate-offline", "evaluate", "all", "doctor"}
     commands: list[str] = []
     for token in args.command:
         for part in token.split(","):
@@ -168,6 +168,40 @@ def main(argv: list[str] | None = None) -> None:
                 device, int(config["seed"]), full_config=config,
             )
             print(json.dumps({"ctde_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
+        if command == "train-online-dual-sft":
+            # Offline SFT of the online-dual system (docs/onlineML.md §4.2):
+            # continuous expert trajectories, both GRUs, decoder termination.
+            # The dual system initializes from the tokenizer/SFT-policy of a
+            # completed legacy run (online_sft.source_run); the new run dir
+            # holds no tokenizer/policy checkpoints of its own.
+            from .dynamic_training import train_online_dual_sft
+
+            source = Path(config.get("online_sft", {}).get("source_run", "runs/stepwise_event_cb32_c12"))
+            checkpoint, result = train_online_dual_sft(
+                source / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                source / "models" / f"policy_{TOKENIZER_METHOD}.pt",
+                Path(config.get("data_dir", "data")), run_dir, "sft",
+                config["data"], config.get("online_sft", {}),
+                device, int(config["seed"]),
+            )
+            print(json.dumps({"online_dual_sft_checkpoint": str(checkpoint), "test": result.get("test", {})}, indent=2))
+        if command == "train-online-dual":
+            # Online learning (docs/onlineML.md §五-§七): anchor rollouts with
+            # the current controller, RHCR expert branches, alternating
+            # low(3)/high(1) updates. Reads the SFT checkpoint written by
+            # train-online-dual-sft; the tokenizer + SFT policy (twin encoder
+            # and backbone init) come from online_sft.source_run.
+            from .online_learning import train_online_dual_online
+
+            source = Path(config.get("online_sft", {}).get("source_run", "runs/stepwise_event_cb32_c12"))
+            checkpoint, result = train_online_dual_online(
+                run_dir / "models" / f"online_dual_sft.pt",
+                source / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                source / "models" / f"policy_{TOKENIZER_METHOD}.pt",
+                Path(config.get("data_dir", "data")), run_dir, "online",
+                config["data"], config, device, int(config["seed"]),
+            )
+            print(json.dumps({"online_dual_checkpoint": str(checkpoint), "iterations": len(result["history"])}, indent=2))
         if command == "evaluate-offline":
             from .dynamic_training import evaluate_dynamic_tokenizer_checkpoint
             result = evaluate_dynamic_tokenizer_checkpoint(

@@ -6,7 +6,7 @@ and advantage is computed exclusively from that agent's own reward stream.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import copy
 import json
 import math
@@ -18,18 +18,23 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
-from .constants import WAIT
+from .constants import ACTION_TO_DELTA, WAIT
 from .dynamic_models import DynamicDualVQVAE, RecurrentDualTokenPolicy, load_dynamic_policy
 from .grpo import (
     ExecutorSnapshot,
     TrainingRoot,
+    _append_running_steps,
     _decision_agents,
+    _finalize,
     _issue_codes,
     _load_training_roots,
     _policy_inputs,
     _reconstruct_behavior_root,
     _safe_executor_tick,
+    _stop_completed,
+    _valid_atomic_action,
 )
 
 
@@ -82,6 +87,43 @@ class CentralizedIndividualCritic(nn.Module):
         }
 
 
+class LowLevelCritic(nn.Module):
+    """Tick-level value V_L(s, z): continuation value of executing token code z
+    from GRU state s. Decentralized and conditioned on the decoder's own
+    conditioning, so the low-level PPO gets tick-level TD/GAE advantages
+    (A_t = r_t + γ V_L(s_{t+1}, z) − V_L(s_t, z)) independent of the
+    option-level critic — the high-level sees one option transition per token,
+    the decoder sees one transition per decoded atom.
+    """
+
+    def __init__(self, state_dim: int, code_dim: int, hidden_dim: int = 128):
+        super().__init__()
+        self.state_dim = int(state_dim)
+        self.code_dim = int(code_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.network = nn.Sequential(
+            nn.LayerNorm(state_dim + code_dim),
+            nn.Linear(state_dim + code_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(self, states: torch.Tensor, code_embeddings: torch.Tensor) -> torch.Tensor:
+        if states.ndim != 2 or code_embeddings.ndim != 2 or len(states) != len(code_embeddings):
+            raise ValueError("V_L inputs must be [N, hidden] and [N, code]")
+        return self.network(torch.cat((states, code_embeddings), -1)).squeeze(-1)
+
+    def checkpoint(self) -> dict:
+        return {
+            "state_dim": self.state_dim,
+            "code_dim": self.code_dim,
+            "hidden_dim": self.hidden_dim,
+            "state_dict": self.state_dict(),
+        }
+
+
 @dataclass
 class DecisionTransition:
     patch: torch.Tensor
@@ -98,6 +140,62 @@ class DecisionTransition:
     duration: int = 0
     advantage: float = 0.0
     return_: float = 0.0
+    # Per-tick stop-head supervision for the token's lifetime (RL-trained
+    # termination policy): the GRU state of each running tick, whether the
+    # stop decision fired on it, and the old Bernoulli log-probability of
+    # that decision. All ticks share the token's GAE advantage.
+    stop_states: list = None
+    stop_triggered: list = None
+    stop_old_logps: list = None
+    # Full-joint log-probability vector (over all codes) of the supervised
+    # reference policy at decision time. KL anchoring against the SFT
+    # distribution prevents the 200-iteration drift observed without it
+    # (offline top-1 dropped 0.60 -> 0.39, entropy 1.53 -> 1.89).
+    sft_logp: torch.Tensor | None = None
+    # Joint decoder RL: one entry per decoded tick (first atom + appended
+    # atoms), in chronological order. Each entry stores the full conditioning
+    # (frame = cat(patch, dynamic, distance) [4,H,W], GRU state [H]), the
+    # sampled action and its old log-probability, so the PPO update can
+    # recompute gradients through the decoder with the current parameters.
+    decode_frames: list = None
+    decode_states: list = None
+    decode_actions: list = None
+    decode_old_logps: list = None
+    # Tick-level (low-level) RL: the per-tick reward of each decoded atom and
+    # the GRU state of the following tick (the world after that atom's
+    # execution). The low-level PPO computes tick-level TD/GAE against a
+    # low-level critic V_L(s, z) instead of sharing the token-level option
+    # advantage — option and decoder credit stay separated.
+    decode_rewards: list = None
+    decode_next_states: list = None
+    # Per-atom diagnostic: whether a safety intervention fired on that tick
+    # (0/1 per decoded atom, parallel to decode_rewards). Not part of the
+    # loss — the safety penalty is already inside decode_rewards — but it
+    # tracks whether decoder adaptation increases interventions (phase-3
+    # keep criterion) without re-simulating the episode.
+    decode_safety: list = None
+
+    def __post_init__(self) -> None:
+        if self.stop_states is None:
+            self.stop_states = []
+        if self.stop_triggered is None:
+            self.stop_triggered = []
+        if self.stop_old_logps is None:
+            self.stop_old_logps = []
+        if self.decode_frames is None:
+            self.decode_frames = []
+        if self.decode_states is None:
+            self.decode_states = []
+        if self.decode_actions is None:
+            self.decode_actions = []
+        if self.decode_old_logps is None:
+            self.decode_old_logps = []
+        if self.decode_rewards is None:
+            self.decode_rewards = []
+        if self.decode_next_states is None:
+            self.decode_next_states = []
+        if self.decode_safety is None:
+            self.decode_safety = []
 
 
 @dataclass
@@ -145,12 +243,178 @@ def _variable_duration_gae(
         next_advantage = 0.0
         for transition in reversed(sequence):
             discount = gamma ** max(1, transition.duration)
-            trace_discount = discount * gae_lambda
+            # Time-consistent semi-Markov trace: with d ticks inside the
+            # option, both gamma AND lambda decay over the whole span
+            # (A_j = delta_j + (gamma*lambda)^d_j * A_{j+1}), matching the
+            # SMDP GAE used in phase-1 spec.
+            trace_discount = (gamma * gae_lambda) ** max(1, transition.duration)
             delta = transition.reward + discount * next_value - transition.value
             transition.advantage = delta + trace_discount * next_advantage
             transition.return_ = transition.advantage + transition.value
             next_value = transition.value
             next_advantage = transition.advantage
+
+
+@torch.no_grad()
+def _decode_code_embeddings(batch: dict[str, torch.Tensor], tokenizer: DynamicDualVQVAE) -> torch.Tensor:
+    """Frozen-codebook conditioning of each decode atom's parent code, for V_L(s, z)."""
+    gc, cc = tokenizer.split_codes(batch["actions"].index_select(0, batch["decode_tokens"]))
+    return torch.cat((tokenizer.geometry_codebook(gc), tokenizer.coordination_codebook(cc)), -1)
+
+
+@torch.no_grad()
+def _tick_level_gae(
+    batch: dict[str, torch.Tensor],
+    tokenizer: DynamicDualVQVAE,
+    low_critic: LowLevelCritic,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized per-token tick-level GAE for the low-level (decoder) PPO.
+
+    Every decoded atom is one transition (A_t = r_t + γ V_L(s_{t+1}, z)
+    − V_L(s_t, z)). The trace accumulates within each token's consecutive
+    atom group and stops at token boundaries: the option-level PPO already
+    credits the code with the semi-Markov advantage, so the decoder's credit
+    must not bleed across tokens. Returns (values, normalized advantages).
+    """
+    device = batch["decode_rewards"].device
+    code_embeddings = _decode_code_embeddings(batch, tokenizer)
+    values = low_critic(batch["decode_states"], code_embeddings)
+    next_values = low_critic(batch["decode_next_states"], code_embeddings)
+    deltas = batch["decode_rewards"] + gamma * next_values - values
+    trace = gamma * gae_lambda
+    decode_tokens = batch["decode_tokens"]
+    changed = decode_tokens[1:] != decode_tokens[:-1]
+    group_ids = torch.zeros(len(decode_tokens), dtype=torch.long, device=device)
+    group_ids[1:] = torch.cumsum(changed.long(), 0)
+    idx = torch.arange(len(decode_tokens), device=device)
+    # same_as_next[i] = atom i and i+1 belong to the same token (changed[i]
+    # is the boundary *between* i and i+1; the trailing True forces the last
+    # atom to its own index, which in_group then masks out).
+    same_as_next = ~torch.cat((changed, changed.new_tensor([True])))
+    next_in_group = torch.where(
+        same_as_next, (idx + 1).clamp(max=len(decode_tokens) - 1), idx,
+    )
+    in_group = (next_in_group != idx).to(deltas.dtype)
+    # GAE within each group: A_i = sum_k trace^k * delta_{i+k} (the trace
+    # stops at token boundaries). Propagate the *delta* forward with a
+    # growing trace power; accumulating advantages into themselves would
+    # double-count intermediate deltas.
+    advantages = deltas.clone()
+    prop = deltas.clone()
+    power = 1.0
+    for _ in range(int(torch.bincount(group_ids).max()) - 1):
+        prop = prop.index_select(0, next_in_group) * in_group
+        power *= trace
+        advantages = advantages + power * prop
+    advantages = (advantages - advantages.mean()) / advantages.std(unbiased=False).clamp_min(1e-6)
+    return values, advantages
+
+
+def _mask_static_invalid(
+    snapshot: ExecutorSnapshot, agent: int, logits: torch.Tensor,
+) -> torch.Tensor:
+    """Zero statically impossible actions before sampling (off-grid / walls).
+
+    Occupancy is deliberately NOT masked: the PIBT executor resolves dynamic
+    conflicts, and the decoder must learn to navigate around them. Sampling
+    from the renormalized masked distribution makes log-probabilities reflect
+    the feasible action set, so PPO credit never flows through impossible
+    actions. WAIT always survives (in-place).
+    """
+    masked = logits.clone()
+    for action in ACTION_TO_DELTA:
+        if not _valid_atomic_action(snapshot, agent, action):
+            masked[action] = -float("inf")
+    return masked
+
+
+@torch.no_grad()
+def _sample_first_atoms(
+    snapshot: ExecutorSnapshot, agents: list[int], codes: torch.Tensor,
+    tokenizer: DynamicDualVQVAE, batch: dict[str, torch.Tensor], summaries: torch.Tensor,
+) -> dict[int, tuple[int, float]]:
+    """Sample the first atom of each fresh code; returns {agent: (action, logp)}.
+
+    Sampling variant of ``_issue_codes`` for joint code+decoder PPO. Every
+    sampled atom is returned — valid or not — so the update can assign the
+    token's advantage to it; invalid atoms are simply not committed (the PIBT
+    executor carries the agent), identical to the argmax path.
+    """
+    gc, cc = tokenizer.split_codes(codes)
+    logits = tokenizer.decode_step(
+        batch["patch"], batch["distance"],
+        tokenizer.geometry_codebook(gc), tokenizer.coordination_codebook(cc),
+        dynamic=batch["dynamic"], recurrent_context=summaries,
+    )
+    masked = torch.stack(
+        [_mask_static_invalid(snapshot, agent, logits[row])
+         for row, agent in enumerate(agents)],
+    )
+    distribution = torch.distributions.Categorical(logits=masked)
+    actions = distribution.sample()
+    log_probs = distribution.log_prob(actions)
+    sampled: dict[int, tuple[int, float]] = {}
+    for row, agent in enumerate(agents):
+        action = int(actions[row])
+        sampled[agent] = (action, float(log_probs[row]))
+        if not _valid_atomic_action(snapshot, agent, action):
+            continue  # idle this tick; the PIBT executor carries it
+        snapshot.active_actions[agent] = (action,)
+        snapshot.active_codes[agent] = int(codes[row])
+        snapshot.active_starts[agent] = snapshot.world._distance(agent, snapshot.world.positions[agent])
+        snapshot.cursors[agent] = 0
+    return sampled
+
+
+@torch.no_grad()
+def _sample_running_steps(
+    snapshot: ExecutorSnapshot, agents: list[int], tokenizer: DynamicDualVQVAE,
+    batch: dict[str, torch.Tensor], states: torch.Tensor,
+) -> dict[int, tuple[int, float]]:
+    """Sample one appended atom per running token; returns {agent: (action, logp)}.
+
+    Sampling variant of ``_append_running_steps``: every sampled atom is
+    returned (valid or not) for PPO recording; invalid atoms finalize the
+    token exactly as in the argmax path.
+    """
+    running = [
+        agent for agent in agents
+        if snapshot.active_actions[agent] is not None
+        and snapshot.cursors[agent] >= len(snapshot.active_actions[agent])
+    ]
+    sampled: dict[int, tuple[int, float]] = {}
+    if not running:
+        return sampled
+    rows = torch.as_tensor(running, dtype=torch.long, device=states.device)
+    codes = torch.as_tensor(
+        [snapshot.active_codes[agent] for agent in running],
+        dtype=torch.long, device=states.device,
+    )
+    gc, cc = tokenizer.split_codes(codes)
+    logits = tokenizer.decode_step(
+        batch["patch"].index_select(0, rows),
+        batch["distance"].index_select(0, rows),
+        tokenizer.geometry_codebook(gc), tokenizer.coordination_codebook(cc),
+        dynamic=batch["dynamic"].index_select(0, rows),
+        recurrent_context=states.index_select(0, rows),
+    )
+    masked = torch.stack(
+        [_mask_static_invalid(snapshot, agent, logits[row])
+         for row, agent in enumerate(running)],
+    )
+    distribution = torch.distributions.Categorical(logits=masked)
+    actions = distribution.sample()
+    log_probs = distribution.log_prob(actions)
+    for row, agent in enumerate(running):
+        action = int(actions[row])
+        sampled[agent] = (action, float(log_probs[row]))
+        if not _valid_atomic_action(snapshot, agent, action):
+            _finalize(snapshot, agent, "interrupted", tokenizer.config.max_len)
+            continue
+        snapshot.active_actions[agent] = snapshot.active_actions[agent] + (action,)
+    return sampled
 
 
 @torch.no_grad()
@@ -168,8 +432,14 @@ def collect_ctde_rollout(
     gamma: float,
     gae_lambda: float,
     device: torch.device,
+    stop_threshold: float = 0.5,
+    decide_cost: float = 0.01,
+    decoder_rl: bool = False,
+    sft_reference: RecurrentDualTokenPolicy | None = None,
 ) -> CTDERollout:
-    snapshot = _reconstruct_behavior_root(root, actor, tokenizer, radius, plan_interval, device)
+    snapshot = _reconstruct_behavior_root(
+        root, actor, tokenizer, radius, plan_interval, device, stop_threshold=stop_threshold,
+    )
     count = len(snapshot.world.positions)
     sequences: list[list[DecisionTransition]] = [[] for _ in range(count)]
     pending: list[DecisionTransition | None] = [None] * count
@@ -177,7 +447,6 @@ def collect_ctde_rollout(
     totals_goal_age = 0.0
 
     for _ in range(horizon):
-        decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
         agents = list(range(count))
         batch = _policy_inputs(snapshot, agents, radius, device)
         hidden_before = snapshot.recurrent_hidden
@@ -185,16 +454,46 @@ def collect_ctde_rollout(
             hidden_before = torch.zeros(
                 count, actor.config.hidden_dim, dtype=batch["goal"].dtype, device=device,
             )
-        logits, states, _ = actor(
+        logits, states, stop_logits = actor(
             batch["patch"], batch["goal"], batch["dynamic"], batch["distance"],
             hidden=hidden_before, return_state=True,
         )
         snapshot.recurrent_hidden = states.detach()
+        # Tick-level bookkeeping: this tick's state is the "next state" of
+        # every pending token's last decoded atom (the world has moved on
+        # from that atom's execution), giving the low-level PPO its
+        # bootstrap V_L(s_{t+1}, z).
+        for agent, transition in enumerate(pending):
+            if transition is not None and len(transition.decode_next_states) < len(transition.decode_actions):
+                transition.decode_next_states.append(states[agent].detach().cpu())
+        # Stepwise semantics: the stop head ends running tokens on this tick's
+        # states, then idle agents decide immediately (no plan boundary), and
+        # surviving running tokens get one decoded atom appended.
+        stopped = _stop_completed(snapshot, stop_logits, stop_threshold, tokenizer.config.max_len)
+        # Record this tick's stop decision for every running token so the RL
+        # update can optimize the termination policy (token-level advantage).
+        # The stop decision fires BEFORE the token ends, so this tick belongs
+        # to the pending token; the new token issued below starts recording
+        # next tick.
+        stopped_set = set(stopped)
+        for agent, transition in enumerate(pending):
+            if transition is not None:
+                logit = float(stop_logits[agent].detach())
+                triggered = agent in stopped_set
+                transition.stop_states.append(states[agent].detach().cpu())
+                transition.stop_triggered.append(triggered)
+                # Numerically stable log-prob directly from the logit: once
+                # the head saturates, sigmoid(logit) is exactly 0.0/1.0 and
+                # math.log(0.0) raises a domain error (observed at iter 63).
+                logp = float(F.logsigmoid(torch.tensor(logit if triggered else -logit)))
+                transition.stop_old_logps.append(logp)
+        decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
         active = torch.as_tensor(
             [not exhausted for exhausted in snapshot.world.exhausted], dtype=torch.bool, device=device,
         )
         values, contexts = critic.values(states.detach(), active)
 
+        decoded_this_tick: set[int] = set()
         if decisions:
             rows = torch.as_tensor(decisions, dtype=torch.long, device=device)
             decision_logits = logits.index_select(0, rows)
@@ -202,6 +501,16 @@ def collect_ctde_rollout(
             codes = distribution.sample()
             log_probs = distribution.log_prob(codes)
             decision_batch = {name: value.index_select(0, rows) for name, value in batch.items()}
+            sft_logp = None
+            if sft_reference is not None:
+                # The reference joint is already a normalized log-probability
+                # distribution (sum of per-head log_softmax), so it anchors
+                # the KL penalty directly without re-normalization.
+                sft_logp = sft_reference(
+                    decision_batch["patch"], decision_batch["goal"], decision_batch["dynamic"],
+                    decision_batch["distance"], hidden=hidden_before.index_select(0, rows),
+                )
+            row_of = {agent: row for row, agent in enumerate(decisions)}
             for row, agent in enumerate(decisions):
                 transition = DecisionTransition(
                     patch=decision_batch["patch"][row].detach().cpu(),
@@ -215,22 +524,84 @@ def collect_ctde_rollout(
                     local_state=states[agent].detach().cpu(),
                     global_context=contexts[agent].detach().cpu(),
                 )
+                if sft_logp is not None:
+                    transition.sft_logp = sft_logp[row].detach().cpu()
                 sequences[agent].append(transition)
                 pending[agent] = transition
-            _issue_codes(
-                snapshot, decisions, codes, tokenizer, decision_batch, states.index_select(0, rows),
-            )
+            if decoder_rl:
+                # Sample the first atom and record its conditioning so the
+                # joint PPO update can train the decoder with the token's
+                # advantage. The frame is cat(patch, dynamic, distance).
+                first = _sample_first_atoms(
+                    snapshot, decisions, codes, tokenizer, decision_batch,
+                    states.index_select(0, rows),
+                )
+                for agent, (action, logp) in first.items():
+                    row = row_of[agent]
+                    pending[agent].decode_frames.append(
+                        torch.cat((
+                            decision_batch["patch"][row], decision_batch["dynamic"][row],
+                            decision_batch["distance"][row],
+                        ), 0).detach().cpu(),
+                    )
+                    pending[agent].decode_states.append(states[agent].detach().cpu())
+                    pending[agent].decode_actions.append(action)
+                    pending[agent].decode_old_logps.append(logp)
+                    decoded_this_tick.add(agent)
+            else:
+                _issue_codes(
+                    snapshot, decisions, codes, tokenizer, decision_batch, states.index_select(0, rows),
+                )
+        if decoder_rl:
+            appended = _sample_running_steps(snapshot, agents, tokenizer, batch, states)
+            for agent, (action, logp) in appended.items():
+                transition = pending[agent]
+                if transition is None:
+                    # The token predates the rollout window (restored by
+                    # _reconstruct_behavior_root); its atoms execute but have
+                    # no transition in this rollout, like the stop records.
+                    continue
+                transition.decode_frames.append(
+                    torch.cat((
+                        batch["patch"][agent], batch["dynamic"][agent],
+                        batch["distance"][agent],
+                    ), 0).detach().cpu(),
+                )
+                transition.decode_states.append(states[agent].detach().cpu())
+                transition.decode_actions.append(action)
+                transition.decode_old_logps.append(logp)
+                decoded_this_tick.add(agent)
+        else:
+            _append_running_steps(snapshot, agents, tokenizer, batch, states)
 
         proposed = [
-            WAIT if actions is None else actions[snapshot.cursors[agent]]
+            WAIT if actions is None or snapshot.cursors[agent] >= len(actions)
+            else actions[snapshot.cursors[agent]]
             for agent, actions in enumerate(snapshot.active_actions)
         ]
         stats = _safe_executor_tick(snapshot, proposed, tokenizer.config.max_len, stall_threshold)
         rewards = reward_scale * _individual_tick_rewards(stats, reward_weights)
+        decision_set = set(decisions) if decide_cost else set()
         for agent, transition in enumerate(pending):
             if transition is not None:
-                transition.reward += float(rewards[agent])
+                # High-level option return accumulates tick rewards with
+                # per-tick discount: R_j^H = sum_i gamma^i * r_{t_j+i}.
+                tick_reward = float(rewards[agent])
+                if agent in decision_set:
+                    # Decision cost: re-deciding is not free. Without it the
+                    # terminal policy collapses to per-tick decisions
+                    # (token_policy_mean_length -> ~2, throughput halved).
+                    # It is a high-level charge for choosing a new token:
+                    # the decoder does not decide when tokens are issued, so
+                    # the cost never enters the tick-level reward below.
+                    tick_reward -= decide_cost
+                transition.reward += (gamma ** transition.duration) * tick_reward
                 transition.duration += 1
+                if agent in decoded_this_tick:
+                    transition.decode_rewards.append(float(rewards[agent]))
+                    transition.decode_safety.append(
+                        float(stats.per_agent_safety_intervention[agent]),
+                    )
         totals += (
             stats.completions, stats.progress, stats.safety_interventions, stats.stalls,
         )
@@ -246,6 +617,14 @@ def collect_ctde_rollout(
         final_batch["patch"], final_batch["goal"], final_batch["dynamic"],
         final_batch["distance"], hidden=final_hidden, return_state=True,
     )
+    # Entries decoded on the final tick never saw a following tick; their
+    # next state is the final forward's state.
+    for agent, transition in enumerate(pending):
+        if transition is not None:
+            while len(transition.decode_next_states) < len(transition.decode_actions):
+                transition.decode_next_states.append(final_states[agent].detach().cpu())
+            if len(transition.decode_rewards) != len(transition.decode_actions):
+                raise RuntimeError("decode reward/action alignment broken for agent %d" % agent)
     active = torch.as_tensor(
         [not exhausted for exhausted in snapshot.world.exhausted], dtype=torch.bool, device=device,
     )
@@ -278,6 +657,62 @@ def _stack_rollouts(rollouts: list[CTDERollout], device: torch.device) -> dict[s
     })
     advantages = batch["advantages"]
     batch["advantages"] = (advantages - advantages.mean()) / advantages.std(unbiased=False).clamp_min(1e-6)
+    # Flatten per-tick stop supervision across tokens. Every tick of a token
+    # shares the token's (already normalized) advantage, so the termination
+    # policy learns "this token turned out good -> keep it running / stop
+    # where it stopped" against the same baseline as the code distribution.
+    stop_states: list[torch.Tensor] = []
+    stop_triggered: list[bool] = []
+    stop_old_logps: list[float] = []
+    stop_advantages: list[float] = []
+    for index, item in enumerate(transitions):
+        for tick in range(len(item.stop_states)):
+            stop_states.append(item.stop_states[tick])
+            stop_triggered.append(item.stop_triggered[tick])
+            stop_old_logps.append(item.stop_old_logps[tick])
+            stop_advantages.append(float(batch["advantages"][index]))
+    if stop_states:
+        batch["stop_states"] = torch.stack(stop_states).to(device)
+        batch["stop_triggered"] = torch.as_tensor(
+            stop_triggered, dtype=torch.bool, device=device,
+        )
+        batch["stop_old_logps"] = torch.as_tensor(
+            stop_old_logps, dtype=torch.float32, device=device,
+        )
+        batch["stop_advantages"] = torch.as_tensor(
+            stop_advantages, dtype=torch.float32, device=device,
+        )
+    # Joint decoder RL: one decode batch entry per decoded atom (first atoms
+    # and appended atoms, in chronological order). decode_tokens maps each
+    # entry back to its parent transition, whose normalized advantage is
+    # shared by the joint PPO ratio and whose code re-derives the geometry
+    # and coordination conditioning for the decoder recomputation.
+    if any(item.decode_actions for item in transitions):
+        decode_frames: list[torch.Tensor] = []
+        decode_states: list[torch.Tensor] = []
+        decode_actions: list[int] = []
+        decode_old_logps: list[float] = []
+        decode_rewards: list[float] = []
+        decode_next_states: list[torch.Tensor] = []
+        decode_tokens: list[int] = []
+        for index, item in enumerate(transitions):
+            for tick in range(len(item.decode_actions)):
+                decode_frames.append(item.decode_frames[tick])
+                decode_states.append(item.decode_states[tick])
+                decode_actions.append(item.decode_actions[tick])
+                decode_old_logps.append(item.decode_old_logps[tick])
+                decode_rewards.append(item.decode_rewards[tick])
+                decode_next_states.append(item.decode_next_states[tick])
+                decode_tokens.append(index)
+        batch["decode_frames"] = torch.stack(decode_frames).to(device)
+        batch["decode_states"] = torch.stack(decode_states).to(device)
+        batch["decode_actions"] = torch.as_tensor(decode_actions, dtype=torch.long, device=device)
+        batch["decode_old_logps"] = torch.as_tensor(decode_old_logps, dtype=torch.float32, device=device)
+        batch["decode_rewards"] = torch.as_tensor(decode_rewards, dtype=torch.float32, device=device)
+        batch["decode_next_states"] = torch.stack(decode_next_states).to(device)
+        batch["decode_tokens"] = torch.as_tensor(decode_tokens, dtype=torch.long, device=device)
+    if any(item.sft_logp is not None for item in transitions):
+        batch["sft_logp"] = torch.stack([item.sft_logp for item in transitions]).to(device)
     return batch
 
 
@@ -325,6 +760,7 @@ def measure_policy_divergence(
     horizon: int = 64,
     sample_size: int = 4,
     seed: int = 0,
+    stop_threshold: float = 0.5,
 ) -> dict:
     """Top-1 token disagreement and full-policy KL against a reference.
 
@@ -339,44 +775,43 @@ def measure_policy_divergence(
     kl_sum = 0.0
     kl_rounds = 0
     for root in chosen:
-        snapshot = _reconstruct_behavior_root(root, actor, tokenizer, radius, plan_interval, device)
+        snapshot = _reconstruct_behavior_root(
+            root, actor, tokenizer, radius, plan_interval, device, stop_threshold=stop_threshold,
+        )
         count = len(snapshot.world.positions)
         for _ in range(horizon):
-            decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
             batch = _policy_inputs(snapshot, list(range(count)), radius, device)
             hidden = snapshot.recurrent_hidden
             if hidden is None:
                 hidden = torch.zeros(count, actor.config.hidden_dim, dtype=batch["goal"].dtype, device=device)
-            logits, states, _ = actor(
+            logits, states, stop_logits = actor(
                 batch["patch"], batch["goal"], batch["dynamic"], batch["distance"],
                 hidden=hidden, return_state=True,
             )
             snapshot.recurrent_hidden = states.detach()
-            if not decisions:
-                proposed = [
-                    WAIT if actions is None else actions[snapshot.cursors[agent]]
-                    for agent, actions in enumerate(snapshot.active_actions)
-                ]
-                _safe_executor_tick(snapshot, proposed, tokenizer.config.max_len, stall_threshold)
-                continue
-            rows = torch.as_tensor(decisions, dtype=torch.long, device=device)
-            decision_batch = {name: value.index_select(0, rows) for name, value in batch.items()}
-            reference_logits = reference(
-                decision_batch["patch"], decision_batch["goal"], decision_batch["dynamic"],
-                decision_batch["distance"], hidden=hidden.index_select(0, rows),
-            )
-            decision_logits = logits.index_select(0, rows)
-            round_disagreements, round_kl = _logits_difference(decision_logits, reference_logits)
-            disagreements += round_disagreements
-            kl_sum += round_kl
-            decisions_total += len(decisions)
-            kl_rounds += 1
-            _issue_codes(
-                snapshot, decisions, decision_logits.argmax(-1), tokenizer,
-                decision_batch, states.index_select(0, rows),
-            )
+            _stop_completed(snapshot, stop_logits, stop_threshold, tokenizer.config.max_len)
+            decisions = _decision_agents(snapshot, tokenizer.config.max_len, plan_interval)
+            if decisions:
+                rows = torch.as_tensor(decisions, dtype=torch.long, device=device)
+                decision_batch = {name: value.index_select(0, rows) for name, value in batch.items()}
+                reference_logits = reference(
+                    decision_batch["patch"], decision_batch["goal"], decision_batch["dynamic"],
+                    decision_batch["distance"], hidden=hidden.index_select(0, rows),
+                )
+                decision_logits = logits.index_select(0, rows)
+                round_disagreements, round_kl = _logits_difference(decision_logits, reference_logits)
+                disagreements += round_disagreements
+                kl_sum += round_kl
+                decisions_total += len(decisions)
+                kl_rounds += 1
+                _issue_codes(
+                    snapshot, decisions, decision_logits.argmax(-1), tokenizer,
+                    decision_batch, states.index_select(0, rows),
+                )
+            _append_running_steps(snapshot, list(range(count)), tokenizer, batch, states)
             proposed = [
-                WAIT if actions is None else actions[snapshot.cursors[agent]]
+                WAIT if actions is None or snapshot.cursors[agent] >= len(actions)
+                else actions[snapshot.cursors[agent]]
                 for agent, actions in enumerate(snapshot.active_actions)
             ]
             _safe_executor_tick(snapshot, proposed, tokenizer.config.max_len, stall_threshold)
@@ -480,7 +915,7 @@ def validate_ctde_checkpoint(
     from .pogema_benchmark import _load_benchmark
     from .pogema_integration import TokenLMAPFConfig, TokenLMAPFInference
 
-    val_path = run_dir / "models" / "policy_event_prefix_ctde_val.pt"
+    val_path = run_dir / "models" / "policy_event_ctde_val.pt"
     val_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(actor.checkpoint(), val_path)
     benchmark_root = Path(full_config.get("pogema", {}).get("benchmark_root", "pogema-benchmark"))
@@ -488,14 +923,12 @@ def validate_ctde_checkpoint(
     inference = full_config.get("evaluation", {})
     controller = TokenLMAPFInference(TokenLMAPFConfig(
         name="TokenLMAPF",
-        tokenizer_path=str(run_dir / "models" / "tokenizer_event_prefix.pt"),
+        tokenizer_path=str(run_dir / "models" / "tokenizer_event.pt"),
         policy_path=str(val_path),
         patch_radius=int(full_config["data"]["patch_radius"]),
-        plan_interval=int(full_config.get("ctde", {}).get("plan_interval", 5)),
         inference_threads=int(inference.get("inference_threads", 1)),
         device=str(inference.get("inference_device", device)),
-        interrupt_threshold=float(inference.get("interrupt_threshold", 0.5)),
-        interrupt_min_ticks=int(inference.get("interrupt_min_ticks", 1)),
+        stop_threshold=float(inference.get("stop_threshold", 0.5)),
     ))
     jobs = _validation_jobs(full_config)
     steps = int(inference.get("steps", 128))
@@ -574,6 +1007,10 @@ def train_ctde(
     and analysis; it never enters the individual reward.
     """
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    # Lazy import inside the trainer (dynamic_training pulls in datasets and
+    # geometry helpers); no cycle today, but keep it local to train_ctde.
+    from torch.utils.data import DataLoader
+    from .dynamic_training import RecurrentContextDataset, SegmentDataset, _tokenizer_step
     actor = load_dynamic_policy(str(policy_path), device)
     critic = CentralizedIndividualCritic(
         actor.config.hidden_dim, int(cfg.get("critic_hidden_dim", 256)),
@@ -584,13 +1021,43 @@ def train_ctde(
     val_patience = int(cfg.get("val_patience", 4))
     if val_every > 0 and full_config is None:
         raise ValueError("ctde.val_every > 0 requires the full config (validation scenario split)")
+    decoder_rl = bool(cfg.get("decoder_rl", False))
+    # Two-level RL scheme (high-level code PPO / low-level decoder PPO split,
+    # each with its own ratio and advantage). rl_stage selects who trains:
+    #   off            — plain option-level CTDE (decoder frozen)
+    #   joint          — legacy joint-ratio code+decoder PPO (control experiment)
+    #   decoder_only   — tick-level decoder PPO, policy/stop/codebooks frozen
+    #   policy_only    — option-level code PPO, decoder/codebooks frozen
+    #   joint_twolevel — both, with two separate ratios and advantages
+    rl_stage = str(cfg.get("rl_stage", "joint" if decoder_rl else "off"))
+    if rl_stage not in ("off", "joint", "decoder_only", "policy_only", "joint_twolevel"):
+        raise ValueError(f"unknown ctde.rl_stage {rl_stage!r} (off|joint|decoder_only|policy_only|joint_twolevel)")
+    code_active = rl_stage in ("joint", "policy_only", "joint_twolevel")
+    decoder_active = rl_stage in ("joint", "decoder_only", "joint_twolevel")
+    train_stop_head = bool(cfg.get("train_stop_head", True))
+    kl_policy_weight = float(cfg.get("kl_policy_weight", 0.0))
+    kl_decoder_weight = float(cfg.get("kl_decoder_weight", 0.0))
+    # Frozen supervised references: the actor and tokenizer were just loaded
+    # from their SFT checkpoints, so deep copies taken now are exactly the
+    # SFT policy and SFT decoder (KL anchors). The policy anchor is only
+    # needed when the code distribution actually trains.
     sft_reference = None
-    if val_every > 0:
-        sft_reference = load_dynamic_policy(str(policy_path), device)
+    if (code_active and kl_policy_weight > 0) or val_every > 0:
+        sft_reference = copy.deepcopy(actor).eval()
+    reference_tokenizer = None
+    if decoder_active:
+        reference_tokenizer = copy.deepcopy(tokenizer).eval()
+        tokenizer.eval()
 
     backbone = list(actor.shared_context.parameters())
     backbone_ids = {id(parameter) for parameter in backbone}
-    heads = [parameter for parameter in actor.parameters() if id(parameter) not in backbone_ids]
+    # The stop head participates in RL (termination policy trained with the
+    # token-level advantage); only the shared GRU backbone keeps the scaled
+    # learning rate so the SFT code distribution is not destabilized.
+    heads = [
+        parameter for parameter in actor.parameters()
+        if id(parameter) not in backbone_ids
+    ]
     actor_lr = float(cfg.get("actor_learning_rate", 1e-5))
     actor_optimizer = torch.optim.AdamW([
         {"params": backbone, "lr": actor_lr * float(cfg.get("backbone_lr_scale", 0.1))},
@@ -599,9 +1066,73 @@ def train_ctde(
     critic_optimizer = torch.optim.AdamW(
         critic.parameters(), lr=float(cfg.get("critic_learning_rate", 3e-4)),
     )
-    checkpoint = run_dir / "models" / "policy_event_prefix_ctde.pt"
-    best_checkpoint = run_dir / "models" / "policy_event_prefix_ctde_best.pt"
-    best_critic_path = run_dir / "models" / "critic_event_prefix_ctde_best.pt"
+    decoder_optimizer = None
+    decoder_param_list: list[nn.Parameter] = []
+    if decoder_active:
+        # Decoder RL optimizes only the decode side of the tokenizer; the
+        # encode side (shared_context GRU, latents, action encoder) stays at
+        # its SFT values. The backbone CNN is excluded: it is frozen too
+        # (gradients flow but the optimizer never updates it), so the actor's
+        # observation encoder is not fought over by the two optimizers.
+        if rl_stage == "joint":
+            # Legacy joint-ratio control: codebooks participate.
+            decoder_modules = [
+                tokenizer.memory_projection, tokenizer.code_tokens, tokenizer.context_projection,
+                tokenizer.film, tokenizer.decoder_norm, tokenizer.decoder, tokenizer.action_head,
+                tokenizer.geometry_codebook, tokenizer.coordination_codebook,
+            ]
+        else:
+            # Two-level scheme: the geometry/coordination codebooks stay
+            # frozen at their SFT values, so the code->behavior binding
+            # (token semantics) is never optimized away while the decoder
+            # adapts to the online state distribution.
+            decoder_modules = [
+                tokenizer.memory_projection, tokenizer.code_tokens, tokenizer.context_projection,
+                tokenizer.film, tokenizer.decoder_norm, tokenizer.decoder, tokenizer.action_head,
+            ]
+        decoder_param_list = [
+            parameter for module in decoder_modules for parameter in module.parameters()
+        ]
+        decoder_optimizer = torch.optim.AdamW(
+            decoder_param_list, lr=float(cfg.get("decoder_lr", 1e-4)),
+        )
+    low_critic = None
+    low_critic_optimizer = None
+    if rl_stage in ("decoder_only", "joint_twolevel"):
+        code_dim = (
+            tokenizer.config.geometry_embedding_dim + tokenizer.config.coordination_embedding_dim
+        )
+        low_critic = LowLevelCritic(
+            actor.config.hidden_dim, code_dim,
+            int(cfg.get("low_critic_hidden_dim", 128)),
+        ).to(device)
+        low_critic_optimizer = torch.optim.AdamW(
+            low_critic.parameters(), lr=float(cfg.get("low_critic_learning_rate", 3e-4)),
+        )
+    # SFT replay: a small stream of expert segments whose full supervised
+    # tokenizer loss (reconstruction + margin + cycle...) is mixed into the
+    # decoder optimizer, keeping the token semantics alive while RL adapts
+    # the decoder to the online state distribution.
+    recon_loader = None
+    recon_weight = float(cfg.get("recon_weight", 0.0))
+    if recon_weight > 0 and rl_stage in ("decoder_only", "joint_twolevel"):
+        if full_config is None:
+            raise ValueError("ctde.recon_weight > 0 requires the full config (tokenizer data settings)")
+        tokenizer_cfg = full_config.get("tokenizer", {})
+        data_cfg = full_config.get("data", {})
+        segments = SegmentDataset(
+            data_dir / f"segments_event_train.jsonl", int(data_cfg.get("max_segment_len", 8)),
+        )
+        dataset = RecurrentContextDataset(
+            segments, int(tokenizer_cfg.get("burn_in", 4)), int(tokenizer_cfg.get("recurrence", 8)),
+        )
+        recon_loader = DataLoader(
+            dataset, batch_size=int(cfg.get("recon_batch_size", 64)),
+            shuffle=True, num_workers=0, drop_last=True,
+        )
+    checkpoint = run_dir / "models" / "policy_event_ctde.pt"
+    best_checkpoint = run_dir / "models" / "policy_event_ctde_best.pt"
+    best_critic_path = run_dir / "models" / "critic_event_ctde_best.pt"
     training_checkpoint = run_dir / "models" / "ctde_training.pt"
     metrics_path = run_dir / "metrics" / "ctde.json"
     validation_path = run_dir / "metrics" / "ctde_validation.json"
@@ -618,6 +1149,18 @@ def train_ctde(
         critic.load_state_dict(state["critic_state"])
         actor_optimizer.load_state_dict(state["actor_optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
+        if decoder_optimizer is not None:
+            if state.get("tokenizer_state") is not None:
+                tokenizer.load_state_dict(state["tokenizer_state"])
+            if state.get("decoder_optimizer") is not None:
+                decoder_optimizer.load_state_dict(state["decoder_optimizer"])
+                decoder_optimizer.param_groups[0]["lr"] = float(cfg.get("decoder_lr", 1e-4))
+        if low_critic is not None:
+            if state.get("low_critic_state") is not None:
+                low_critic.load_state_dict(state["low_critic_state"])
+            if state.get("low_critic_optimizer") is not None:
+                low_critic_optimizer.load_state_dict(state["low_critic_optimizer"])
+                low_critic_optimizer.param_groups[0]["lr"] = float(cfg.get("low_critic_learning_rate", 3e-4))
         metrics = list(state.get("metrics", []))
         start_iteration = int(state["iteration"]) + 1
         actor_optimizer.param_groups[0]["lr"] = actor_lr * float(cfg.get("backbone_lr_scale", 0.1))
@@ -648,6 +1191,7 @@ def train_ctde(
     gamma = float(cfg.get("gamma", 0.99))
     gae_lambda = float(cfg.get("gae_lambda", 0.95))
     plan_interval = int(cfg.get("plan_interval", 5))
+    stop_threshold = float(cfg.get("stop_threshold", 0.5))
     stall_threshold = int(cfg.get("stall_threshold", 4))
 
     for iteration in range(start_iteration, int(cfg.get("iterations", 200)) + 1):
@@ -662,6 +1206,9 @@ def train_ctde(
             root, behavior, critic, tokenizer, patch_radius, rollout_horizon,
             stall_threshold, plan_interval, cfg.get("reward", {}),
             float(cfg.get("reward_scale", 0.1)), gamma, gae_lambda, device,
+            stop_threshold=stop_threshold,
+            decide_cost=float(cfg.get("decision_cost", 0.01)),
+            decoder_rl=decoder_active, sft_reference=sft_reference,
         ) for root in chosen_roots]
         batch = _stack_rollouts(rollouts, device)
         sample_count = len(batch["actions"])
@@ -671,7 +1218,16 @@ def train_ctde(
         # eval mode does not disable gradients.
         actor.eval(); critic.train()
         actor_losses = []; value_losses = []; entropies = []; clip_fractions = []; approx_kls = []
-        for _ in range(int(cfg.get("ppo_epochs", 4))):
+        stop_losses = []
+        policy_kls = []; decoder_kls = []; decoder_samples = 0
+        tick_advs = []; low_critic_losses = []; recon_losses = []
+        stop_count = int(batch.get("stop_states", torch.empty(0)).shape[0])
+        decode_count = int(batch.get("decode_tokens", torch.empty(0)).shape[0])
+        patch_channels = batch["patch"].shape[1]
+        # Option-level PPO over decision transitions (the code distribution).
+        # In decoder_only the frozen SFT policy drives the rollouts, so this
+        # loop does not run and only the low-level PPO below updates.
+        for _ in range(int(cfg.get("ppo_epochs", 4)) if code_active else 0):
             order = torch.randperm(sample_count, device=device)
             for start in range(0, sample_count, minibatch_size):
                 index = order[start:start + minibatch_size]
@@ -686,16 +1242,82 @@ def train_ctde(
                 logp = distribution.log_prob(batch["actions"].index_select(0, index))
                 old_logp = batch["old_logp"].index_select(0, index)
                 advantages = batch["advantages"].index_select(0, index)
-                ratio = (logp - old_logp).exp()
+                # Joint ratio: exp((new-old) code logp + sum over this token's
+                # decoded atoms of (new-old) decoder logp). The decoder part
+                # is recomputed with the current tokenizer parameters under
+                # the stored conditioning, so the token's advantage reaches
+                # both the code distribution and the decoding behavior.
+                joint_diff = logp - old_logp
+                decoder_kl = None
+                if rl_stage == "joint" and decode_count:
+                    present = torch.zeros(sample_count, dtype=torch.bool, device=device)
+                    present[index] = True
+                    dec_mask = present[batch["decode_tokens"]]
+                    if bool(dec_mask.any()):
+                        decoder_samples += int(dec_mask.sum())
+                        dec_parent = batch["actions"][batch["decode_tokens"][dec_mask]]
+                        gc, cc = tokenizer.split_codes(dec_parent)
+                        frame = batch["decode_frames"][dec_mask]
+                        dec_logits = tokenizer.decode_step(
+                            patch=frame[:, :patch_channels],
+                            distance=frame[:, 2 * patch_channels:],
+                            geometry=tokenizer.geometry_codebook(gc),
+                            coordination=tokenizer.coordination_codebook(cc),
+                            dynamic=frame[:, patch_channels:2 * patch_channels],
+                            recurrent_context=batch["decode_states"][dec_mask],
+                        )
+                        dec_dist = torch.distributions.Categorical(logits=dec_logits)
+                        dec_logp = dec_dist.log_prob(batch["decode_actions"][dec_mask])
+                        dec_diff = dec_logp - batch["decode_old_logps"][dec_mask]
+                        position_of = torch.full((sample_count,), -1, dtype=torch.long, device=device)
+                        position_of[index] = torch.arange(len(index), device=device)
+                        joint_diff.scatter_add_(
+                            0, position_of[batch["decode_tokens"][dec_mask]], dec_diff,
+                        )
+                        if kl_decoder_weight > 0:
+                            # KL(actor-decoder || SFT decoder): the reference
+                            # tokenizer is a frozen copy, so this anchors the
+                            # decoded distribution against codebook drift
+                            # while the reward steers it.
+                            with torch.no_grad():
+                                ref_gc, ref_cc = reference_tokenizer.split_codes(dec_parent)
+                                ref_logits = reference_tokenizer.decode_step(
+                                    patch=frame[:, :patch_channels],
+                                    distance=frame[:, 2 * patch_channels:],
+                                    geometry=reference_tokenizer.geometry_codebook(ref_gc),
+                                    coordination=reference_tokenizer.coordination_codebook(ref_cc),
+                                    dynamic=frame[:, patch_channels:2 * patch_channels],
+                                    recurrent_context=batch["decode_states"][dec_mask],
+                                )
+                            decoder_kl = (
+                                dec_dist.probs
+                                * (dec_dist.logits.log_softmax(-1) - ref_logits.log_softmax(-1))
+                            ).sum(-1).mean()
+                ratio = joint_diff.exp()
                 surrogate = torch.minimum(
                     ratio * advantages,
                     ratio.clamp(1.0 - clip, 1.0 + clip) * advantages,
                 )
                 actor_loss = -surrogate.mean() - entropy_weight * distribution.entropy().mean()
+                policy_kl = None
+                if kl_policy_weight > 0 and "sft_logp" in batch:
+                    policy_kl = (
+                        distribution.probs
+                        * (distribution.logits.log_softmax(-1) - batch["sft_logp"].index_select(0, index))
+                    ).sum(-1).mean()
+                    actor_loss = actor_loss + kl_policy_weight * policy_kl
+                if decoder_kl is not None:
+                    actor_loss = actor_loss + kl_decoder_weight * decoder_kl
                 actor_optimizer.zero_grad(set_to_none=True)
+                if rl_stage == "joint":
+                    decoder_optimizer.zero_grad(set_to_none=True)
                 actor_loss.backward()
                 nn.utils.clip_grad_norm_(actor.parameters(), max_grad_norm)
+                if rl_stage == "joint":
+                    nn.utils.clip_grad_norm_(decoder_param_list, max_grad_norm)
                 actor_optimizer.step()
+                if rl_stage == "joint":
+                    decoder_optimizer.step()
 
                 values = critic(
                     batch["local_state"].index_select(0, index),
@@ -714,16 +1336,156 @@ def train_ctde(
                     entropies.append(float(distribution.entropy().mean()))
                     clip_fractions.append(float(((ratio - 1).abs() > clip).float().mean()))
                     approx_kls.append(float((old_logp - logp).mean()))
+                    if policy_kl is not None:
+                        policy_kls.append(float(policy_kl))
+                    if decoder_kl is not None:
+                        decoder_kls.append(float(decoder_kl))
+            # Termination policy: PPO on the Bernoulli stop decision of every
+            # running tick, sharing the owning token's normalized advantage.
+            # Per-tick states are rollout-detached, so gradients stay inside
+            # the stop head; the shared backbone is steered by the code PPO.
+            # train_stop_head=false freezes the SFT stop head (decision timing
+            # stays expert-aligned while Plan A trains code + decoder).
+            if train_stop_head and stop_count:
+                stop_order = torch.randperm(stop_count, device=device)
+                for start in range(0, stop_count, minibatch_size):
+                    s_index = stop_order[start:start + minibatch_size]
+                    stop_logits = actor.stop_head(
+                        batch["stop_states"].index_select(0, s_index),
+                    ).squeeze(-1)
+                    triggered = batch["stop_triggered"].index_select(0, s_index)
+                    new_logp = torch.where(
+                        triggered,
+                        nn.functional.logsigmoid(stop_logits),
+                        nn.functional.logsigmoid(-stop_logits),
+                    )
+                    old_logp = batch["stop_old_logps"].index_select(0, s_index)
+                    advantages = batch["stop_advantages"].index_select(0, s_index)
+                    ratio = (new_logp - old_logp).exp()
+                    surrogate = torch.minimum(
+                        ratio * advantages,
+                        ratio.clamp(1.0 - clip, 1.0 + clip) * advantages,
+                    )
+                    sigma = torch.sigmoid(stop_logits)
+                    entropy = (
+                        -sigma * torch.log(sigma.clamp_min(1e-8))
+                        - (1.0 - sigma) * torch.log((1.0 - sigma).clamp_min(1e-8))
+                    )
+                    stop_loss = -surrogate.mean() - entropy_weight * entropy.mean()
+                    actor_optimizer.zero_grad(set_to_none=True)
+                    stop_loss.backward()
+                    nn.utils.clip_grad_norm_(actor.parameters(), max_grad_norm)
+                    actor_optimizer.step()
+                    with torch.no_grad():
+                        stop_losses.append(float(stop_loss))
+
+        # Low-level (tick-level) PPO: one transition per decoded atom, with
+        # its own advantage A_t = r_t + γ V_L(s_{t+1}, z) − V_L(s_t, z) from
+        # the low-level critic and its own ratio — never combined with the
+        # option ratio (a joint ratio grows variance with token length and
+        # mis-credits the segment-start return to every later action).
+        if rl_stage in ("decoder_only", "joint_twolevel") and decode_count:
+            values, tick_advantages = _tick_level_gae(
+                batch, tokenizer, low_critic, gamma, gae_lambda,
+            )
+            code_embeddings = _decode_code_embeddings(batch, tokenizer)
+            for _ in range(int(cfg.get("decoder_ppo_epochs", 4))):
+                order = torch.randperm(decode_count, device=device)
+                for start in range(0, decode_count, minibatch_size):
+                    index = order[start:start + minibatch_size]
+                    dec_parent = batch["actions"][batch["decode_tokens"][index]]
+                    gc, cc = tokenizer.split_codes(dec_parent)
+                    frame = batch["decode_frames"][index]
+                    dec_logits = tokenizer.decode_step(
+                        patch=frame[:, :patch_channels],
+                        distance=frame[:, 2 * patch_channels:],
+                        geometry=tokenizer.geometry_codebook(gc),
+                        coordination=tokenizer.coordination_codebook(cc),
+                        dynamic=frame[:, patch_channels:2 * patch_channels],
+                        recurrent_context=batch["decode_states"][index],
+                    )
+                    dec_dist = torch.distributions.Categorical(logits=dec_logits)
+                    dec_logp = dec_dist.log_prob(batch["decode_actions"][index])
+                    ratio = (dec_logp - batch["decode_old_logps"][index]).exp()
+                    tick_adv = tick_advantages[index]
+                    surrogate = torch.minimum(
+                        ratio * tick_adv,
+                        ratio.clamp(1.0 - clip, 1.0 + clip) * tick_adv,
+                    )
+                    decoder_loss = -surrogate.mean()
+                    if kl_decoder_weight > 0:
+                        with torch.no_grad():
+                            ref_gc, ref_cc = reference_tokenizer.split_codes(dec_parent)
+                            ref_logits = reference_tokenizer.decode_step(
+                                patch=frame[:, :patch_channels],
+                                distance=frame[:, 2 * patch_channels:],
+                                geometry=reference_tokenizer.geometry_codebook(ref_gc),
+                                coordination=reference_tokenizer.coordination_codebook(ref_cc),
+                                dynamic=frame[:, patch_channels:2 * patch_channels],
+                                recurrent_context=batch["decode_states"][index],
+                            )
+                        decoder_kl = (
+                            dec_dist.probs
+                            * (dec_dist.logits.log_softmax(-1) - ref_logits.log_softmax(-1))
+                        ).sum(-1).mean()
+                        decoder_loss = decoder_loss + kl_decoder_weight * decoder_kl
+                    decoder_optimizer.zero_grad(set_to_none=True)
+                    decoder_loss.backward()
+                    nn.utils.clip_grad_norm_(decoder_param_list, max_grad_norm)
+                    decoder_optimizer.step()
+                    with torch.no_grad():
+                        decoder_samples += int(len(index))
+                        tick_advs.append(float(tick_adv.mean()))
+                        if kl_decoder_weight > 0:
+                            decoder_kls.append(float(decoder_kl))
+            # Low-level critic: regression on the tick-level returns
+            # (this iteration's V_L values + GAE advantages).
+            returns = values + tick_advantages
+            for _ in range(int(cfg.get("low_critic_epochs", 4))):
+                order = torch.randperm(decode_count, device=device)
+                for start in range(0, decode_count, minibatch_size):
+                    index = order[start:start + minibatch_size]
+                    predicted = low_critic(
+                        batch["decode_states"].index_select(0, index),
+                        code_embeddings.index_select(0, index),
+                    )
+                    low_loss = nn.functional.smooth_l1_loss(
+                        predicted, returns.index_select(0, index),
+                    )
+                    low_critic_optimizer.zero_grad(set_to_none=True)
+                    low_loss.backward()
+                    nn.utils.clip_grad_norm_(low_critic.parameters(), max_grad_norm)
+                    low_critic_optimizer.step()
+                    with torch.no_grad():
+                        low_critic_losses.append(float(low_loss))
+            # SFT replay: a small amount of the original expert supervision
+            # (reconstruction/margin/cycle) keeps the code->behavior binding
+            # alive while RL adapts the decoder to the online distribution.
+            if recon_loader is not None:
+                # The tokenizer is kept in eval mode for decoder_only; both
+                # RNNs (shared GRUCell + action_encoder GRU) run under cuDNN,
+                # whose backward requires training mode. Flip the whole model:
+                # the encoder stays frozen by optimizer selection (gradients
+                # flow, no update) — same contract as the excluded backbone.
+                tokenizer.train()
+                recon_output = _tokenizer_step(tokenizer, next(iter(recon_loader)), device)
+                decoder_optimizer.zero_grad(set_to_none=True)
+                (recon_weight * recon_output["loss"]).backward()
+                nn.utils.clip_grad_norm_(decoder_param_list, max_grad_norm)
+                decoder_optimizer.step()
+                tokenizer.eval()
+                with torch.no_grad():
+                    recon_losses.append(float(recon_output["loss"]))
 
         rewards = [transition.reward for rollout in rollouts for transition in rollout.transitions]
         row = {
             "iteration": iteration,
             "samples": sample_count,
-            "actor_loss": float(np.mean(actor_losses)),
-            "value_loss": float(np.mean(value_losses)),
-            "entropy": float(np.mean(entropies)),
-            "clip_fraction": float(np.mean(clip_fractions)),
-            "approx_kl": float(np.mean(approx_kls)),
+            "actor_loss": float(np.mean(actor_losses)) if actor_losses else 0.0,
+            "value_loss": float(np.mean(value_losses)) if value_losses else 0.0,
+            "entropy": float(np.mean(entropies)) if entropies else 0.0,
+            "clip_fraction": float(np.mean(clip_fractions)) if clip_fractions else 0.0,
+            "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
             "individual_reward_mean": float(np.mean(rewards)),
             "individual_reward_std": float(np.std(rewards)),
             "completion_per_tick": float(sum(x.completions for x in rollouts) / sum(x.ticks for x in rollouts)),
@@ -732,6 +1494,16 @@ def train_ctde(
             "stall_per_tick": float(sum(x.stalls for x in rollouts) / sum(x.ticks for x in rollouts)),
             "mean_goal_age": float(sum(x.mean_goal_age for x in rollouts) / len(rollouts)),
             "mean_token_duration": float(batch["durations"].mean()),
+            "stop_policy_loss": float(np.mean(stop_losses)) if stop_losses else 0.0,
+            "stop_trigger_rate": (
+                float(batch["stop_triggered"].float().mean()) if stop_count else 0.0
+            ),
+            "policy_kl": float(np.mean(policy_kls)) if policy_kls else 0.0,
+            "decoder_kl": float(np.mean(decoder_kls)) if decoder_kls else 0.0,
+            "decoder_samples": decoder_samples,
+            "tick_adv_mean": float(np.mean(tick_advs)) if tick_advs else 0.0,
+            "low_critic_loss": float(np.mean(low_critic_losses)) if low_critic_losses else 0.0,
+            "recon_loss": float(np.mean(recon_losses)) if recon_losses else 0.0,
             "agent_counts": [x.num_agents for x in rollouts],
             "iteration_runtime": time.perf_counter() - started,
         }
@@ -747,7 +1519,7 @@ def train_ctde(
                 stall_threshold, device,
                 horizon=int(cfg.get("val_divergence_horizon", 64)),
                 sample_size=int(cfg.get("val_divergence_roots", 4)),
-                seed=seed,
+                seed=seed, stop_threshold=stop_threshold,
             )
             divergence_best = None
             if best_checkpoint.exists():
@@ -757,7 +1529,7 @@ def train_ctde(
                     stall_threshold, device,
                     horizon=int(cfg.get("val_divergence_horizon", 64)),
                     sample_size=int(cfg.get("val_divergence_roots", 4)),
-                    seed=seed,
+                    seed=seed, stop_threshold=stop_threshold,
                 )
             improved, patience, early_stopped = _checkpoint_decision(
                 best_val_throughput, validation["throughput"], patience, val_patience,
@@ -796,6 +1568,15 @@ def train_ctde(
                     "critic_state": critic.state_dict(),
                     "actor_optimizer": actor_optimizer.state_dict(),
                     "critic_optimizer": critic_optimizer.state_dict(),
+                    "tokenizer_state": tokenizer.state_dict() if decoder_optimizer is not None else None,
+                    "tokenizer_config": asdict(tokenizer.config) if decoder_optimizer is not None else None,
+                    "decoder_optimizer": (
+                        decoder_optimizer.state_dict() if decoder_optimizer is not None else None
+                    ),
+                    "low_critic_state": low_critic.state_dict() if low_critic is not None else None,
+                    "low_critic_optimizer": (
+                        low_critic_optimizer.state_dict() if low_critic_optimizer is not None else None
+                    ),
                 })
             validation_history.append({key: row[key] for key in (
                 "iteration", "val_throughput", "val_runtime", "val_by_agents",
@@ -828,20 +1609,31 @@ def train_ctde(
                 "critic_state": critic.state_dict(),
                 "actor_optimizer": actor_optimizer.state_dict(),
                 "critic_optimizer": critic_optimizer.state_dict(),
+                "tokenizer_state": tokenizer.state_dict() if decoder_optimizer is not None else None,
+                "tokenizer_config": asdict(tokenizer.config) if decoder_optimizer is not None else None,
+                "decoder_optimizer": (
+                    decoder_optimizer.state_dict() if decoder_optimizer is not None else None
+                ),
+                "low_critic_state": low_critic.state_dict() if low_critic is not None else None,
+                "low_critic_optimizer": (
+                    low_critic_optimizer.state_dict() if low_critic_optimizer is not None else None
+                ),
                 "metrics": metrics,
                 "best": best_snapshot,
             }, training_checkpoint)
 
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     torch.save(actor.checkpoint(), checkpoint)
-    torch.save(critic.checkpoint(), checkpoint.with_name("critic_event_prefix_ctde.pt"))
+    torch.save(critic.checkpoint(), checkpoint.with_name("critic_event_ctde.pt"))
+    if low_critic is not None:
+        torch.save(low_critic.checkpoint(), checkpoint.with_name("low_critic_event_ctde.pt"))
     if best_snapshot is not None and best_checkpoint.exists():
         # Checkpoint selection: the canonical final files carry the
         # best-validation actor, not the last training iteration, so the
         # standard evaluate command measures the selected policy.
         shutil.copy2(best_checkpoint, checkpoint)
-        shutil.copy2(best_critic_path, checkpoint.with_name("critic_event_prefix_ctde.pt"))
-    val_path = run_dir / "models" / "policy_event_prefix_ctde_val.pt"
+        shutil.copy2(best_critic_path, checkpoint.with_name("critic_event_ctde.pt"))
+    val_path = run_dir / "models" / "policy_event_ctde_val.pt"
     val_path.unlink(missing_ok=True)
     final_iteration = int(metrics[-1]["iteration"]) if metrics else 0
     torch.save({
@@ -850,9 +1642,26 @@ def train_ctde(
         "critic_state": critic.state_dict(),
         "actor_optimizer": actor_optimizer.state_dict(),
         "critic_optimizer": critic_optimizer.state_dict(),
+        "tokenizer_state": tokenizer.state_dict() if decoder_optimizer is not None else None,
+        "decoder_optimizer": (
+            decoder_optimizer.state_dict() if decoder_optimizer is not None else None
+        ),
         "metrics": metrics,
         "best": best_snapshot,
     }, training_checkpoint)
+    if decoder_optimizer is not None:
+        # The RL-refined decoder is the tokenizer used online; persist it over
+        # the SFT tokenizer (backed up) so the standard evaluate command
+        # measures the joint policy, not a silent SFT mix.
+        tokenizer_path = run_dir / "models" / "tokenizer_event.pt"
+        sft_backup = run_dir / "models" / "tokenizer_event_sft.bak"
+        if not sft_backup.exists():
+            shutil.copy2(tokenizer_path, sft_backup)
+        torch.save(tokenizer.checkpoint(), tokenizer_path)
+        print(json.dumps({
+            "tokenizer_persisted": str(tokenizer_path),
+            "tokenizer_sft_backup": str(sft_backup),
+        }), flush=True)
     result = {
         "config": cfg,
         "iterations": metrics,
