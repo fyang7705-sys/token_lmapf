@@ -218,10 +218,13 @@ def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
         for seg_start, length in segments:
             tick = history_len + seg_start
             patch = frames_t[0, tick]
+            segment_actions = torch.from_numpy(
+                focal_actions[seg_start : seg_start + length][None]
+            ).to(device=device, dtype=torch.long)
             _, _, gc, _, _, cc, _ = twin.encode(
                 patch[:1][None],
                 patch[2:][None],
-                torch.tensor([focal_actions[seg_start : seg_start + length]], device=device, dtype=torch.long),
+                segment_actions,
                 torch.tensor([length], device=device, dtype=torch.long),
                 dynamic=patch[1:2][None],
                 context_sequence=frames_t[:, : tick + 1],

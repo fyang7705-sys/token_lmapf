@@ -48,6 +48,10 @@ if Extra is not None:
         # and append time. Mirrors _safe_prefix_path's static checks; dynamic
         # conflicts still go to the PIBT executor.
         decode_legality_mask: bool = False
+        # If a goal is visible in the local patch, bias decoder logits toward
+        # actions that reduce the precomputed distance-to-goal field.
+        goal_visible_override: bool = False
+        goal_visible_bias: float = 5.0
         # Ablation gate: 0 never issues policy tokens (pure one-step PIBT
         # fill). Any other value is meaningless as a commit cap now — stepwise
         # decoding commits exactly one atom per decision.
@@ -209,6 +213,7 @@ class TokenLMAPFInference:
         self.soft_collision_action_reverts = 0
         self.policy_inference_runtime = 0.0
         self.decoder_runtime = 0.0
+        self.goal_visible_overrides = 0
         self.pibt_runtime = 0.0
         self.last_policy_agents: list[int] = []
         self.recurrent_hidden: torch.Tensor | None = None
@@ -674,7 +679,7 @@ class TokenLMAPFInference:
             self.shuffle_action_changes.append(
                 float((decoded.argmax(-1) != orig_logits.argmax(-1)).float().mean())
             )
-        first_actions = self._legal_action_logits(decoded, observations, agents).argmax(-1)
+        first_actions = self._decoder_action_logits(decoded, observations, agents).argmax(-1)
         return {
             agent: [
                 CandidateToken(
@@ -803,6 +808,46 @@ class TokenLMAPFInference:
             )
         return masked
 
+    def _goal_visible_action_logits(
+        self, logits: torch.Tensor, observations: list[dict], agents: list[int]
+    ) -> torch.Tensor:
+        if not getattr(self.cfg, "goal_visible_override", False):
+            return logits
+        adjusted = logits.clone()
+        bias = float(getattr(self.cfg, "goal_visible_bias", 5.0))
+        for row, agent in enumerate(agents):
+            state = self.states[agent]
+            px, py = state.position
+            gx, gy = state.goal
+            if max(abs(gx - px), abs(gy - py)) > self.cfg.patch_radius:
+                continue
+            field = self.global_distance_fields.get(state.goal)
+            if field is None:
+                continue
+            current = float(field[px, py])
+            if not np.isfinite(current):
+                continue
+            progress = []
+            for action in range(NUM_ACTIONS):
+                if len(self._safe_prefix_path(observations[agent], state.position, (action,))[0]) != 1:
+                    progress.append(float("-inf"))
+                    continue
+                nx, ny = apply_action(state.position, action)
+                next_distance = float(field[nx, ny])
+                progress.append(current - next_distance if np.isfinite(next_distance) else float("-inf"))
+            progress_t = torch.tensor(progress, device=adjusted.device, dtype=adjusted.dtype)
+            if torch.isfinite(progress_t).any() and int(progress_t.argmax()) != int(logits[row].argmax()):
+                self.goal_visible_overrides += 1
+            adjusted[row] = adjusted[row] + bias * progress_t
+        return adjusted
+
+    def _decoder_action_logits(
+        self, logits: torch.Tensor, observations: list[dict], agents: list[int]
+    ) -> torch.Tensor:
+        return self._goal_visible_action_logits(
+            self._legal_action_logits(logits, observations, agents), observations, agents,
+        )
+
     def _decode_running_steps(self, observations: list[dict], fallback: set[int]) -> None:
         """Append one decoded atom to every running policy token this tick.
 
@@ -853,7 +898,7 @@ class TokenLMAPFInference:
             termination = None
         self.decoder_runtime += time.perf_counter() - start
         for row, (agent, action) in enumerate(zip(
-            running, self._legal_action_logits(logits, observations, running).argmax(-1).tolist()
+            running, self._decoder_action_logits(logits, observations, running).argmax(-1).tolist()
         )):
             state = self.states[agent]
             active = state.active
@@ -1325,6 +1370,7 @@ class TokenLMAPFInference:
             "token_soft_collision_action_reverts": float(self.soft_collision_action_reverts),
             "token_policy_runtime": self.policy_inference_runtime,
             "token_decoder_runtime": self.decoder_runtime,
+            "token_goal_visible_overrides": float(self.goal_visible_overrides),
             "token_pibt_runtime": self.pibt_runtime,
             "shuffle_logit_delta": float(np.mean(self.shuffle_logit_deltas)) if self.shuffle_logit_deltas else 0.0,
             "shuffle_action_change_rate": float(np.mean(self.shuffle_action_changes)) if self.shuffle_action_changes else 0.0,

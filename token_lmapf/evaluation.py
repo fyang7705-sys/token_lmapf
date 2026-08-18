@@ -240,6 +240,8 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             # happens at the first tick after a stop fires (idle = decision).
             stop_threshold=float(evaluation.get("stop_threshold", 0.5)),
             decode_legality_mask=bool(evaluation.get("decode_legality_mask", False)),
+            goal_visible_override=bool(evaluation.get("goal_visible_override", False)),
+            goal_visible_bias=float(evaluation.get("goal_visible_bias", 5.0)),
             token_commit_cap=evaluation.get("token_commit_cap"),
             fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
             # Phase-2 oracle evaluation: code_source replaces the policy's
@@ -289,9 +291,9 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
                 controller_factories.append((
                     f"Shuffled-{str(shuffle_mode).capitalize()}", lambda c=shuffled: c,
                 ))
-        else:
-            shuffled = make_token_controller("shuffled", "segment")
-            controller_factories.append(("Shuffled", lambda: shuffled))
+        # else:
+        #     shuffled = make_token_controller("shuffled", "segment")
+        #     controller_factories.append(("Shuffled", lambda: shuffled))
     rows: list[dict] = []
     animations: list[str] = []
     jobs = list(_native_jobs(config))
