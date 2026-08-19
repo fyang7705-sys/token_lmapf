@@ -126,22 +126,26 @@ def _decoder_rl_update(
         mini = _stack_branches([branches[index] for index in indices[lo : lo + batch_size]], device)
         out = system.unroll(
             mini["frames"], mini["codes"], mini["actions"], mini["termination"],
-            mini["covered"], mini["segment_starts"], decode_codes="labels",
+            mini["covered"], mini["segment_starts"], decode_codes="policy",
             return_action_logits=True,
         )
         logits = out.get("action_logits")
         rows = out.get("action_rows")
         if logits is None or rows is None or int(rows.numel()) == 0:
             continue
-        rewards = _decoder_rl_rewards(mini, rows, logits.argmax(-1), progress_weight, invalid_penalty)
-        loss = -(torch.log_softmax(logits, -1).gather(1, logits.argmax(-1, keepdim=True)).squeeze(-1) * rewards.detach()).mean()
+        distribution = torch.distributions.Categorical(logits=logits)
+        sampled_actions = distribution.sample()
+        log_prob = distribution.log_prob(sampled_actions)
+        progress, invalid = _decoder_rl_reward_terms(mini, rows, sampled_actions)
+        rewards = progress_weight * progress - invalid_penalty * invalid.float()
+        loss = -(log_prob * rewards.detach()).mean()
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
         totals["loss"] += float(loss.detach())
-        totals["progress"] += float(rewards.mean().detach())
-        totals["invalid"] += float((rewards < -0.5 * invalid_penalty).float().mean().detach()) if invalid_penalty > 0 else 0.0
+        totals["progress"] += float(progress.mean().detach())
+        totals["invalid"] += float(invalid.float().mean().detach())
         totals["count"] += float(rows.numel())
         totals["steps"] += 1.0
     return {
@@ -151,16 +155,18 @@ def _decoder_rl_update(
     }
 
 
-def _decoder_rl_rewards(
+
+def _decoder_rl_reward_terms(
     batch: dict,
     rows: torch.Tensor,
     actions: torch.Tensor,
-    progress_weight: float,
-    invalid_penalty: float,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     frames = batch["frames"]
     flat_frames = frames.reshape(frames.shape[0] * frames.shape[1], *frames.shape[2:])
-    distance = flat_frames.index_select(0, rows)[:, 2]
+    distance_source = batch["raw_distances"]
+    distance = distance_source.reshape(
+        distance_source.shape[0] * distance_source.shape[1], *distance_source.shape[2:]
+    ).index_select(0, rows)
     center = distance.shape[-1] // 2
     before = distance[:, center, center]
     coords = torch.tensor(
@@ -179,8 +185,10 @@ def _decoder_rl_rewards(
     if int(valid_rows.numel()) > 0:
         invalid_static = patch[valid_rows, xs[valid_rows], ys[valid_rows]] > 0.5
         invalid[valid_rows] |= invalid_static
-    progress = torch.where(invalid, torch.zeros_like(before), before - after)
-    return progress_weight * progress - invalid_penalty * invalid.float()
+    limit = float(np.iinfo(np.int32).max)
+    reachable = (before < limit) & (after < limit)
+    progress = torch.where(invalid | ~reachable, torch.zeros_like(before), before - after)
+    return progress, invalid
 
 
 def _rhcr(observations: list[dict], horizon: int) -> tuple["RHCRInference", list[int]]:
@@ -221,6 +229,10 @@ def _branch_observations(positions, targets, grid, streams):
     ]
 
 
+def _raw_distance_patch(field: np.ndarray, position: tuple[int, int], radius: int) -> np.ndarray:
+    return extract_patch(field, position, radius, pad=np.iinfo(np.int32).max).astype(np.float32)
+
+
 def _agent_frame(
     grid: np.ndarray,
     positions: list[tuple[int, int]],
@@ -255,6 +267,7 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
     grid = np.asarray(anchor["grid"], dtype=np.uint8)
     focal = int(anchor["focal"])
     exec_frames = np.asarray(anchor["exec_frames"], dtype=np.float32)
+    exec_raw_distances = np.asarray(anchor["exec_raw_distances"], dtype=np.float32)
     history_len = int(exec_frames.shape[0])
     horizon = int(horizon)
     radius = int(radius)
@@ -285,8 +298,10 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
 
     field = distance_field(grid, targets[focal])
     frames = np.zeros((horizon, 3, 2 * radius + 1, 2 * radius + 1), dtype=np.float32)
+    raw_distances = np.zeros((horizon, 2 * radius + 1, 2 * radius + 1), dtype=np.float32)
     for tick in range(horizon):
         frames[tick] = _agent_frame(grid, trajectories[tick + 1], targets, focal, radius, field)
+        raw_distances[tick] = _raw_distance_patch(field, trajectories[tick + 1][focal], radius)
 
     focal_actions = [tick[focal] for tick in all_actions]
     focal_positions = [trajectory[focal] for trajectory in trajectories[: horizon + 1]]
@@ -298,6 +313,7 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
 
     return {
         "frames": np.concatenate((exec_frames, frames[:length]), axis=0),
+        "raw_distances": np.concatenate((exec_raw_distances, raw_distances[:length]), axis=0),
         "focal_actions": np.asarray(focal_actions[:length], dtype=np.int64),
         "segments": segments,
         "history_len": history_len,
@@ -307,6 +323,7 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
 def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
     """Encode replay segments with the frozen twin tokenizer in the main process."""
     frames_np = np.asarray(replay["frames"], dtype=np.float32)
+    raw_distances_np = np.asarray(replay["raw_distances"], dtype=np.float32)
     focal_actions = np.asarray(replay["focal_actions"], dtype=np.int64)
     segments = [(int(start), int(length)) for start, length in replay["segments"]]
     history_len = int(replay["history_len"])
@@ -343,6 +360,7 @@ def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
 
     return {
         "frames": frames_t[0],
+        "raw_distances": torch.from_numpy(raw_distances_np).to(device),
         "codes": codes, "actions": actions, "termination": termination,
         "covered": covered, "segment_starts": starts,
         "history_len": history_len,
@@ -381,6 +399,7 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
     ticks = [branch["frames"].shape[0] for branch in branches]
     max_ticks = max(ticks)
     frames = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[1:])
+    raw_distances = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[2:])
     codes = torch.zeros(len(branches), max_ticks, dtype=torch.long)
     actions = torch.zeros(len(branches), max_ticks, dtype=torch.long)
     termination = torch.zeros(len(branches), max_ticks)
@@ -389,6 +408,7 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
     for row, branch in enumerate(branches):
         tick_count = branch["frames"].shape[0]
         frames[row, :tick_count] = branch["frames"]
+        raw_distances[row, :tick_count] = branch["raw_distances"]
         codes[row, :tick_count] = branch["codes"]
         actions[row, :tick_count] = branch["actions"]
         termination[row, :tick_count] = branch["termination"]
@@ -396,6 +416,7 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
         starts[row, :tick_count] = branch["segment_starts"]
     return {
         "frames": frames.to(device), "codes": codes.to(device),
+        "raw_distances": raw_distances.to(device),
         "actions": actions.to(device), "termination": termination.to(device),
         "covered": covered.to(device), "segment_starts": starts.to(device),
     }
@@ -473,6 +494,7 @@ def collect_online_anchors(
         controller.prepare(observations)
         streams = [obs["global_lifelong_targets_xy"] for obs in observations]
         exec_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
+        exec_raw_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
         rewards = dones = info = None
         tick_iter = tqdm(
             range(steps), desc=f"online rollout ticks {job_index + 1}/{len(jobs)}",
@@ -484,8 +506,12 @@ def collect_online_anchors(
             current_targets = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
             grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
             for agent in range(num_agents):
+                field = distance_field(grid, current_targets[agent])
                 exec_histories[agent].append(
-                    _agent_frame(grid, actual, current_targets, agent, int(config["data"]["patch_radius"]))
+                    _agent_frame(grid, actual, current_targets, agent, int(config["data"]["patch_radius"]), field)
+                )
+                exec_raw_histories[agent].append(
+                    _raw_distance_patch(field, actual[agent], int(config["data"]["patch_radius"]))
                 )
             observations, rewards, terminated, truncated, info = env.step(actions)
             dones = [bool(a or b) for a, b in zip(terminated, truncated)]
@@ -501,6 +527,7 @@ def collect_online_anchors(
                         "grid": grid,
                         "focal": agent,
                         "exec_frames": np.stack(exec_histories[agent], axis=0),
+                        "exec_raw_distances": np.stack(exec_raw_histories[agent], axis=0),
                     })
                 if progress and hasattr(tick_iter, "set_postfix"):
                     tick_iter.set_postfix(anchors=len(anchors))
@@ -563,6 +590,7 @@ def _collect_online_anchor_job(args) -> list[dict]:
     controller.prepare(observations)
     streams = [obs["global_lifelong_targets_xy"] for obs in observations]
     exec_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
+    exec_raw_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
     anchors: list[dict] = []
     rewards = dones = info = None
     tick_iter = tqdm(
@@ -574,8 +602,12 @@ def _collect_online_anchor_job(args) -> list[dict]:
         current_targets = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
         grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
         for agent in range(num_agents):
+            field = distance_field(grid, current_targets[agent])
             exec_histories[agent].append(
-                _agent_frame(grid, actual, current_targets, agent, int(config["data"]["patch_radius"]))
+                _agent_frame(grid, actual, current_targets, agent, int(config["data"]["patch_radius"]), field)
+            )
+            exec_raw_histories[agent].append(
+                _raw_distance_patch(field, actual[agent], int(config["data"]["patch_radius"]))
             )
         observations, rewards, terminated, truncated, info = env.step(actions)
         dones = [bool(a or b) for a, b in zip(terminated, truncated)]
@@ -591,6 +623,7 @@ def _collect_online_anchor_job(args) -> list[dict]:
                     "grid": grid,
                     "focal": agent,
                     "exec_frames": np.stack(exec_histories[agent], axis=0),
+                    "exec_raw_distances": np.stack(exec_raw_histories[agent], axis=0),
                 })
             if progress and hasattr(tick_iter, "set_postfix"):
                 tick_iter.set_postfix(anchors=len(anchors))
