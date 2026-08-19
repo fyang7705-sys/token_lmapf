@@ -170,7 +170,7 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps({"ctde_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
         if command == "train-online-dual-sft":
             # Offline SFT of the online-dual system (docs/onlineML.md §4.2):
-            # continuous expert trajectories, both GRUs, decoder termination.
+            # continuous expert trajectories, both GRUs, policy termination.
             # The dual system initializes from the tokenizer/SFT-policy of a
             # completed legacy run (online_sft.source_run); the new run dir
             # holds no tokenizer/policy checkpoints of its own.

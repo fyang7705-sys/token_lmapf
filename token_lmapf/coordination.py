@@ -19,7 +19,7 @@ class CandidateToken:
     # without consulting the stop head (oracle duration replaces the learned
     # stop decision).
     oracle_remaining: int | None = None
-    # Online-dual mode: the decoder's termination head fired on the first
+    # Online-dual mode: the policy termination head fired on the first
     # decoded atom, so the token ends right after it (no stepwise append).
     terminate_after: bool = False
 
@@ -32,7 +32,7 @@ class ActiveToken:
     source: TokenSource
     progress: float
     cursor: int = 0
-    # Online-dual mode: the decoder termination head fired on the last
+    # Online-dual mode: the policy termination head fired on the last
     # decoded atom — once this atom executes, the token ends and the agent
     # re-decides (no stop-head check, no further stepwise appends).
     terminate_after: bool = False

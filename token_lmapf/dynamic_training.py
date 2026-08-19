@@ -599,6 +599,7 @@ def _online_dual_metrics(system, loader: DataLoader, device: torch.device) -> di
     sums = {
         "high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0,
         "high_accuracy": 0.0, "action_accuracy": 0.0, "termination_accuracy": 0.0,
+        "policy_termination_positive_rate": 0.0,
     }
     counts = {"high": 0, "action": 0, "term": 0}
     for batch in loader:
@@ -622,14 +623,18 @@ def _online_dual_metrics(system, loader: DataLoader, device: torch.device) -> di
         if term_count:
             sums["termination_loss"] += float(out["termination_loss"]) * term_count
             sums["termination_accuracy"] += float(out["termination_accuracy"]) * term_count
+            sums["policy_termination_positive_rate"] += float(out.get("policy_termination_positive_rate", 0.0)) * term_count
             counts["term"] += term_count
     return {
         "high_loss": sums["high_loss"] / max(counts["high"], 1),
         "action_loss": sums["action_loss"] / max(counts["action"], 1),
         "termination_loss": sums["termination_loss"] / max(counts["term"], 1),
+        "policy_termination_loss": sums["termination_loss"] / max(counts["term"], 1),
         "high_accuracy": sums["high_accuracy"] / max(counts["high"], 1),
         "action_accuracy": sums["action_accuracy"] / max(counts["action"], 1),
         "termination_accuracy": sums["termination_accuracy"] / max(counts["term"], 1),
+        "policy_termination_accuracy": sums["termination_accuracy"] / max(counts["term"], 1),
+        "policy_termination_positive_rate": sums["policy_termination_positive_rate"] / max(counts["term"], 1),
     }
 
 
@@ -678,6 +683,7 @@ def train_online_dual_sft(
     optimizer = torch.optim.AdamW(
         [p for p in system.parameters() if p.requires_grad], lr=float(cfg.get("learning_rate", 3e-4))
     )
+    action_loss_weight = float(cfg.get("action_loss_weight", 1.0))
     termination_weight = float(cfg.get("termination_weight", 1.0))
     checkpoint = run_dir / "models" / f"online_dual_{method}.pt"
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -697,6 +703,7 @@ def train_online_dual_sft(
                 batch["termination"].to(device, non_blocking=device.type == "cuda"),
                 batch["covered"].to(device, non_blocking=device.type == "cuda"),
                 batch["segment_starts"].to(device, non_blocking=device.type == "cuda"),
+                action_loss_weight=action_loss_weight,
                 termination_weight=termination_weight,
             )
             out["loss"].backward()

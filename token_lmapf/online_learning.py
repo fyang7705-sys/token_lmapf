@@ -9,9 +9,8 @@ One iteration:
     run a short expert horizon, cut only the first segment by the same event
     rule as the offline data, and encode it with the frozen twin tokenizer on
     the SFT context path.
-3.  Alternate updates over the branch batch: low level (GRU_L + decoder +
-    action/termination heads) and high level (GRU_H + token heads) use
-    independently configured epochs and learning rates.
+3.  Train policy imitation on branch labels, then optionally run the decoder
+    RL v1 action-head update with progress/static rewards.
 
 Branches never touch the real rollout �?the temporary RHCR is destroyed
 after labelling, so the stateful-RHCR drift of the phase-2/3 mixed
@@ -31,7 +30,7 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from .constants import apply_action
+from .constants import NUM_ACTIONS, apply_action
 from .dynamic_models import load_online_dual
 from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
 from .pogema_integration import _oracle_segment
@@ -42,9 +41,12 @@ from .training import seed_everything
 # tokenizer encoder is frozen by construction (the twin is a copy).
 LOW_LEVEL = (
     "gru_l.", "context_projection.", "memory_projection.", "code_tokens.",
-    "film.", "decoder.", "decoder_norm.", "action_head.", "termination_head.",
+    "film.", "decoder.", "decoder_norm.", "action_head.",
 )
-HIGH_LEVEL = ("gru_h.", "geometry_head.", "coordination_head.", "geometry_embedding.")
+HIGH_LEVEL = (
+    "gru_h.", "geometry_head.", "coordination_head.", "geometry_embedding.",
+    "policy_termination_head.",
+)
 
 
 def _save_system(system, twin, path: Path) -> None:
@@ -63,7 +65,7 @@ def _freeze_phase(system: torch.nn.Module, phase: str, freeze_termination: bool 
     """Freeze one branch; ``phase="low"`` trains the low level and freezes
     the high level, ``phase="high"`` the reverse.
 
-    ``freeze_termination`` keeps the decoder termination head at its SFT
+    ``freeze_termination`` keeps the policy termination head at its SFT
     behavior during low-phase updates �?r4 showed online training erodes the
     learned token length (4.69 -> 2.78 across 3 iterations) as the head
     overfits branch data; freezing it isolates that negative effect."""
@@ -74,10 +76,111 @@ def _freeze_phase(system: torch.nn.Module, phase: str, freeze_termination: bool 
         if phase == "low":
             param.requires_grad_(
                 name.startswith(LOW_LEVEL)
-                and not (freeze_termination and name.startswith("termination_head"))
+                and not (freeze_termination and name.startswith("policy_termination_head"))
             )
         else:
             param.requires_grad_(name.startswith(HIGH_LEVEL))
+
+
+def _freeze_decoder_rl(system: torch.nn.Module, trainable: str = "action_head") -> list[torch.nn.Parameter]:
+    """Freeze policy/backbone/codebooks; expose only decoder RL parameters."""
+    if trainable != "action_head":
+        raise ValueError(f"unsupported decoder_rl.trainable={trainable!r}; expected 'action_head'")
+    params: list[torch.nn.Parameter] = []
+    for name, param in system.named_parameters():
+        enable = name.startswith("action_head.")
+        param.requires_grad_(enable)
+        if enable:
+            params.append(param)
+    return params
+
+
+def _decoder_rl_update(
+    system,
+    branches: list[dict],
+    device: torch.device,
+    cfg: dict,
+    batch_size: int,
+) -> dict[str, float]:
+    decoder_cfg = cfg.get("decoder_rl", {}) or {}
+    if not bool(decoder_cfg.get("enabled", False)):
+        return {
+            "decoder_rl_loss": 0.0,
+            "decoder_rl_progress_reward": 0.0,
+            "decoder_rl_invalid_static_rate": 0.0,
+        }
+    trainable = _freeze_decoder_rl(system, str(decoder_cfg.get("trainable", "action_head")))
+    if not trainable:
+        return {
+            "decoder_rl_loss": 0.0,
+            "decoder_rl_progress_reward": 0.0,
+            "decoder_rl_invalid_static_rate": 0.0,
+        }
+    system.train()
+    optimizer = torch.optim.AdamW(trainable, lr=float(decoder_cfg.get("learning_rate", 1e-5)))
+    progress_weight = float(decoder_cfg.get("progress_weight", 1.0))
+    invalid_penalty = float(decoder_cfg.get("invalid_static_penalty", 1.0))
+    totals = {"loss": 0.0, "progress": 0.0, "invalid": 0.0, "count": 0.0, "steps": 0.0}
+    indices = torch.randperm(len(branches))
+    for lo in range(0, len(branches), batch_size):
+        mini = _stack_branches([branches[index] for index in indices[lo : lo + batch_size]], device)
+        out = system.unroll(
+            mini["frames"], mini["codes"], mini["actions"], mini["termination"],
+            mini["covered"], mini["segment_starts"], decode_codes="labels",
+            return_action_logits=True,
+        )
+        logits = out.get("action_logits")
+        rows = out.get("action_rows")
+        if logits is None or rows is None or int(rows.numel()) == 0:
+            continue
+        rewards = _decoder_rl_rewards(mini, rows, logits.argmax(-1), progress_weight, invalid_penalty)
+        loss = -(torch.log_softmax(logits, -1).gather(1, logits.argmax(-1, keepdim=True)).squeeze(-1) * rewards.detach()).mean()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        optimizer.step()
+        totals["loss"] += float(loss.detach())
+        totals["progress"] += float(rewards.mean().detach())
+        totals["invalid"] += float((rewards < -0.5 * invalid_penalty).float().mean().detach()) if invalid_penalty > 0 else 0.0
+        totals["count"] += float(rows.numel())
+        totals["steps"] += 1.0
+    return {
+        "decoder_rl_loss": totals["loss"] / max(totals["steps"], 1.0),
+        "decoder_rl_progress_reward": totals["progress"] / max(totals["steps"], 1.0),
+        "decoder_rl_invalid_static_rate": totals["invalid"] / max(totals["steps"], 1.0),
+    }
+
+
+def _decoder_rl_rewards(
+    batch: dict,
+    rows: torch.Tensor,
+    actions: torch.Tensor,
+    progress_weight: float,
+    invalid_penalty: float,
+) -> torch.Tensor:
+    frames = batch["frames"]
+    flat_frames = frames.reshape(frames.shape[0] * frames.shape[1], *frames.shape[2:])
+    distance = flat_frames.index_select(0, rows)[:, 2]
+    center = distance.shape[-1] // 2
+    before = distance[:, center, center]
+    coords = torch.tensor(
+        [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)],
+        device=distance.device, dtype=torch.long,
+    ).index_select(0, actions.clamp(0, NUM_ACTIONS - 1))
+    xs = center + coords[:, 0]
+    ys = center + coords[:, 1]
+    inside = (xs >= 0) & (xs < distance.shape[-2]) & (ys >= 0) & (ys < distance.shape[-1])
+    after = torch.zeros_like(before)
+    valid_rows = torch.nonzero(inside).squeeze(-1)
+    if int(valid_rows.numel()) > 0:
+        after[valid_rows] = distance[valid_rows, xs[valid_rows], ys[valid_rows]]
+    invalid = ~inside
+    patch = flat_frames.index_select(0, rows)[:, 0]
+    if int(valid_rows.numel()) > 0:
+        invalid_static = patch[valid_rows, xs[valid_rows], ys[valid_rows]] > 0.5
+        invalid[valid_rows] |= invalid_static
+    progress = torch.where(invalid, torch.zeros_like(before), before - after)
+    return progress_weight * progress - invalid_penalty * invalid.float()
 
 
 def _rhcr(observations: list[dict], horizon: int) -> tuple["RHCRInference", list[int]]:
@@ -605,6 +708,7 @@ def train_online_dual_online(
     anchor_sampling = str(online.get("anchor_sampling", "random"))
     learning_rate = float(online.get("learning_rate", 3e-4))
     high_learning_rate = float(online.get("high_learning_rate", learning_rate))
+    action_loss_weight = float(online.get("action_loss_weight", 1.0))
     termination_weight = float(online.get("termination_weight", 1.0))
     freeze_termination = bool(online.get("freeze_termination", False))
     probe_every = int(online.get("probe_every", 1))
@@ -693,6 +797,7 @@ def train_online_dual_online(
                     out = system.unroll(
                         mini["frames"], mini["codes"], mini["actions"],
                         mini["termination"], mini["covered"], mini["segment_starts"],
+                        action_loss_weight=action_loss_weight,
                         termination_weight=termination_weight,
                         decode_codes="labels",
                     )
@@ -708,6 +813,8 @@ def train_online_dual_online(
         low_metrics = run_phase("low", low_epochs)
         print(json.dumps({"iteration": iteration, "phase": "high", "epochs": high_epochs}))
         high_metrics = run_phase("high", high_epochs)
+        print(json.dumps({"iteration": iteration, "phase": "decoder_rl"}))
+        decoder_rl_metrics = _decoder_rl_update(system, branches, device, cfg, batch_size)
 
         system.to(device).eval()
         _save_system(system, twin, checkpoint_path)
@@ -727,6 +834,7 @@ def train_online_dual_online(
             "iteration": iteration, "n_anchors": len(anchors), "n_segments": n_segments,
             **{f"low_{k}": v for k, v in low_metrics.items()},
             **{f"high_{k}": v for k, v in high_metrics.items()},
+            **decoder_rl_metrics,
         }
         if probe_every and iteration % int(probe_every) == 0:
             probe = _probe_controller(cfg, controller, device, int(cfg["evaluation"]["steps"]))

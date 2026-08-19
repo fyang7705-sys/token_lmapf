@@ -154,9 +154,8 @@ class DynamicDualVQVAE(nn.Module):
         self.coordination_classifier = nn.Linear(config.coordination_embedding_dim, 5)
         self.cycle_geometry = nn.Linear(h, config.geometry_codebook_size)
         self.cycle_coordination = nn.Linear(h, config.coordination_codebook_size)
-        # Online-learning low branch (docs/onlineML.md): a second GRU running
-        # the whole episode with the decoder's termination head attached to
-        # the decoder feature. Both GRUs are only zeroed at episode start.
+        # Legacy tokenizer online low branch retained for old checkpoints.
+        # OnlineDualToken v1 uses policy-side termination instead.
         self.low_level_gru = nn.GRUCell(h, h)
         self.low_level_gru.load_state_dict(self.shared_context.gru.state_dict())
         self.termination_head = nn.Linear(h, 1)
@@ -461,11 +460,11 @@ def policy_from_tokenizer(tokenizer: DynamicDualVQVAE, dropout: float = 0.1) -> 
 class OnlineDualToken(nn.Module):
     """docs/onlineML.md online-learning system: one shared CNN, two GRUs.
 
-    ``GRU_H`` (copied from the SFT policy) selects codes; ``GRU_L`` (fresh,
-    initialized from the shared GRU weights) feeds the decoder, which outputs
-    the action plus a termination logit (the running token ends after the
-    action if sigmoid > 0.5). Both GRUs run the whole episode and reset only
-    at episode start; the CNN and codebooks stay frozen during online
+    ``GRU_H`` (copied from the SFT policy) selects codes and predicts token
+    termination; ``GRU_L`` (fresh, initialized from the shared GRU weights)
+    feeds the decoder, which outputs tick-level action logits only. Both GRUs
+    run the whole episode and reset only at episode start; the CNN and
+    codebooks stay frozen during online
     learning. The decoder stack (transformer, heads, code FiLM) is copied
     from the tokenizer, whose own encoder/codebooks remain the frozen
     oracle-label machinery.
@@ -498,16 +497,16 @@ class OnlineDualToken(nn.Module):
         # Frozen codebooks (code -> embedding for decode conditioning).
         self.geometry_codebook = _copy_module(tokenizer.geometry_codebook)
         self.coordination_codebook = _copy_module(tokenizer.coordination_codebook)
-        self.termination_head = nn.Linear(h, 1)
-        nn.init.constant_(self.termination_head.bias, -1.0)
+        self.policy_termination_head = nn.Linear(h, 1)
+        nn.init.constant_(self.policy_termination_head.bias, -1.0)
 
     # -- execution ---------------------------------------------------------
 
     def advance(
         self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
         h: torch.Tensor | None = None, l: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Advance both GRUs one tick; return (joint_logits, h, l, spatial).
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance both GRUs one tick; return (joint_logits, termination_logit, h, l, spatial).
 
         ``spatial`` is the backbone feature map of this tick's frame, cached
         so the decoder can reuse it without a second CNN forward.
@@ -523,16 +522,17 @@ class OnlineDualToken(nn.Module):
         geo = self.geometry_head(h)
         coord = self.coordination_head(h[:, None] + self.geometry_embedding.weight[None])
         joint = F.log_softmax(geo, -1)[:, :, None] + F.log_softmax(coord, -1)
-        return joint.flatten(1), h, l, spatial
+        termination_logit = self.policy_termination_head(h).squeeze(-1)
+        return joint.flatten(1), termination_logit, h, l, spatial
 
     def decode(
         self, spatial: torch.Tensor, geometry: torch.Tensor, coordination: torch.Tensor,
         low_state: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         """One decoder step under the already-advanced low state.
 
-        Returns ``(action_logits, termination_logit)``; the termination logit
-        answers "does the running token end after this action".
+        Returns tick-level action logits. Token termination is predicted from
+        the policy-side GRU_H state by ``policy_termination_head``.
         """
         code = torch.cat((geometry, coordination), -1)
         memory = self.memory_projection(spatial.flatten(2).transpose(1, 2))
@@ -542,7 +542,7 @@ class OnlineDualToken(nn.Module):
         gamma, beta = self.film(code).chunk(2, -1)
         query = query * (1 + gamma[:, None]) + beta[:, None]
         feature = self.decoder_norm(self.decoder(query, memory))[:, 0]
-        return self.action_head(feature), self.termination_head(feature).squeeze(-1)
+        return self.action_head(feature)
 
     # -- training ----------------------------------------------------------
 
@@ -550,9 +550,10 @@ class OnlineDualToken(nn.Module):
         self, frames: torch.Tensor, codes: torch.Tensor, actions: torch.Tensor,
         termination: torch.Tensor, covered: torch.Tensor, segment_starts: torch.Tensor,
         init_h: torch.Tensor | None = None, init_l: torch.Tensor | None = None,
-        burn_in: int = 0, termination_weight: float = 1.0,
+        burn_in: int = 0, action_loss_weight: float = 1.0, termination_weight: float = 1.0,
         decode_codes: str = "labels",
         kl_policy: torch.nn.Module | None = None, kl_weight: float = 0.0,
+        return_action_logits: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Full-sequence unroll for SFT/online imitation.
 
@@ -565,7 +566,7 @@ class OnlineDualToken(nn.Module):
         (independent single-query steps, one transformer forward over the
         covered flat batch).
 
-        ``decode_codes="labels"`` feeds the decoder/termination head the
+        ``decode_codes="labels"`` feeds the decoder the
         teacher-forced label codes; ``decode_codes="policy"`` feeds each
         covered tick the policy's own argmax code (detached), matching the
         inference-time decoder input exactly. The online low phase uses
@@ -606,10 +607,12 @@ class OnlineDualToken(nn.Module):
         rows = torch.nonzero(covered_flat).squeeze(-1)
         action_loss = termination_loss = termination_accuracy = termination_total = covered_count = 0
         action_accuracy = 0
+        action_logits = None
+        term_logits = torch.empty(0, device=frames.device)
         if len(rows):
             decode_source = codes.reshape(-1)
             if decode_codes == "policy":
-                # The decoder/termination head sees exactly what inference
+                # The decoder sees exactly what inference
                 # feeds it: the policy's own argmax code at every covered
                 # tick (detached, so the high level is not trained through
                 # the decode path).
@@ -622,16 +625,18 @@ class OnlineDualToken(nn.Module):
                     joint = (F.log_softmax(geo, -1)[:, :, None] + F.log_softmax(coord, -1)).flatten(1)
                     decode_source = joint.argmax(-1)
             gc, cc = self.split_codes(decode_source[rows])
-            features = self.decode(
+            action_logits = self.decode(
                 spatial.reshape(batch * ticks, *spatial.shape[2:]).index_select(0, rows),
                 self.geometry_codebook(gc), self.coordination_codebook(cc),
                 l_states.reshape(batch * ticks, -1).index_select(0, rows),
             )
-            action_logits, term_logits = features
             action_targets = actions.reshape(-1)[rows]
             action_loss = F.cross_entropy(action_logits, action_targets)
             action_accuracy = (action_logits.argmax(-1) == action_targets).float().mean()
             term_targets = termination.reshape(-1)[rows]
+            term_logits = self.policy_termination_head(
+                h_states.reshape(batch * ticks, -1).index_select(0, rows)
+            ).squeeze(-1)
             termination_loss = F.binary_cross_entropy_with_logits(term_logits, term_targets)
             termination_accuracy = ((term_logits > 0) == (term_targets > 0.5)).float().mean()
             termination_total = len(term_targets)
@@ -649,13 +654,22 @@ class OnlineDualToken(nn.Module):
             high_loss = F.nll_loss(joint, targets)
             high_accuracy = (joint.argmax(-1) == targets).float().mean()
             start_count = len(start_rows)
-        return {
+        result = {
             "high_loss": high_loss, "action_loss": action_loss, "termination_loss": termination_loss,
-            "loss": high_loss + action_loss + termination_weight * termination_loss,
+            "loss": high_loss + action_loss_weight * action_loss + termination_weight * termination_loss,
+            "policy_termination_loss": termination_loss,
             "termination_accuracy": termination_accuracy, "high_accuracy": high_accuracy,
+            "policy_termination_accuracy": termination_accuracy,
             "action_accuracy": action_accuracy,
             "termination_total": termination_total, "covered_count": covered_count, "start_count": start_count,
+            "policy_termination_positive_rate": (
+                (torch.sigmoid(term_logits) > 0.5).float().mean() if len(rows) else 0
+            ),
         }
+        if return_action_logits:
+            result["action_logits"] = action_logits
+            result["action_rows"] = rows
+        return result
 
     def split_codes(self, codes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return torch.div(codes, self.tokenizer_config.coordination_codebook_size, rounding_mode="floor"), (
@@ -695,6 +709,8 @@ def load_online_dual(
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     if checkpoint.get("architecture") != "online_dual":
         raise ValueError("expected an online_dual checkpoint")
+    if not any(key.startswith("policy_termination_head.") for key in checkpoint["state_dict"]):
+        raise ValueError("online_dual checkpoint predates policy-side termination; rerun SFT")
     tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
     policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
     system = OnlineDualToken(tokenizer, policy)
@@ -745,10 +761,9 @@ def load_dynamic_tokenizer(path: str, device: torch.device | str = "cpu") -> Dyn
     if checkpoint.get("architecture") != "dynamic_dual":
         raise ValueError("expected a dynamic_dual tokenizer checkpoint")
     model = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["config"]))
-    # Pre-online-learning checkpoints predate the low-level GRU and the
-    # decoder termination head; initialize those from the shared GRU and a
-    # fresh head respectively (docs/onlineML.md: both GRUs init from the
-    # shared GRU weights).
+    # Pre-online-learning checkpoints predate the low-level GRU and legacy
+    # tokenizer termination head; initialize those from the shared GRU and a
+    # fresh head respectively.
     missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
     if any("low_level_gru" in name for name in missing):
         # Constructor copied the then-random shared GRU; re-copy after the

@@ -30,7 +30,7 @@ if Extra is not None:
         # Online-dual system (docs/onlineML.md §8): when set, loads the
         # dual-GRU checkpoint instead of the legacy tokenizer+policy pair.
         # The system owns both GRUs, the shared CNN and the decoder; token
-        # endings come from the decoder's termination head (no stop head).
+        # endings come from the policy-side termination head.
         system_path: str = ""
         patch_radius: int = 5
         inference_threads: int = 1
@@ -563,10 +563,9 @@ class TokenLMAPFInference:
         start = time.perf_counter()
         if self.system is not None:
             # Online-dual: one shared-CNN forward, both GRUs advance. The
-            # policy GRU state selects the next code; the decoder GRU state
-            # conditions the next atom (docs/onlineML.md §8). No stop head —
-            # token endings come from the decoder's termination head.
-            logits, state, low_state, spatial = self.system.advance(
+            # policy GRU state selects the next code and predicts token
+            # termination; the decoder GRU state conditions the next atom.
+            logits, policy_termination, state, low_state, spatial = self.system.advance(
                 patches, dynamics, distances,
                 self.recurrent_hidden, self.low_recurrent_hidden,
             )
@@ -576,7 +575,7 @@ class TokenLMAPFInference:
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
                 "logits": logits, "state": state, "low_state": low_state,
-                "spatial": spatial,
+                "spatial": spatial, "policy_termination": policy_termination,
             }
         else:
             logits, state, stop = self.policy(
@@ -635,12 +634,13 @@ class TokenLMAPFInference:
         zero_codes = shuffle_reference is not None and self.cfg.shuffle_mode == "zero"
         start = time.perf_counter()
         if self.system is not None:
-            decoded, termination = self.system.decode(
+            decoded = self.system.decode(
                 frame["spatial"].index_select(0, rows),
                 torch.zeros_like(self.system.geometry_codebook(gc)) if zero_codes else self.system.geometry_codebook(gc),
                 torch.zeros_like(self.system.coordination_codebook(cc)) if zero_codes else self.system.coordination_codebook(cc),
                 frame["low_state"].index_select(0, rows),
             )
+            termination = frame["policy_termination"].index_select(0, rows)
         else:
             decoded = self.tokenizer.decode_step(
                 frame["patches"].index_select(0, rows),
@@ -660,7 +660,7 @@ class TokenLMAPFInference:
             # executor or the environment fallback is masking the code.
             ogc, occ = self.tokenizer.split_codes(shuffle_reference)
             if self.system is not None:
-                orig_logits, _ = self.system.decode(
+                orig_logits = self.system.decode(
                     frame["spatial"].index_select(0, rows),
                     self.system.geometry_codebook(ogc),
                     self.system.coordination_codebook(occ),
@@ -878,14 +878,16 @@ class TokenLMAPFInference:
         start = time.perf_counter()
         if self.system is not None:
             # Online-dual: one decode step under the current frame's spatial
-            # features and the decoder-GRU state; the termination head says
-            # whether the token ends after this atom (docs/onlineML.md §3).
-            logits, termination = self.system.decode(
+            # features and the decoder-GRU state. The policy-side
+            # termination logit for the same tick decides whether the token
+            # ends after this atom.
+            logits = self.system.decode(
                 frame["spatial"].index_select(0, rows),
                 self.system.geometry_codebook(gc),
                 self.system.coordination_codebook(cc),
                 frame["low_state"].index_select(0, rows),
             )
+            termination = frame["policy_termination"].index_select(0, rows)
         else:
             logits = self.tokenizer.decode_step(
                 frame["patches"].index_select(0, rows),
@@ -1153,13 +1155,13 @@ class TokenLMAPFInference:
                     # A policy token with all committed atoms executed is not
                     # finished: stepwise decoding appends one atom per tick
                     # until the stop head fires (legacy mode, checked below)
-                    # or the decoder termination head fired on the last atom
+                    # or the policy termination head fired on the last atom
                     # (online-dual mode, ``terminate_after`` set). Tokens
                     # without the flag stay active — this is the normal
                     # per-tick state.
                     pass
                 else:
-                    # The decoder termination head fired on the last atom
+                    # The policy termination head fired on the last atom
                     # (dual mode) or the token is a one-step PIBT/wait fill:
                     # executing the final atom ends the token and makes the
                     # agent idle for a fresh decision.
@@ -1195,7 +1197,7 @@ class TokenLMAPFInference:
         # stop finalizes the token as a completed execution and makes the
         # agent idle for an immediate re-issue — there is no fixed issue
         # boundary. Online-dual mode has no stop head: token endings come
-        # from the decoder termination head (handled in the sync loop and
+        # from the policy termination head (handled in the sync loop and
         # ``_decode_running_steps``). Oracle 2A tokens (oracle_remaining
         # set) bypass the stop head entirely.
         if self.system is None:
