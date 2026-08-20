@@ -276,7 +276,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     from .pogema_data import _register_maps_once
 
     decoder_cfg = cfg.get("decoder_rl", {}) or {}
-    online = cfg.get("online", {}) or {}
     max_token_len = int(decoder_cfg.get("max_token_len", system.tokenizer_config.max_len))
     if max_token_len > int(system.tokenizer_config.max_len):
         raise ValueError(
@@ -456,10 +455,9 @@ def _environment_decoder_rl_update(
 
     from .evaluation import _native_jobs
 
-    online = cfg.get("online", {}) or {}
     rollout_workers = max(1, int(decoder_cfg.get("rollout_workers", 4)))
     jobs_per_epoch = int(decoder_cfg.get("rollout_jobs_per_epoch", rollout_workers))
-    agent_counts = decoder_cfg.get("rollout_agent_counts", online.get("rollout_agent_counts"))
+    agent_counts = decoder_cfg.get("rollout_agent_counts")
     train_scenarios = int(cfg["data"].get("train_episodes", jobs_per_epoch))
     candidate_jobs = list(_native_jobs(
         cfg, start_offset=0, count=train_scenarios, agent_counts=agent_counts,
@@ -548,7 +546,7 @@ def _environment_decoder_rl_update(
             else:
                 with ProcessPoolExecutor(max_workers=worker_count) as pool:
                     result_iter = pool.map(_decoder_rl_rollout_job, payloads)
-                    if bool(online.get("progress", True)):
+                    if bool(decoder_cfg.get("progress", True)):
                         result_iter = tqdm(
                             result_iter, total=len(payloads),
                             desc=f"decoder env rl {epoch} x{worker_count}", leave=False,
@@ -1064,9 +1062,9 @@ def collect_online_anchors(
     jobs = _sample_distinct_scenario_jobs(
         candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
     )
-    progress = bool((config.get("online", {}) or {}).get("progress", True))
-    online = config.get("online", {}) or {}
-    sampling = str(sampling or online.get("anchor_sampling", "random"))
+    policy_il = config.get("policy_il", {}) or {}
+    progress = bool(policy_il.get("progress", True))
+    sampling = str(sampling or policy_il.get("anchor_sampling", "random"))
     stop_when_full = sampling in {"early_stop", "prefix"}
     anchor_budget = int(max_anchors) if stop_when_full and max_anchors is not None else None
     anchors: list[dict] = []
@@ -1170,7 +1168,7 @@ def _collect_online_anchor_job(args) -> list[dict]:
     # make the console unreadable. The parent process owns the parallel
     # rollout progress bar in collect_online_anchors_parallel().
     progress = False
-    online = config.get("online", {}) or {}
+    policy_il = config.get("policy_il", {}) or {}
     stop_when_full = str(sampling) in {"early_stop", "prefix"}
     experiment, maps, scenario_index, scenario, num_agents = job
     _register_maps_once(registry, maps)
@@ -1195,7 +1193,7 @@ def _collect_online_anchor_job(args) -> list[dict]:
     )))
     controller = _make_controller(
         config, Path(system_path), device, inference_device=device,
-        inference_threads=int(online.get("rollout_inference_threads", 1)),
+        inference_threads=int(policy_il.get("rollout_inference_threads", 1)),
     )
     observations, _ = env.reset()
     controller.reset_states()
@@ -1264,14 +1262,15 @@ def collect_online_anchors_parallel(
         candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
     )
     workers = max(1, min(int(workers), len(jobs)))
-    sampling = str(sampling or (config.get("online", {}) or {}).get("anchor_sampling", "random"))
+    policy_il = config.get("policy_il", {}) or {}
+    sampling = str(sampling or policy_il.get("anchor_sampling", "random"))
     stop_when_full = sampling in {"early_stop", "prefix"}
     per_job_budget = max(1, math.ceil(int(max_anchors) / len(jobs))) if stop_when_full else None
     rollout_device = torch.device(str(
-        (config.get("online", {}) or {}).get("rollout_device", "cpu")
+        policy_il.get("rollout_device", "cpu")
     ))
     if rollout_device.type != "cpu":
-        raise ValueError("online.rollout_device currently supports only 'cpu' for parallel policy IL")
+        raise ValueError("policy_il.rollout_device currently supports only 'cpu'")
     args = [
         (
             config, str(Path(system_path).resolve()), str(rollout_device), job_index, len(jobs), job,
@@ -1279,7 +1278,7 @@ def collect_online_anchors_parallel(
         )
         for job_index, job in enumerate(jobs)
     ]
-    progress = bool((config.get("online", {}) or {}).get("progress", True))
+    progress = bool(policy_il.get("progress", True))
     anchors: list[dict] = []
     with ProcessPoolExecutor(max_workers=workers) as pool:
         result_iter = pool.map(_collect_online_anchor_job, args)
@@ -1345,10 +1344,10 @@ def train_online_dual_online(
     device: torch.device, seed: int,
 ):
     """Outer loop that repeatedly calls decoder-rl and policy-il stages."""
-    online = cfg.get("online", {}) or {}
-    iterations = int(online.get("iterations", 8))
-    resume_from = int(online.get("resume_from", 0))
-    probe_every = int(online.get("probe_every", 1))
+    dual = cfg.get("dual", {}) or {}
+    iterations = int(dual.get("iterations", 8))
+    resume_from = int(dual.get("resume_from", 0))
+    probe_every = int(dual.get("probe_every", 1))
     models_dir = run_dir / "models"
     metrics_dir = run_dir / "metrics"
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -1453,25 +1452,25 @@ def run_policy_il_stage(
 ) -> tuple[Path, dict]:
     """Run only online-dual policy imitation from RHCR branch labels."""
     seed_everything(seed + 7)
-    online = cfg.get("online", {}) or {}
-    rollout_workers = int(online.get("rollout_workers", 1))
-    rollout_episodes = int(online.get(
-        "rollout_jobs_per_iteration", online.get("rollout_episodes", rollout_workers),
+    policy_il = cfg.get("policy_il", {}) or {}
+    rollout_workers = int(policy_il.get("rollout_workers", 1))
+    rollout_episodes = int(policy_il.get(
+        "rollout_jobs_per_iteration", policy_il.get("rollout_episodes", rollout_workers),
     ))
-    anchors_per_iteration = int(online.get("anchors_per_iteration", 64))
-    branch_horizon = int(online.get("branch_horizon", 24))
-    high_epochs = int(online.get("high_epochs", 1))
-    policy_max_epochs = int(online.get("policy_max_epochs", max(high_epochs, 1)))
-    policy_min_epochs = int(online.get("policy_min_epochs", 1))
-    policy_patience = int(online.get("policy_patience", 2))
-    policy_min_delta = float(online.get("policy_min_delta", 1e-4))
-    batch_size = int(online.get("batch_size", 16))
-    branch_workers = int(online.get("branch_workers", 0))
-    anchor_sampling = str(online.get("anchor_sampling", "random"))
-    high_learning_rate = float(online.get("high_learning_rate", online.get("learning_rate", 3e-4)))
-    action_loss_weight = float(online.get("action_loss_weight", 1.0))
-    termination_weight = float(online.get("termination_weight", 1.0))
-    freeze_termination = bool(online.get("freeze_termination", False))
+    anchors_per_iteration = int(policy_il.get("anchors_per_iteration", 64))
+    branch_horizon = int(policy_il.get("branch_horizon", 24))
+    high_epochs = int(policy_il.get("high_epochs", 1))
+    policy_max_epochs = int(policy_il.get("policy_max_epochs", max(high_epochs, 1)))
+    policy_min_epochs = int(policy_il.get("policy_min_epochs", 1))
+    policy_patience = int(policy_il.get("policy_patience", 2))
+    policy_min_delta = float(policy_il.get("policy_min_delta", 1e-4))
+    batch_size = int(policy_il.get("batch_size", 16))
+    branch_workers = int(policy_il.get("branch_workers", 0))
+    anchor_sampling = str(policy_il.get("anchor_sampling", "random"))
+    high_learning_rate = float(policy_il.get("high_learning_rate", policy_il.get("learning_rate", 3e-4)))
+    action_loss_weight = float(policy_il.get("action_loss_weight", 1.0))
+    termination_weight = float(policy_il.get("termination_weight", 1.0))
+    freeze_termination = bool(policy_il.get("freeze_termination", False))
     event_min_len = int(data_cfg.get("event_min_len", 3))
     radius = int(data_cfg.get("patch_radius", 5))
 
@@ -1499,21 +1498,21 @@ def run_policy_il_stage(
         anchors = collect_online_anchors_parallel(
             cfg, checkpoint_path, device, rollout_episodes,
             max_anchors=anchors_per_iteration, seed_offset=seed,
-            agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
+            agent_counts=policy_il.get("rollout_agent_counts"),
             workers=rollout_workers, sampling=anchor_sampling,
         )
     else:
         anchors = collect_online_anchors(
             cfg, controller, rollout_episodes,
             max_anchors=anchors_per_iteration, seed_offset=seed,
-            agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
+            agent_counts=policy_il.get("rollout_agent_counts"),
             sampling=anchor_sampling,
         )
     if not anchors:
         raise RuntimeError("no anchors collected for policy IL")
     branches = build_expert_branches(
         anchors, branch_horizon, event_min_len, radius, device, twin,
-        workers=branch_workers, progress=bool(online.get("progress", True)),
+        workers=branch_workers, progress=bool(policy_il.get("progress", True)),
     )
 
     system.train()
