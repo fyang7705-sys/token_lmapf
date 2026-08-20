@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 
 import torch
 from torch import nn
@@ -455,6 +456,16 @@ class OnlineDualToken(nn.Module):
             nn.Tanh(),
             nn.Linear(h, 1),
         )
+        # MAPPO centralized critic. The actor remains decentralized; this
+        # head additionally receives a permutation-invariant summary of all
+        # agents at the same environment tick. Keep decoder_value_head above
+        # for loading pre-MAPPO checkpoints, but decoder RL no longer trains it.
+        central_dim = 2 * h + tokenizer.config.cvae_latent_dim + 1
+        self.centralized_value_head = nn.Sequential(
+            nn.Linear(h + tokenizer.config.cvae_latent_dim + central_dim, h),
+            nn.Tanh(),
+            nn.Linear(h, 1),
+        )
         self.policy_termination_head = nn.Linear(h, 1)
         nn.init.constant_(self.policy_termination_head.bias, -1.0)
 
@@ -493,6 +504,34 @@ class OnlineDualToken(nn.Module):
 
     def decoder_value(self, latent: torch.Tensor, low_state: torch.Tensor) -> torch.Tensor:
         return self.decoder_value_head(torch.cat((low_state, latent), dim=-1)).squeeze(-1)
+
+    def centralized_decoder_context(
+        self, latent: torch.Tensor, low_state: torch.Tensor,
+    ) -> torch.Tensor:
+        """Broadcast a permutation-invariant joint state to every agent."""
+        if latent.ndim != 2 or low_state.ndim != 2 or latent.shape[0] != low_state.shape[0]:
+            raise ValueError("centralized critic expects aligned [agents, features] tensors")
+        count = int(latent.shape[0])
+        if count <= 0:
+            raise ValueError("centralized critic requires at least one agent")
+        low_mean = low_state.mean(0)
+        low_max = low_state.max(0).values
+        latent_mean = latent.mean(0)
+        density = low_state.new_tensor([math.log1p(count) / math.log(257.0)])
+        context = torch.cat((low_mean, low_max, latent_mean, density), dim=-1)
+        return context[None].expand(count, -1)
+
+    def centralized_decoder_value(
+        self,
+        latent: torch.Tensor,
+        low_state: torch.Tensor,
+        centralized_context: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if centralized_context is None:
+            centralized_context = self.centralized_decoder_context(latent, low_state)
+        return self.centralized_value_head(torch.cat(
+            (low_state, latent, centralized_context), dim=-1,
+        )).squeeze(-1)
 
     # -- training ----------------------------------------------------------
 

@@ -94,8 +94,14 @@ def _compact_online_summary(result: dict) -> dict:
         return {"iterations": 0}
     last = history[-1]
     keys = (
-        "iteration", "decoder_loss", "decoder_progress_reward",
-        "decoder_invalid_static_rate", "high_high_loss", "high_termination_loss",
+        "iteration", "decoder_loss", "decoder_reward_score",
+        "decoder_goal_completion_rate", "decoder_progress_reward",
+        "decoder_invalid_static_rate", "decoder_dynamic_block_rate",
+        "decoder_distillation_loss", "decoder_ppo_approx_kl",
+        "decoder_ppo_clip_fraction", "decoder_ppo_updates",
+        "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
+        "decoder_mappo_entropy",
+        "policy_high_loss", "policy_termination_loss",
         "probe_avg_throughput", "probe_token_static_rejections",
         "probe_token_reservation_rejections", "probe_token_full_policy_completion_rate",
     )
@@ -104,8 +110,15 @@ def _compact_online_summary(result: dict) -> dict:
 
 def _compact_decoder_rl_summary(result: dict) -> dict:
     keys = (
-        "n_anchors", "n_segments", "decoder_loss",
-        "decoder_progress_reward", "decoder_invalid_static_rate", "decoder_epochs",
+        "decoder_loss",
+        "decoder_reward_score", "decoder_goal_completion_rate",
+        "decoder_progress_reward", "decoder_invalid_static_rate",
+        "decoder_dynamic_block_rate", "decoder_epochs",
+        "decoder_distillation_loss", "decoder_ppo_approx_kl",
+        "decoder_ppo_clip_fraction", "decoder_ppo_updates",
+        "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
+        "decoder_mappo_entropy",
+        "policy_tokens", "policy_mean_duration",
     )
     return {key: result[key] for key in keys if key in result}
 

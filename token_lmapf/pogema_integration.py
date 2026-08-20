@@ -217,6 +217,10 @@ class TokenLMAPFInference:
         self.pibt_runtime = 0.0
         self.last_policy_agents: list[int] = []
         self.recurrent_hidden: torch.Tensor | None = None
+        self.oracle_recurrent_hidden: torch.Tensor | None = None
+        self.oracle_calls = 0
+        self.oracle_latents_generated = 0
+        self.oracle_runtime = 0.0
         # Online-dual: decoder-GRU state, reset together with the policy GRU
         # (both only at episode start / task change, never at token switch).
         self.low_recurrent_hidden: torch.Tensor | None = None
@@ -577,6 +581,12 @@ class TokenLMAPFInference:
                 "latent": latent, "state": state, "low_state": low_state,
                 "spatial": spatial, "policy_termination": policy_termination,
             }
+            if getattr(self.cfg, "code_source", "policy") == "oracle":
+                oracle_context, _ = self.tokenizer.shared_context(
+                    patches, dynamics, distances, self.oracle_recurrent_hidden,
+                )
+                self.oracle_recurrent_hidden = oracle_context.detach()
+                self._dynamic_frame["oracle_context"] = oracle_context
         else:
             latent, state, stop = self.policy(
                 patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
@@ -587,6 +597,8 @@ class TokenLMAPFInference:
                 "patches": patches, "dynamics": dynamics, "distances": distances,
                 "latent": latent, "state": state, "stop": stop,
             }
+            if getattr(self.cfg, "code_source", "policy") == "oracle":
+                self._dynamic_frame["oracle_context"] = state
         self.policy_batches += 1
 
     @torch.inference_mode()
@@ -736,8 +748,13 @@ class TokenLMAPFInference:
             }
             for i, obs in enumerate(observations)
         ]
-        rhcr.act(init_observations)
-        steps = [[int(action) for action in rhcr.act(observations)] for _ in range(max_len)]
+        oracle_start = time.perf_counter()
+        first_actions = [int(action) for action in rhcr.act(init_observations)]
+        steps = [first_actions]
+        steps.extend(
+            [int(action) for action in rhcr.act(observations)]
+            for _ in range(max_len - 1)
+        )
         grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
         plan: dict[int, tuple[torch.Tensor, int]] = {}
         for agent in agents:
@@ -754,14 +771,18 @@ class TokenLMAPFInference:
             )
             lengths_t = torch.tensor([length], device=self.device, dtype=torch.long)
             row = torch.tensor([agent], device=self.device, dtype=torch.long)
-            mean, _, _, _ = self.tokenizer.encode(
-                frame["patches"].index_select(0, row),
-                frame["distances"].index_select(0, row),
-                actions_t, lengths_t,
-                dynamic=frame["dynamics"].index_select(0, row),
-                recurrent_hidden=frame["state"].index_select(0, row),
+            context = frame.get("oracle_context")
+            if context is None:
+                raise RuntimeError("RHCR latent encoding requires frozen tokenizer context")
+            # ``context`` already includes the current real frame. Calling
+            # tokenizer.encode would advance that frame a second time.
+            mean, _ = self.tokenizer.cvae_encoder(
+                context.index_select(0, row), actions_t, lengths_t,
             )
             plan[agent] = (mean[0].detach().cpu(), length)
+        self.oracle_calls += 1
+        self.oracle_latents_generated += len(plan)
+        self.oracle_runtime += time.perf_counter() - oracle_start
         return plan
 
     @torch.inference_mode()
@@ -1086,6 +1107,10 @@ class TokenLMAPFInference:
             low = self.low_recurrent_hidden.clone()
             low.index_fill_(0, rows, 0)
             self.low_recurrent_hidden = low
+        if self.oracle_recurrent_hidden is not None:
+            oracle = self.oracle_recurrent_hidden.clone()
+            oracle.index_fill_(0, rows, 0)
+            self.oracle_recurrent_hidden = oracle
 
     @torch.inference_mode()
     def _act_async_top1_pibt(self, observations, rewards=None) -> list[int]:
@@ -1370,6 +1395,9 @@ class TokenLMAPFInference:
             "token_inference_batches": float(len(self.inference_batch_sizes)),
             "token_mean_inference_batch_size": float(np.mean(self.inference_batch_sizes)) if self.inference_batch_sizes else 0.0,
             "token_policy_batches": float(self.policy_batches),
+            "token_oracle_rhcr_calls": float(self.oracle_calls),
+            "token_oracle_latents_generated": float(self.oracle_latents_generated),
+            "token_oracle_runtime": self.oracle_runtime,
             "token_global_guidance_uses": float(self.global_guidance_uses),
             "token_guidance_precomputed": float(self.global_guidance_precomputed),
             "token_initialization_runtime": self.initialization_runtime,
