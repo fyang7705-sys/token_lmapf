@@ -680,7 +680,7 @@ def initialize_motion_policy(path: str, motion_history_ticks: int, device: torch
     """Expand a legacy policy with a zero-initialized motion input channel.
 
     Zero initialization makes the migrated model exactly reproduce the old
-    policy until supervised warm-up or GRPO learns to use motion history.
+    policy until supervised warm-up learns to use motion history.
     """
     if motion_history_ticks <= 0:
         return load_policy(path, device)

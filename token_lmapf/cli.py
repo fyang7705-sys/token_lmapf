@@ -14,8 +14,6 @@ import yaml
 from .evaluation import run_online_evaluation
 from .dynamic_models import load_dynamic_tokenizer
 from .training import resolve_device
-from .grpo import train_grpo
-from .ctde import train_ctde
 
 
 TOKENIZER_METHOD = "event"
@@ -71,14 +69,50 @@ def train_tokenizers(config: dict, run_dir: Path, device: torch.device) -> dict:
     }
 
 
-def train_policies(config: dict, run_dir: Path, device: torch.device) -> dict:
+def train_policy(config: dict, run_dir: Path, device: torch.device) -> dict:
     tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
     from .dynamic_training import train_dynamic_policy
-    _, result = train_dynamic_policy(
+    policy_checkpoint, result = train_dynamic_policy(
         tokenizer, Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD,
         config["data"], config["policy"], device, int(config["seed"]), source_method="event",
     )
     return {TOKENIZER_METHOD: result}
+
+
+def _compact_training_summary(result: dict) -> dict:
+    test = result.get("test", {}) if isinstance(result, dict) else {}
+    return {
+        key: test[key]
+        for key in ("loss", "action_accuracy", "top1_accuracy", "length_accuracy")
+        if key in test
+    }
+
+
+def _compact_online_summary(result: dict) -> dict:
+    history = result.get("history", []) if isinstance(result, dict) else []
+    if not history:
+        return {"iterations": 0}
+    last = history[-1]
+    keys = (
+        "iteration", "decoder_loss", "decoder_progress_reward",
+        "decoder_invalid_static_rate", "high_high_loss", "high_termination_loss",
+        "probe_avg_throughput", "probe_token_static_rejections",
+        "probe_token_reservation_rejections", "probe_token_full_policy_completion_rate",
+    )
+    return {"iterations": len(history), "last": {key: last[key] for key in keys if key in last}}
+
+
+def _compact_decoder_rl_summary(result: dict) -> dict:
+    keys = (
+        "n_anchors", "n_segments", "decoder_loss",
+        "decoder_progress_reward", "decoder_invalid_static_rate", "decoder_epochs",
+    )
+    return {key: result[key] for key in keys if key in result}
+
+
+def _compact_policy_il_summary(result: dict) -> dict:
+    keys = ("n_anchors", "n_segments", "high_loss", "termination_loss", "high_accuracy", "epochs")
+    return {key: result[key] for key in keys if key in result}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -87,43 +121,17 @@ def main(argv: list[str] | None = None) -> None:
         "command",
         nargs="+",
         help="One or more pipeline steps to run in order, space- or comma-separated: "
-        "generate, train-tokenizer, train-policy, train-grpo, train-ctde, evaluate-offline, evaluate, all, doctor",
+        "generate, train-tokenizer, train-policy, policy-il, decoder-rl, train-online-dual, evaluate",
     )
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
-    parser.add_argument("--grpo-iterations", type=int, default=None)
-    parser.add_argument("--grpo-learning-rate", type=float, default=None)
-    parser.add_argument("--grpo-resume", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--ctde-iterations", type=int, default=None)
-    parser.add_argument("--ctde-actor-learning-rate", type=float, default=None)
-    parser.add_argument("--ctde-resume", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    if args.grpo_iterations is not None:
-        if args.grpo_iterations < 1:
-            parser.error("--grpo-iterations must be positive")
-        config["grpo"]["iterations"] = args.grpo_iterations
-    if args.grpo_learning_rate is not None:
-        if args.grpo_learning_rate <= 0:
-            parser.error("--grpo-learning-rate must be positive")
-        config["grpo"]["learning_rate"] = args.grpo_learning_rate
-    if args.grpo_resume is not None:
-        config["grpo"]["resume"] = args.grpo_resume
-    if args.ctde_iterations is not None:
-        if args.ctde_iterations < 1:
-            parser.error("--ctde-iterations must be positive")
-        config["ctde"]["iterations"] = args.ctde_iterations
-    if args.ctde_actor_learning_rate is not None:
-        if args.ctde_actor_learning_rate <= 0:
-            parser.error("--ctde-actor-learning-rate must be positive")
-        config["ctde"]["actor_learning_rate"] = args.ctde_actor_learning_rate
-    if args.ctde_resume is not None:
-        config["ctde"]["resume"] = args.ctde_resume
     run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
     snapshot(args.config, config, run_dir)
     device = resolve_device(config.get("device", "auto"))
 
-    valid_commands = {"generate", "train-tokenizer", "train-policy", "train-grpo", "train-ctde", "train-online-dual-sft", "train-online-dual", "evaluate-offline", "evaluate", "all", "doctor"}
+    valid_commands = {"generate", "train-tokenizer", "train-policy", "policy-il", "decoder-rl", "train-online-dual", "evaluate"}
     commands: list[str] = []
     for token in args.command:
         for part in token.split(","):
@@ -134,86 +142,50 @@ def main(argv: list[str] | None = None) -> None:
                 commands.append(part)
 
     for command in commands:
-        if command == "doctor":
-            print(json.dumps({
-                "device": str(device),
-                "inference_device": str(config.get("evaluation", {}).get("inference_device", device)),
-                "cuda": torch.cuda.is_available(),
-                "run_dir": str(run_dir),
-            }, indent=2))
-            continue
-        if command in ("generate", "all"):
-            print(json.dumps({"data": generate(config, run_dir)}, indent=2))
-        if command in ("train-tokenizer", "all"):
+        if command == "generate":
+            print(json.dumps({"stage": "generate", "data": generate(config, run_dir)}, indent=2))
+        if command == "train-tokenizer":
             results = train_tokenizers(config, run_dir, device)
-            print(json.dumps({"tokenizers": {key: value["test"] for key, value in results.items()}}, indent=2))
-        if command in ("train-policy", "all"):
-            results = train_policies(config, run_dir, device)
-            print(json.dumps({"policies": {key: value["test"] for key, value in results.items()}}, indent=2))
-        if command == "train-grpo":
-            tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
-            source = run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt"
-            checkpoint, result = train_grpo(
-                tokenizer, source, Path(config.get("data_dir", "data")), run_dir,
-                config["grpo"], int(config["data"]["patch_radius"]),
-                device, int(config["seed"]),
-            )
-            print(json.dumps({"grpo_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
-        if command == "train-ctde":
-            tokenizer = load_dynamic_tokenizer(str(run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt"), device)
-            source = run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt"
-            checkpoint, result = train_ctde(
-                tokenizer, source, Path(config.get("data_dir", "data")), run_dir,
-                config["ctde"], int(config["data"]["patch_radius"]),
-                device, int(config["seed"]), full_config=config,
-            )
-            print(json.dumps({"ctde_checkpoint": str(checkpoint), "last": result["iterations"][-1]}, indent=2))
-        if command == "train-online-dual-sft":
-            # Offline SFT of the online-dual system (docs/onlineML.md §4.2):
-            # continuous expert trajectories, both GRUs, policy termination.
-            # The dual system initializes from the tokenizer/SFT-policy of a
-            # completed legacy run (online_sft.source_run); the new run dir
-            # holds no tokenizer/policy checkpoints of its own.
-            from .dynamic_training import train_online_dual_sft
+            print(json.dumps({"stage": "train-tokenizer", "event": _compact_training_summary(results[TOKENIZER_METHOD])}, indent=2))
+        if command == "train-policy":
+            results = train_policy(config, run_dir, device)
+            print(json.dumps({"stage": "train-policy", "event": _compact_training_summary(results[TOKENIZER_METHOD])}, indent=2))
+        if command == "policy-il":
+            from .online_learning import run_policy_il_stage
 
-            source = Path(config.get("online_sft", {}).get("source_run", "runs/stepwise_event_cb32_c12"))
-            checkpoint, result = train_online_dual_sft(
-                source / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                source / "models" / f"policy_{TOKENIZER_METHOD}.pt",
-                Path(config.get("data_dir", "data")), run_dir, "sft",
-                config["data"], config.get("online_sft", {}),
-                device, int(config["seed"]),
-            )
-            print(json.dumps({"online_dual_sft_checkpoint": str(checkpoint), "test": result.get("test", {})}, indent=2))
-        if command == "train-online-dual":
-            # Online learning (docs/onlineML.md §五-§七): anchor rollouts with
-            # the current controller, RHCR expert branches, alternating
-            # low(3)/high(1) updates. Reads the SFT checkpoint written by
-            # train-online-dual-sft; the tokenizer + SFT policy (twin encoder
-            # and backbone init) come from online_sft.source_run.
-            from .online_learning import train_online_dual_online
-
-            source = Path(config.get("online_sft", {}).get("source_run", "runs/stepwise_event_cb32_c12"))
-            checkpoint, result = train_online_dual_online(
-                run_dir / "models" / f"online_dual_sft.pt",
-                source / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                source / "models" / f"policy_{TOKENIZER_METHOD}.pt",
+            checkpoint, result = run_policy_il_stage(
+                run_dir / "models" / "online_dual_init.pt",
+                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt",
                 Path(config.get("data_dir", "data")), run_dir, "online",
                 config["data"], config, device, int(config["seed"]),
             )
-            print(json.dumps({"online_dual_checkpoint": str(checkpoint), "iterations": len(result["history"])}, indent=2))
-        if command == "evaluate-offline":
-            from .dynamic_training import evaluate_dynamic_tokenizer_checkpoint
-            result = evaluate_dynamic_tokenizer_checkpoint(
+            print(json.dumps({"stage": "policy-il", "checkpoint": str(checkpoint), **_compact_policy_il_summary(result)}, indent=2))
+        if command == "decoder-rl":
+            from .online_learning import run_decoder_rl_stage
+
+            checkpoint, result = run_decoder_rl_stage(
+                run_dir / "models" / "online_dual_init.pt",
                 run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD,
-                config["data"], config["tokenizer"], device,
+                run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt",
+                Path(config.get("data_dir", "data")), run_dir, "online",
+                config["data"], config, device, int(config["seed"]),
             )
-            print(json.dumps({"offline_recheck": {TOKENIZER_METHOD: result}}, indent=2))
-            continue
-        if command in ("evaluate", "all"):
+            print(json.dumps({"stage": "decoder-rl", "checkpoint": str(checkpoint), **_compact_decoder_rl_summary(result)}, indent=2))
+        if command == "train-online-dual":
+            from .online_learning import train_online_dual_online
+
+            checkpoint, result = train_online_dual_online(
+                run_dir / "models" / "online_dual_init.pt",
+                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
+                run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt",
+                Path(config.get("data_dir", "data")), run_dir, "online",
+                config["data"], config, device, int(config["seed"]),
+            )
+            print(json.dumps({"stage": "train-online-dual", "checkpoint": str(checkpoint), **_compact_online_summary(result)}, indent=2))
+        if command == "evaluate":
             online = run_online_evaluation(run_dir, config, device)
-            print(json.dumps({"online": online}, indent=2))
+            print(json.dumps({"stage": "evaluate", "online": online}, indent=2))
 
 
 if __name__ == "__main__":

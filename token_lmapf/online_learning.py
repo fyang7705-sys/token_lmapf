@@ -1,20 +1,8 @@
-﻿"""docs/onlineML.md §�?§�? online learning with RHCR expert branches.
+﻿"""Online-dual training with decoder RL and policy imitation.
 
-One iteration:
-
-1.  Roll out the current dual controller on train-window scenarios and
-    sample *anchor states* (real positions/goals/grid + target streams) at
-    the controller's real policy-decision ticks.
-2.  From each anchor, start a *fresh* RHCR branch: copy the real state,
-    run a short expert horizon, cut only the first segment by the same event
-    rule as the offline data, and encode it with the frozen twin tokenizer on
-    the SFT context path.
-3.  Train policy imitation on branch labels, then optionally run the decoder
-    RL v1 action-head update with progress/static rewards.
-
-Branches never touch the real rollout �?the temporary RHCR is destroyed
-after labelling, so the stateful-RHCR drift of the phase-2/3 mixed
-evaluations is structurally impossible (§5.2).
+Each iteration collects live controller anchors, labels short RHCR branches,
+runs decoder actor-critic in the real environment, then trains policy IL on
+the branch labels.
 """
 
 from __future__ import annotations
@@ -31,21 +19,18 @@ import torch
 from tqdm.auto import tqdm
 
 from .constants import NUM_ACTIONS, apply_action
-from .dynamic_models import load_online_dual
+from .dynamic_models import OnlineDualToken, load_dynamic_policy, load_dynamic_tokenizer, load_online_dual
 from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
 from .pogema_integration import _oracle_segment
 from .training import seed_everything
 
-# Parameter prefixes of the two online-learning branches (§6.1/§6.2). The
-# shared CNN and both codebooks are frozen for the whole online phase; the
-# tokenizer encoder is frozen by construction (the twin is a copy).
+# Parameter prefixes for decoder RL and policy IL. The shared CNN and frozen
+# tokenizer twin are not updated during online-dual training.
 LOW_LEVEL = (
-    "gru_l.", "context_projection.", "memory_projection.", "code_tokens.",
-    "film.", "decoder.", "decoder_norm.", "action_head.",
+    "gru_l.", "latent_decoder.",
 )
 HIGH_LEVEL = (
-    "gru_h.", "geometry_head.", "coordination_head.", "geometry_embedding.",
-    "policy_termination_head.",
+    "gru_h.", "latent_head.", "policy_termination_head.",
 )
 
 
@@ -53,7 +38,7 @@ def _save_system(system, twin, path: Path) -> None:
     """Persist the system checkpoint plus the frozen twin's weights.
 
     load_online_dual rebuilds the twin from the embedded config alone; its
-    weights would be random (garbage branch codes) unless the checkpoint
+    weights would be random unless the checkpoint
     carries them explicitly.
     """
     ckpt = system.checkpoint()
@@ -61,99 +46,41 @@ def _save_system(system, twin, path: Path) -> None:
     torch.save(ckpt, path)
 
 
-def _freeze_phase(system: torch.nn.Module, phase: str, freeze_termination: bool = False) -> None:
-    """Freeze one branch; ``phase="low"`` trains the low level and freezes
-    the high level, ``phase="high"`` the reverse.
-
-    ``freeze_termination`` keeps the policy termination head at its SFT
-    behavior during low-phase updates �?r4 showed online training erodes the
-    learned token length (4.69 -> 2.78 across 3 iterations) as the head
-    overfits branch data; freezing it isolates that negative effect."""
+def _freeze_policy_il(system: torch.nn.Module, freeze_termination: bool = False) -> None:
+    """Train only the policy latent and termination heads."""
     for name, param in system.named_parameters():
-        if name.startswith("backbone") or "codebook" in name:
+        if name.startswith("backbone"):
             param.requires_grad_(False)
             continue
-        if phase == "low":
-            param.requires_grad_(
-                name.startswith(LOW_LEVEL)
-                and not (freeze_termination and name.startswith("policy_termination_head"))
-            )
-        else:
-            param.requires_grad_(name.startswith(HIGH_LEVEL))
+        param.requires_grad_(
+            name.startswith(HIGH_LEVEL)
+            and not (freeze_termination and name.startswith("policy_termination_head"))
+        )
 
 
-def _freeze_decoder_rl(system: torch.nn.Module, trainable: str = "action_head") -> list[torch.nn.Parameter]:
-    """Freeze policy/backbone/codebooks; expose only decoder RL parameters."""
-    if trainable != "action_head":
-        raise ValueError(f"unsupported decoder_rl.trainable={trainable!r}; expected 'action_head'")
+def _freeze_decoder_rl(system: torch.nn.Module, trainable: str = "decoder") -> list[torch.nn.Parameter]:
+    """Freeze policy/backbone; expose decoder-side RL parameters."""
+    aliases = {
+        "action_head": ("latent_decoder.action_head.",),
+        "critic": ("decoder_value_head.",),
+        "decoder": LOW_LEVEL + ("decoder_value_head.",),
+        "low": LOW_LEVEL + ("decoder_value_head.",),
+        "gru_l_decoder": LOW_LEVEL + ("decoder_value_head.",),
+        "actor_critic": LOW_LEVEL + ("decoder_value_head.",),
+    }
+    prefixes = aliases.get(trainable)
+    if prefixes is None:
+        raise ValueError(
+            f"unsupported decoder_rl.trainable={trainable!r}; "
+            "expected 'decoder', 'low', 'gru_l_decoder', 'actor_critic', 'critic', or 'action_head'"
+        )
     params: list[torch.nn.Parameter] = []
     for name, param in system.named_parameters():
-        enable = name.startswith("action_head.")
+        enable = name.startswith(prefixes)
         param.requires_grad_(enable)
         if enable:
             params.append(param)
     return params
-
-
-def _decoder_rl_update(
-    system,
-    branches: list[dict],
-    device: torch.device,
-    cfg: dict,
-    batch_size: int,
-) -> dict[str, float]:
-    decoder_cfg = cfg.get("decoder_rl", {}) or {}
-    if not bool(decoder_cfg.get("enabled", False)):
-        return {
-            "decoder_rl_loss": 0.0,
-            "decoder_rl_progress_reward": 0.0,
-            "decoder_rl_invalid_static_rate": 0.0,
-        }
-    trainable = _freeze_decoder_rl(system, str(decoder_cfg.get("trainable", "action_head")))
-    if not trainable:
-        return {
-            "decoder_rl_loss": 0.0,
-            "decoder_rl_progress_reward": 0.0,
-            "decoder_rl_invalid_static_rate": 0.0,
-        }
-    system.train()
-    optimizer = torch.optim.AdamW(trainable, lr=float(decoder_cfg.get("learning_rate", 1e-5)))
-    progress_weight = float(decoder_cfg.get("progress_weight", 1.0))
-    invalid_penalty = float(decoder_cfg.get("invalid_static_penalty", 1.0))
-    totals = {"loss": 0.0, "progress": 0.0, "invalid": 0.0, "count": 0.0, "steps": 0.0}
-    indices = torch.randperm(len(branches))
-    for lo in range(0, len(branches), batch_size):
-        mini = _stack_branches([branches[index] for index in indices[lo : lo + batch_size]], device)
-        out = system.unroll(
-            mini["frames"], mini["codes"], mini["actions"], mini["termination"],
-            mini["covered"], mini["segment_starts"], decode_codes="policy",
-            return_action_logits=True,
-        )
-        logits = out.get("action_logits")
-        rows = out.get("action_rows")
-        if logits is None or rows is None or int(rows.numel()) == 0:
-            continue
-        distribution = torch.distributions.Categorical(logits=logits)
-        sampled_actions = distribution.sample()
-        log_prob = distribution.log_prob(sampled_actions)
-        progress, invalid = _decoder_rl_reward_terms(mini, rows, sampled_actions)
-        rewards = progress_weight * progress - invalid_penalty * invalid.float()
-        loss = -(log_prob * rewards.detach()).mean()
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-        optimizer.step()
-        totals["loss"] += float(loss.detach())
-        totals["progress"] += float(progress.mean().detach())
-        totals["invalid"] += float(invalid.float().mean().detach())
-        totals["count"] += float(rows.numel())
-        totals["steps"] += 1.0
-    return {
-        "decoder_rl_loss": totals["loss"] / max(totals["steps"], 1.0),
-        "decoder_rl_progress_reward": totals["progress"] / max(totals["steps"], 1.0),
-        "decoder_rl_invalid_static_rate": totals["invalid"] / max(totals["steps"], 1.0),
-    }
-
 
 
 def _decoder_rl_reward_terms(
@@ -189,6 +116,232 @@ def _decoder_rl_reward_terms(
     reachable = (before < limit) & (after < limit)
     progress = torch.where(invalid | ~reachable, torch.zeros_like(before), before - after)
     return progress, invalid
+
+
+def _select_rl_latents(
+    policy_latents: torch.Tensor,
+    expert_latents: torch.Tensor | None,
+    mode: str,
+    perturb_std: float = 0.05,
+) -> torch.Tensor:
+    zero = torch.zeros_like(policy_latents)
+    random = torch.randn_like(policy_latents)
+    if mode == "policy":
+        return policy_latents
+    if mode == "expert":
+        return expert_latents if expert_latents is not None else policy_latents
+    if mode == "zero":
+        return zero
+    if mode == "random":
+        return random
+    if mode == "robust":
+        posterior = expert_latents if expert_latents is not None else policy_latents
+        perturbed = posterior + float(perturb_std) * torch.randn_like(posterior)
+        draw = torch.rand(policy_latents.shape[0], device=policy_latents.device)
+        return torch.where(draw[:, None] < 0.5, posterior, torch.where(
+            draw[:, None] < 0.8, policy_latents, perturbed,
+        ))
+    raise ValueError(f"unsupported decoder_rl.latent_mix={mode!r}")
+
+
+def _environment_decoder_rl_update(
+    system,
+    twin,
+    branches: list[dict],
+    cfg: dict,
+    device: torch.device,
+    seed_offset: int,
+) -> dict[str, float]:
+    decoder_cfg = cfg.get("decoder_rl", {}) or {}
+    if not bool(decoder_cfg.get("enabled", False)):
+        return {"decoder_loss": 0.0, "decoder_progress_reward": 0.0, "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0}
+    trainable = _freeze_decoder_rl(system, str(decoder_cfg.get("trainable", "actor_critic")))
+    if not trainable:
+        return {"decoder_loss": 0.0, "decoder_progress_reward": 0.0, "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0}
+
+    from .evaluation import _native_jobs
+    from .pogema_benchmark import _load_benchmark, _map_size, wrap_global_guidance
+    from .pogema_data import _register_maps_once
+
+    online = cfg.get("online", {}) or {}
+    benchmark_root = Path(cfg["pogema"]["benchmark_root"])
+    create_env_base, Environment, registry = _load_benchmark(benchmark_root)
+    episodes = int(decoder_cfg.get("rollout_episodes", online.get("rollout_episodes", 1)))
+    max_steps = int(decoder_cfg.get("rollout_steps", cfg["evaluation"]["steps"]))
+    agent_counts = decoder_cfg.get("rollout_agent_counts", online.get("rollout_agent_counts"))
+    jobs = list(_native_jobs(cfg, start_offset=0, count=episodes, agent_counts=agent_counts))
+    if not jobs:
+        return {"decoder_loss": 0.0, "decoder_progress_reward": 0.0, "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0}
+
+    optimizer = torch.optim.AdamW(trainable, lr=float(decoder_cfg.get("learning_rate", 1e-5)))
+    progress_weight = float(decoder_cfg.get("progress_weight", 1.0))
+    invalid_penalty = float(decoder_cfg.get("invalid_static_penalty", 1.0))
+    entropy_weight = float(decoder_cfg.get("entropy_weight", 0.0))
+    latent_mix = str(decoder_cfg.get("latent_mix", "robust"))
+    perturb_std = float(decoder_cfg.get("posterior_perturb_std", 0.05))
+    posterior_bank = None
+    if branches:
+        posterior_chunks = []
+        for branch in branches:
+            starts = torch.nonzero(branch["segment_starts"].bool()).squeeze(-1)
+            if int(starts.numel()) > 0:
+                posterior_chunks.append(branch["latents"].index_select(0, starts).float())
+        if posterior_chunks:
+            posterior_bank = torch.cat(posterior_chunks, 0).to(device)
+    max_epochs = int(decoder_cfg.get("max_epochs", decoder_cfg.get("epochs", 8)))
+    min_epochs = int(decoder_cfg.get("min_epochs", 1))
+    patience = int(decoder_cfg.get("patience", 2))
+    min_delta = float(decoder_cfg.get("min_delta", 1e-4))
+    radius = int(cfg["data"].get("patch_radius", 5))
+    gamma = float(decoder_cfg.get("gamma", 0.97))
+    gae_lambda = float(decoder_cfg.get("gae_lambda", 0.95))
+    value_weight = float(decoder_cfg.get("value_weight", 0.5))
+    max_grad_norm = float(decoder_cfg.get("max_grad_norm", 1.0))
+    max_token_len = int(decoder_cfg.get("max_token_len", 10))
+    stop_threshold = float(decoder_cfg.get("stop_threshold", 0.5))
+    best_reward, stale = -math.inf, 0
+    last = {"loss": 0.0, "progress": 0.0, "invalid": 0.0, "steps": 0.0}
+    for epoch in range(1, max_epochs + 1):
+        system.train()
+        system.backbone.eval()
+        system.gru_h.eval()
+        system.latent_head.eval()
+        system.policy_termination_head.eval()
+        totals = {"loss": 0.0, "progress": 0.0, "invalid": 0.0, "steps": 0.0}
+        job_iter = tqdm(jobs, desc=f"decoder env rl {epoch}", leave=False) if bool(online.get("progress", True)) else jobs
+        for _, maps, _, scenario, num_agents in job_iter:
+            _register_maps_once(registry, maps)
+            starts = scenario["agents_xy"][:num_agents]
+            streams = scenario["targets_xy"][:num_agents]
+            targets = [stream[0] for stream in streams]
+            env = wrap_global_guidance(create_env_base(Environment(
+                name="Environment", size=_map_size(maps[scenario["map_name"]]),
+                map_name=scenario["map_name"], agents_xy=starts, targets_xy=targets,
+                possible_targets_xy=sorted({tuple(p) for stream in streams for p in stream}),
+                num_agents=num_agents, max_episode_steps=max_steps, obs_radius=radius,
+                observation_type="POMAPF", collision_system="soft", on_target="restart",
+                seed=int(scenario.get("seed", cfg["seed"])) + int(seed_offset) + epoch,
+                with_animation=False,
+            )))
+            observations, _ = env.reset()
+            h = l = None
+            active_latents = None
+            active_age = None
+            rewards = dones = info = None
+            rollout = []
+            for _step in range(max_steps):
+                grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
+                positions = [tuple(int(v) for v in obs["global_xy"]) for obs in observations]
+                goals = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
+                frames_np, raw_np = [], []
+                for agent in range(num_agents):
+                    field = distance_field(grid, goals[agent])
+                    frames_np.append(_agent_frame(grid, positions, goals, agent, radius, field))
+                    raw_np.append(_raw_distance_patch(field, positions[agent], radius))
+                frames = torch.from_numpy(np.asarray(frames_np, dtype=np.float32)).to(device)
+                raw_distances = torch.from_numpy(np.asarray(raw_np, dtype=np.float32)).to(device)
+                with torch.no_grad():
+                    spatial = system.backbone(frames)
+                    pooled = spatial.mean(dim=(2, 3))
+                    if h is None:
+                        h = torch.zeros_like(pooled)
+                    h = system.gru_h(pooled, h.detach())
+                    latent = system.latent_head(h)
+                    termination_logit = system.policy_termination_head(h).squeeze(-1)
+                    if l is None:
+                        l = torch.zeros_like(pooled)
+                l = system.gru_l(pooled.detach(), l.detach())
+                if active_latents is None:
+                    active_latents = torch.zeros_like(latent)
+                    active_age = torch.full((num_agents,), max_token_len, device=device, dtype=torch.long)
+                assert active_age is not None
+                ended_by_stop = torch.sigmoid(termination_logit.detach()) > stop_threshold
+                new_token = (active_age >= max_token_len) | ended_by_stop
+                if bool(new_token.any()):
+                    expert_latents = None
+                    if posterior_bank is not None and latent_mix in {"expert", "robust"}:
+                        bank_rows = torch.randint(posterior_bank.shape[0], (num_agents,), device=device)
+                        expert_latents = posterior_bank.index_select(0, bank_rows)
+                    fresh_latents = _select_rl_latents(latent.detach(), expert_latents, latent_mix, perturb_std)
+                    active_latents = torch.where(new_token[:, None], fresh_latents, active_latents)
+                    active_age = torch.where(new_token, torch.zeros_like(active_age), active_age)
+                decode_latents = active_latents
+                logits = system.decode(spatial, decode_latents, l)
+                values = system.decoder_value(decode_latents, l)
+                distribution = torch.distributions.Categorical(logits=logits)
+                actions_t = distribution.sample()
+                log_prob = distribution.log_prob(actions_t)
+                entropy = distribution.entropy()
+                batch = {"frames": frames[:, None], "raw_distances": raw_distances[:, None]}
+                rows = torch.arange(num_agents, device=device)
+                progress, invalid = _decoder_rl_reward_terms(batch, rows, actions_t)
+                reward = progress_weight * progress - invalid_penalty * invalid.float()
+                rollout.append({
+                    "log_prob": log_prob,
+                    "entropy": entropy,
+                    "value": values,
+                    "reward": reward.detach(),
+                    "done": torch.zeros_like(reward, dtype=torch.bool),
+                })
+                totals["progress"] += float(progress.mean().detach())
+                totals["invalid"] += float(invalid.float().mean().detach())
+                totals["steps"] += 1.0
+                observations, rewards, terminated, truncated, info = env.step(actions_t.detach().cpu().tolist())
+                dones = [bool(a or b) for a, b in zip(terminated, truncated)]
+                rollout[-1]["done"] = torch.tensor(dones, device=device, dtype=torch.bool)
+                active_age = active_age + 1
+                if all(dones):
+                    break
+                h = h.detach(); l = l.detach()
+            if rollout:
+                with torch.no_grad():
+                    next_value = torch.zeros_like(rollout[-1]["value"])
+                    advantage = torch.zeros_like(next_value)
+                    returns = []
+                    advantages = []
+                    for step in reversed(rollout):
+                        not_done = (~step["done"]).float()
+                        delta = step["reward"] + gamma * next_value * not_done - step["value"].detach()
+                        advantage = delta + gamma * gae_lambda * not_done * advantage
+                        advantages.append(advantage)
+                        returns.append(advantage + step["value"].detach())
+                        next_value = step["value"].detach()
+                    advantages.reverse(); returns.reverse()
+                log_probs = torch.cat([step["log_prob"] for step in rollout])
+                entropies = torch.cat([step["entropy"] for step in rollout])
+                values = torch.cat([step["value"] for step in rollout])
+                advantages_t = torch.cat(advantages)
+                returns_t = torch.cat(returns)
+                if int(advantages_t.numel()) > 1:
+                    advantages_t = (advantages_t - advantages_t.mean()) / (advantages_t.std(unbiased=False) + 1e-6)
+                actor_loss = -(log_probs * advantages_t.detach()).mean()
+                value_loss = torch.nn.functional.mse_loss(values, returns_t)
+                loss = actor_loss + value_weight * value_loss - entropy_weight * entropies.mean()
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+                optimizer.step()
+                totals["loss"] += float(loss.detach())
+        last = totals
+        reward_monitor = totals["progress"] / max(totals["steps"], 1.0) - invalid_penalty * totals["invalid"] / max(totals["steps"], 1.0)
+        print(json.dumps({
+            "stage": "decoder_rl", "epoch": epoch,
+            "loss": totals["loss"] / max(len(jobs), 1),
+            "progress": totals["progress"] / max(totals["steps"], 1.0),
+            "invalid_static": totals["invalid"] / max(totals["steps"], 1.0),
+        }))
+        if reward_monitor > best_reward + min_delta:
+            best_reward, stale = reward_monitor, 0
+        else:
+            stale += 1
+        if epoch >= min_epochs and patience > 0 and stale >= patience:
+            break
+    return {
+        "decoder_loss": last["loss"] / max(last["steps"], 1.0),
+        "decoder_progress_reward": last["progress"] / max(last["steps"], 1.0),
+        "decoder_invalid_static_rate": last["invalid"] / max(last["steps"], 1.0),
+        "decoder_epochs": float(epoch),
+    }
 
 
 def _rhcr(observations: list[dict], horizon: int) -> tuple["RHCRInference", list[int]]:
@@ -330,18 +483,21 @@ def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
     with torch.no_grad():
         frames_t = torch.from_numpy(frames_np).to(device)[None]
         total_ticks = int(frames_t.shape[1])
-        codes = torch.zeros(total_ticks, dtype=torch.long)
+        latents = torch.zeros(total_ticks, twin.config.cvae_latent_dim, dtype=torch.float32, device=device)
         actions = torch.zeros(total_ticks, dtype=torch.long)
         termination = torch.zeros(total_ticks)
         covered = torch.zeros(total_ticks, dtype=torch.bool)
         starts = torch.zeros(total_ticks, dtype=torch.bool)
         for seg_start, length in segments:
+            length = min(int(length), int(twin.config.max_len), total_ticks - (history_len + int(seg_start)))
+            if length <= 0:
+                continue
             tick = history_len + seg_start
             patch = frames_t[0, tick]
             segment_actions = torch.from_numpy(
                 focal_actions[seg_start : seg_start + length][None]
             ).to(device=device, dtype=torch.long)
-            _, _, gc, _, _, cc, _ = twin.encode(
+            mean, _, _, _ = twin.encode(
                 patch[:1][None],
                 patch[2:][None],
                 segment_actions,
@@ -350,7 +506,7 @@ def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
                 context_sequence=frames_t[:, : tick + 1],
                 burn_in=tick,
             )
-            codes[tick : tick + length] = int(twin.join_codes(gc, cc).item())
+            latents[tick : tick + length] = mean[0]
             actions[tick : tick + length] = torch.tensor(
                 focal_actions[seg_start : seg_start + length], dtype=torch.long
             )
@@ -361,7 +517,7 @@ def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
     return {
         "frames": frames_t[0],
         "raw_distances": torch.from_numpy(raw_distances_np).to(device),
-        "codes": codes, "actions": actions, "termination": termination,
+        "latents": latents.cpu(), "actions": actions, "termination": termination,
         "covered": covered, "segment_starts": starts,
         "history_len": history_len,
         "n_segments": len(segments),
@@ -400,7 +556,7 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
     max_ticks = max(ticks)
     frames = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[1:])
     raw_distances = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[2:])
-    codes = torch.zeros(len(branches), max_ticks, dtype=torch.long)
+    latents = torch.zeros(len(branches), max_ticks, branches[0]["latents"].shape[-1])
     actions = torch.zeros(len(branches), max_ticks, dtype=torch.long)
     termination = torch.zeros(len(branches), max_ticks)
     covered = torch.zeros(len(branches), max_ticks, dtype=torch.bool)
@@ -409,13 +565,13 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
         tick_count = branch["frames"].shape[0]
         frames[row, :tick_count] = branch["frames"]
         raw_distances[row, :tick_count] = branch["raw_distances"]
-        codes[row, :tick_count] = branch["codes"]
+        latents[row, :tick_count] = branch["latents"]
         actions[row, :tick_count] = branch["actions"]
         termination[row, :tick_count] = branch["termination"]
         covered[row, :tick_count] = branch["covered"]
         starts[row, :tick_count] = branch["segment_starts"]
     return {
-        "frames": frames.to(device), "codes": codes.to(device),
+        "frames": frames.to(device), "latents": latents.to(device),
         "raw_distances": raw_distances.to(device),
         "actions": actions.to(device), "termination": termination.to(device),
         "covered": covered.to(device), "segment_starts": starts.to(device),
@@ -721,180 +877,251 @@ def train_online_dual_online(
     run_dir: Path, method: str, data_cfg: dict, cfg: dict,
     device: torch.device, seed: int,
 ):
-    """docs/onlineML.md §�?loop: rollout anchors -> RHCR branches ->
-    alternating low (3 epochs) / high (1 epoch) updates."""
-    seed_everything(seed + 3)
+    """Outer loop that repeatedly calls decoder-rl and policy-il stages."""
     online = cfg.get("online", {}) or {}
     iterations = int(online.get("iterations", 8))
+    resume_from = int(online.get("resume_from", 0))
+    probe_every = int(online.get("probe_every", 1))
+    models_dir = run_dir / "models"
+    metrics_dir = run_dir / "metrics"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = models_dir / f"online_dual_{method}.pt"
+    history: list[dict] = []
+    for iteration in range(resume_from + 1, iterations + 1):
+        print(json.dumps({"stage": "train_online_dual", "iteration": iteration, "step": "decoder_rl"}))
+        _, decoder_metrics = run_decoder_rl_stage(
+            system_path, tokenizer_path, policy_path, data_dir, run_dir, method,
+            data_cfg, cfg, device, seed + iteration,
+        )
+        print(json.dumps({"stage": "train_online_dual", "iteration": iteration, "step": "policy_il"}))
+        checkpoint_path, policy_metrics = run_policy_il_stage(
+            system_path, tokenizer_path, policy_path, data_dir, run_dir, method,
+            data_cfg, cfg, device, seed + iteration,
+        )
+        row = {
+            "iteration": iteration,
+            **{f"decoder_{k}": v for k, v in decoder_metrics.items() if k not in {"method", "architecture"}},
+            **{f"policy_{k}": v for k, v in policy_metrics.items() if k not in {"method", "architecture"}},
+        }
+        if probe_every and iteration % probe_every == 0:
+            controller = _make_controller(cfg, checkpoint_path, device)
+            probe = _probe_controller(cfg, controller, device, int(cfg["evaluation"]["steps"]))
+            row.update({f"probe_{k}": v for k, v in probe.items()})
+        history.append(row)
+        _save_system(*load_online_dual(str(checkpoint_path.resolve()), device), models_dir / f"online_dual_{method}_iter{iteration:02d}.pt")
+        print(json.dumps({
+            "stage": "train_online_dual", "iteration": iteration,
+            "decoder_loss": row.get("decoder_decoder_loss", 0.0),
+            "decoder_progress": row.get("decoder_decoder_progress_reward", 0.0),
+            "decoder_invalid_static": row.get("decoder_decoder_invalid_static_rate", 0.0),
+            "policy_loss": row.get("policy_high_loss", 0.0),
+            "policy_termination_loss": row.get("policy_termination_loss", 0.0),
+            "throughput": row.get("probe_avg_throughput", None),
+            "static_rejections": row.get("probe_token_static_rejections", None),
+            "reservation_rejections": row.get("probe_token_reservation_rejections", None),
+        }))
+    result = {
+        "method": method, "architecture": "online_dual",
+        "frozen": "backbone,tokenizer encoder",
+        "history": history,
+    }
+    (metrics_dir / f"online_dual_{method}.json").write_text(
+        json.dumps(result, indent=2), encoding="utf-8"
+    )
+    return checkpoint_path, result
+
+
+def run_decoder_rl_stage(
+    system_path: Path, tokenizer_path: Path, policy_path: Path,
+    data_dir: Path, run_dir: Path, method: str, data_cfg: dict, cfg: dict,
+    device: torch.device, seed: int,
+) -> tuple[Path, dict]:
+    """Run only the real-environment decoder actor-critic stage."""
+    seed_everything(seed + 5)
+    online = cfg.get("online", {}) or {}
     rollout_episodes = int(online.get("rollout_episodes", 2))
     anchors_per_iteration = int(online.get("anchors_per_iteration", 64))
     branch_horizon = int(online.get("branch_horizon", 24))
-    low_epochs = int(online.get("low_epochs", 3))
-    high_epochs = int(online.get("high_epochs", 1))
-    final_high_epochs = int(online.get("final_high_epochs", 3))
-    # Mini-batch SGD over the branch pool, like the SFT loop: every epoch
-    # shuffles the branches and takes len/bs gradient steps (r4 trained one
-    # full-batch step per epoch �?12 total �?and never moved the weights).
-    batch_size = int(online.get("batch_size", 16))
     rollout_workers = int(online.get("rollout_workers", 1))
     branch_workers = int(online.get("branch_workers", 0))
     anchor_sampling = str(online.get("anchor_sampling", "random"))
-    learning_rate = float(online.get("learning_rate", 3e-4))
-    high_learning_rate = float(online.get("high_learning_rate", learning_rate))
-    action_loss_weight = float(online.get("action_loss_weight", 1.0))
-    termination_weight = float(online.get("termination_weight", 1.0))
-    freeze_termination = bool(online.get("freeze_termination", False))
-    probe_every = int(online.get("probe_every", 1))
     event_min_len = int(data_cfg.get("event_min_len", 3))
     radius = int(data_cfg.get("patch_radius", 5))
-
-    system, twin = load_online_dual(str(Path(system_path).resolve()), device)
-    for name, param in system.named_parameters():
-        if name.startswith("backbone") or "codebook" in name:
-            param.requires_grad_(False)
 
     models_dir = run_dir / "models"
     metrics_dir = run_dir / "metrics"
     models_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = models_dir / f"online_dual_{method}.pt"
+
+    system_path = Path(system_path)
+    if checkpoint_path.exists():
+        system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
+    elif system_path.exists():
+        system, twin = load_online_dual(str(system_path.resolve()), device)
+    else:
+        twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
+        policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
+        system = OnlineDualToken(twin, policy).to(device).eval()
+        system_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_system(system, twin, system_path)
     _save_system(system, twin, checkpoint_path)
-
-    # Resume support: long trainings can be terminated mid-run (the process
-    # is killed without an exception), but every iteration's checkpoint is on
-    # disk �?set online.resume_from to the last completed iteration to
-    # continue from there instead of restarting. Rollout seeds are
-    # deterministic (seed_offset = iteration), so a resumed iteration
-    # replays the identical anchors.
-    resume_from = int(online.get("resume_from", 0))
-    if resume_from > 0:
-        resume_path = models_dir / f"online_dual_{method}_iter{resume_from:02d}.pt"
-        if not resume_path.exists():
-            raise RuntimeError(f"resume checkpoint not found: {resume_path}")
-        checkpoint = torch.load(resume_path, map_location=device, weights_only=True)
-        if checkpoint.get("architecture") != "online_dual":
-            raise ValueError(f"expected an online_dual checkpoint: {resume_path}")
-        system.load_state_dict(checkpoint["state_dict"])
-        # Rewrite the live checkpoint so the rollout controller below is
-        # built from the resumed weights, not the SFT init.
-        _save_system(system, twin, checkpoint_path)
-        print(json.dumps({"resume_from_iteration": resume_from, "checkpoint": str(resume_path)}))
-
     controller = _make_controller(cfg, checkpoint_path, device)
-    history: list[dict] = []
-    best, best_state = math.inf, None
-    for iteration in range(resume_from + 1, iterations + 1):
-        print(json.dumps({"iteration": iteration, "phase": "rollout"}))
-        if rollout_workers > 1:
-            anchors = collect_online_anchors_parallel(
-                cfg, checkpoint_path, device, rollout_episodes,
-                max_anchors=anchors_per_iteration, seed_offset=iteration,
-                agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
-                workers=rollout_workers, sampling=anchor_sampling,
-            )
-        else:
-            anchors = collect_online_anchors(
-                cfg, controller, rollout_episodes,
-                max_anchors=anchors_per_iteration, seed_offset=iteration,
-                agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
-                sampling=anchor_sampling,
-            )
-        if not anchors:
-            raise RuntimeError("no anchors collected �?check the train-window scenarios")
-        branches = build_expert_branches(
-            anchors, branch_horizon, event_min_len, radius, device, twin,
-            workers=branch_workers, progress=bool(online.get("progress", True)),
+
+    if rollout_workers > 1:
+        anchors = collect_online_anchors_parallel(
+            cfg, checkpoint_path, device, rollout_episodes,
+            max_anchors=anchors_per_iteration, seed_offset=seed,
+            agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
+            workers=rollout_workers, sampling=anchor_sampling,
         )
-        n_segments = sum(branch["n_segments"] for branch in branches)
-
-        def run_phase(phase: str, epochs: int) -> dict[str, float]:
-            # GRUCell backward refuses to run under eval mode; the unroll
-            # must see train() even though no dropout is used here.
-            system.train()
-            _freeze_phase(system, phase, freeze_termination)
-            trainable = [p for p in system.parameters() if p.requires_grad]
-            phase_lr = high_learning_rate if phase == "high" else learning_rate
-            optimizer = torch.optim.AdamW(trainable, lr=phase_lr)
-            totals = {
-                "high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0,
-                "high_accuracy": 0.0,
-            }
-            steps = 0
-            for _ in range(epochs):
-                indices = torch.randperm(len(branches))
-                for lo in range(0, len(branches), batch_size):
-                    mini = _stack_branches(
-                        [branches[index] for index in indices[lo : lo + batch_size]], device
-                    )
-                    optimizer.zero_grad(set_to_none=True)
-                    out = system.unroll(
-                        mini["frames"], mini["codes"], mini["actions"],
-                        mini["termination"], mini["covered"], mini["segment_starts"],
-                        action_loss_weight=action_loss_weight,
-                        termination_weight=termination_weight,
-                        decode_codes="labels",
-                    )
-                    out["loss"].backward()
-                    torch.nn.utils.clip_grad_norm_(trainable, 5.0)
-                    optimizer.step()
-                    for name in totals:
-                        totals[name] += float(out[name].detach())
-                    steps += 1
-            return {name: value / max(steps, 1) for name, value in totals.items()}
-
-        print(json.dumps({"iteration": iteration, "phase": "low", "epochs": low_epochs}))
-        low_metrics = run_phase("low", low_epochs)
-        print(json.dumps({"iteration": iteration, "phase": "high", "epochs": high_epochs}))
-        high_metrics = run_phase("high", high_epochs)
-        print(json.dumps({"iteration": iteration, "phase": "decoder_rl"}))
-        decoder_rl_metrics = _decoder_rl_update(system, branches, device, cfg, batch_size)
-
-        system.to(device).eval()
-        _save_system(system, twin, checkpoint_path)
-        # Per-iteration checkpoint: the composite loss best-tracker below is
-        # not a reliable selector (round-1 loss kept falling while the 100%
-        # throughput halved), so keep every intermediate state to pick the
-        # best by evaluation afterward.
-        _save_system(
-            system, twin,
-            models_dir / f"online_dual_{method}_iter{iteration:02d}.pt",
+    else:
+        anchors = collect_online_anchors(
+            cfg, controller, rollout_episodes,
+            max_anchors=anchors_per_iteration, seed_offset=seed,
+            agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
+            sampling=anchor_sampling,
         )
-        # The controller for the next rollout (and this iteration's probe)
-        # must see the updated weights.
-        del controller
-        controller = _make_controller(cfg, checkpoint_path, device)
-        row = {
-            "iteration": iteration, "n_anchors": len(anchors), "n_segments": n_segments,
-            **{f"low_{k}": v for k, v in low_metrics.items()},
-            **{f"high_{k}": v for k, v in high_metrics.items()},
-            **decoder_rl_metrics,
-        }
-        if probe_every and iteration % int(probe_every) == 0:
-            probe = _probe_controller(cfg, controller, device, int(cfg["evaluation"]["steps"]))
-            row = {**row, **{f"probe_{k}": v for k, v in probe.items()}}
-        history.append(row)
-        print(json.dumps(row))
-        composite = low_metrics["action_loss"] + low_metrics["termination_loss"]
-        if composite < best - 0.0005:
-            best, best_state = composite, {k: v.detach().cpu().clone() for k, v in system.state_dict().items()}
-
-    if final_high_epochs > 0:
-        print(json.dumps({"phase": "final_high", "epochs": final_high_epochs}))
-        run_phase("high", final_high_epochs)
-        system.to(device).eval()
-        _save_system(system, twin, checkpoint_path)
-    elif best_state is not None:
-        # No final-high phase: keep the best composite-loss iteration.
-        system.load_state_dict(best_state)
-        _save_system(system, twin, checkpoint_path)
-    result = {
-        "method": method, "architecture": "online_dual",
-        "low_epochs_per_iteration": low_epochs, "high_epochs_per_iteration": high_epochs,
-        "frozen": "backbone,geometry_codebook,coordination_codebook,tokenizer encoder",
-        "history": history,
-    }
-    (metrics_dir / f"online_dual_{method}.json").write_text(
-        json.dumps(result, indent=2), encoding="utf-8"
+    if not anchors:
+        raise RuntimeError("no anchors collected for decoder RL")
+    branches = build_expert_branches(
+        anchors, branch_horizon, event_min_len, radius, device, twin,
+        workers=branch_workers, progress=bool(online.get("progress", True)),
     )
+    metrics = _environment_decoder_rl_update(system, twin, branches, cfg, device, seed)
+    system.to(device).eval()
+    _save_system(system, twin, checkpoint_path)
+    result = {
+        "method": method,
+        "architecture": "online_dual",
+        "n_anchors": len(anchors),
+        "n_segments": sum(branch["n_segments"] for branch in branches),
+        **metrics,
+    }
+    (metrics_dir / f"decoder_rl_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return checkpoint_path, result
+
+
+def run_policy_il_stage(
+    system_path: Path, tokenizer_path: Path, policy_path: Path,
+    data_dir: Path, run_dir: Path, method: str, data_cfg: dict, cfg: dict,
+    device: torch.device, seed: int,
+) -> tuple[Path, dict]:
+    """Run only online-dual policy imitation from RHCR branch labels."""
+    seed_everything(seed + 7)
+    online = cfg.get("online", {}) or {}
+    rollout_episodes = int(online.get("rollout_episodes", 2))
+    anchors_per_iteration = int(online.get("anchors_per_iteration", 64))
+    branch_horizon = int(online.get("branch_horizon", 24))
+    high_epochs = int(online.get("high_epochs", 1))
+    policy_max_epochs = int(online.get("policy_max_epochs", max(high_epochs, 1)))
+    policy_min_epochs = int(online.get("policy_min_epochs", 1))
+    policy_patience = int(online.get("policy_patience", 2))
+    policy_min_delta = float(online.get("policy_min_delta", 1e-4))
+    batch_size = int(online.get("batch_size", 16))
+    rollout_workers = int(online.get("rollout_workers", 1))
+    branch_workers = int(online.get("branch_workers", 0))
+    anchor_sampling = str(online.get("anchor_sampling", "random"))
+    high_learning_rate = float(online.get("high_learning_rate", online.get("learning_rate", 3e-4)))
+    action_loss_weight = float(online.get("action_loss_weight", 1.0))
+    termination_weight = float(online.get("termination_weight", 1.0))
+    freeze_termination = bool(online.get("freeze_termination", False))
+    event_min_len = int(data_cfg.get("event_min_len", 3))
+    radius = int(data_cfg.get("patch_radius", 5))
+
+    models_dir = run_dir / "models"
+    metrics_dir = run_dir / "metrics"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = models_dir / f"online_dual_{method}.pt"
+
+    system_path = Path(system_path)
+    if checkpoint_path.exists():
+        system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
+    elif system_path.exists():
+        system, twin = load_online_dual(str(system_path.resolve()), device)
+    else:
+        twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
+        policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
+        system = OnlineDualToken(twin, policy).to(device).eval()
+        system_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_system(system, twin, system_path)
+    _save_system(system, twin, checkpoint_path)
+    controller = _make_controller(cfg, checkpoint_path, device)
+
+    if rollout_workers > 1:
+        anchors = collect_online_anchors_parallel(
+            cfg, checkpoint_path, device, rollout_episodes,
+            max_anchors=anchors_per_iteration, seed_offset=seed,
+            agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
+            workers=rollout_workers, sampling=anchor_sampling,
+        )
+    else:
+        anchors = collect_online_anchors(
+            cfg, controller, rollout_episodes,
+            max_anchors=anchors_per_iteration, seed_offset=seed,
+            agent_counts=cfg.get("online", {}).get("rollout_agent_counts"),
+            sampling=anchor_sampling,
+        )
+    if not anchors:
+        raise RuntimeError("no anchors collected for policy IL")
+    branches = build_expert_branches(
+        anchors, branch_horizon, event_min_len, radius, device, twin,
+        workers=branch_workers, progress=bool(online.get("progress", True)),
+    )
+
+    system.train()
+    _freeze_policy_il(system, freeze_termination)
+    trainable = [p for p in system.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=high_learning_rate)
+    last_metrics = {"high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0, "high_accuracy": 0.0, "epochs": 0.0}
+    best_loss, stale = math.inf, 0
+    max_epochs = max(high_epochs, policy_max_epochs)
+    for epoch in range(1, max_epochs + 1):
+        totals = {"high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0, "high_accuracy": 0.0}
+        steps = 0
+        indices = torch.randperm(len(branches))
+        for lo in range(0, len(branches), batch_size):
+            mini = _stack_branches([branches[index] for index in indices[lo : lo + batch_size]], device)
+            optimizer.zero_grad(set_to_none=True)
+            out = system.unroll(
+                mini["frames"], mini["latents"], mini["actions"],
+                mini["termination"], mini["covered"], mini["segment_starts"],
+                action_loss_weight=action_loss_weight,
+                termination_weight=termination_weight,
+                decode_latents="labels",
+            )
+            out["loss"].backward()
+            torch.nn.utils.clip_grad_norm_(trainable, 5.0)
+            optimizer.step()
+            for name in totals:
+                totals[name] += float(out[name].detach())
+            steps += 1
+        last_metrics = {name: value / max(steps, 1) for name, value in totals.items()}
+        last_metrics["epochs"] = float(epoch)
+        print(json.dumps({
+            "stage": "policy_il", "epoch": epoch,
+            "high_loss": last_metrics["high_loss"],
+            "termination_loss": last_metrics["termination_loss"],
+            "high_accuracy": last_metrics["high_accuracy"],
+        }))
+        if last_metrics["high_loss"] < best_loss - policy_min_delta:
+            best_loss, stale = last_metrics["high_loss"], 0
+        else:
+            stale += 1
+        if epoch >= max(policy_min_epochs, high_epochs) and policy_patience > 0 and stale >= policy_patience:
+            break
+
+    system.to(device).eval()
+    _save_system(system, twin, checkpoint_path)
+    result = {
+        "method": method,
+        "architecture": "online_dual",
+        "n_anchors": len(anchors),
+        "n_segments": sum(branch["n_segments"] for branch in branches),
+        **last_metrics,
+    }
+    (metrics_dir / f"policy_il_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return checkpoint_path, result
 

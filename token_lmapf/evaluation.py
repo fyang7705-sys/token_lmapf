@@ -79,14 +79,7 @@ def _write_online_views(rows: list[dict], run_dir: Path) -> None:
     run_views(_online_view_rows(rows), views, eval_dir=run_dir / "figures")
 
 def _held_out_splits(data_cfg: dict) -> dict[str, tuple[int, int]]:
-    """Scenario offsets of the train/val/test episode windows.
-
-    Collection writes episodes in split order, so the held-out windows are
-    contiguous and disjoint: train ``[0, T)``, val ``[T, T+V)``, test
-    ``[T+V, T+V+E)``. The final evaluation reads the test window; validation
-    runs during CTDE training read the val window and never touch test
-    scenarios, so checkpoint selection cannot leak into the final evaluation.
-    """
+    """Scenario offsets of the train/val/test episode windows."""
     train = int(data_cfg.get("train_episodes", 20))
     val = int(data_cfg.get("val_episodes", 18))
     test = int(data_cfg.get("test_episodes", 18))
@@ -102,12 +95,7 @@ def _native_jobs(
     count: int | None = None,
     agent_counts: list[int] | None = None,
 ):
-    """Yield held-out benchmark scenarios using the same split rule as collection.
-
-    ``start_offset``/``count``/``agent_counts`` default to the final test
-    window; override them to build the lighter fixed validation set used
-    during training (see token_lmapf.ctde._validation_jobs).
-    """
+    """Yield held-out benchmark scenarios using the collection split rule."""
     from .pogema_data import collection_experiments
 
     test_start, _ = _held_out_splits(config["data"])["test"]
@@ -210,13 +198,9 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
         code_source: str = "policy", oracle_duration: str = "segment",
         shuffle_mode: str = "both",
     ):
-        ctde_policy = run_dir / "models" / f"policy_{method}_ctde.pt"
-        grpo_policy = run_dir / "models" / f"policy_{method}_grpo.pt"
         sft_policy = bool(evaluation.get("sft_policy", False))
         policy_path = (
             run_dir / "models" / f"policy_{method}.pt" if sft_policy
-            else ctde_policy if ctde_policy.exists()
-            else grpo_policy if grpo_policy.exists()
             else run_dir / "models" / f"policy_{method}.pt"
         )
         oracle = evaluation.get("oracle", {}) or {}
@@ -244,7 +228,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             goal_visible_bias=float(evaluation.get("goal_visible_bias", 5.0)),
             token_commit_cap=evaluation.get("token_commit_cap"),
             fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
-            # Phase-2 oracle evaluation: code_source replaces the policy's
+            # Oracle evaluation: code_source replaces the policy's
             # code with RHCR-encoded oracle codes (or a shuffled ablation),
             # oracle_duration "segment"/"stop" selects 2A/2B, and
             # oracle_test_agents restricts the token chain to a subset while
@@ -274,7 +258,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     controller_factories.append((f"Token-{method}", lambda: token_controller))
     oracle = evaluation.get("oracle", {}) or {}
     if oracle.get("enabled", False):
-        # Phase-2 oracle upper bound: RHCR-encoded codes executed by the
+        # Oracle upper bound: RHCR-encoded codes executed by the
         # frozen stepwise decoder — 2A expert-segment duration, 2B frozen
         # SFT stop — plus the shuffled-code semantics ablation. Experiment
         # 2.1 replaces the intra-batch shuffled row with deterministic code
@@ -324,7 +308,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             env = wrap_global_guidance(create_env_base(env_config))
             controller = factory()
             if oracle.get("enabled", False) and oracle.get("randomize_test_agent", True):
-                # Phase-2 mixed environments randomize the token-chain
+                # Mixed environments randomize the token-chain
                 # identity per episode; the same identity serves every
                 # controller row so the rows stay comparable.
                 identity = random.Random(

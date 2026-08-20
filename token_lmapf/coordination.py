@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from .reservation import Conflict, ReservationSnapshot, ReservationTable, XY
 
@@ -11,7 +11,7 @@ TokenSource = Literal["policy", "prefix", "pibt", "wait"]
 
 @dataclass(frozen=True)
 class CandidateToken:
-    code: int
+    code: Any
     actions: tuple[int, ...]
     source: TokenSource = "policy"
     # Phase-2 oracle (2A): fixed option duration in ticks. When set, the
@@ -26,7 +26,7 @@ class CandidateToken:
 
 @dataclass
 class ActiveToken:
-    code: int
+    code: Any
     actions: tuple[int, ...]
     path: tuple[XY, ...]
     source: TokenSource

@@ -563,9 +563,9 @@ class TokenLMAPFInference:
         start = time.perf_counter()
         if self.system is not None:
             # Online-dual: one shared-CNN forward, both GRUs advance. The
-            # policy GRU state selects the next code and predicts token
+            # policy GRU state predicts the next latent and token
             # termination; the decoder GRU state conditions the next atom.
-            logits, policy_termination, state, low_state, spatial = self.system.advance(
+            latent, policy_termination, state, low_state, spatial = self.system.advance(
                 patches, dynamics, distances,
                 self.recurrent_hidden, self.low_recurrent_hidden,
             )
@@ -574,18 +574,18 @@ class TokenLMAPFInference:
             self.low_recurrent_hidden = low_state.detach()
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
-                "logits": logits, "state": state, "low_state": low_state,
+                "latent": latent, "state": state, "low_state": low_state,
                 "spatial": spatial, "policy_termination": policy_termination,
             }
         else:
-            logits, state, stop = self.policy(
+            latent, state, stop = self.policy(
                 patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
             )
             self.policy_inference_runtime += time.perf_counter() - start
             self.recurrent_hidden = state.detach()
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
-                "logits": logits, "state": state, "stop": stop,
+                "latent": latent, "state": state, "stop": stop,
             }
         self.policy_batches += 1
 
@@ -595,49 +595,35 @@ class TokenLMAPFInference:
             raise RuntimeError("dynamic recurrent frame was not advanced")
         frame = self._dynamic_frame
         rows = torch.tensor(agents, device=self.device, dtype=torch.long)
-        logits = frame["logits"].index_select(0, rows)
+        latents = frame["latent"].index_select(0, rows)
         states = frame["state"].index_select(0, rows)
-        codes = logits.argmax(-1)
         shuffle_reference = None
         if self.cfg.code_source == "shuffled":
-            # Experiment-2.1 semantics ablation: deterministic code
-            # derangement g' = (g + Δg) mod G, c' = (c + Δc) mod C (Δ ≠ 0) —
-            # a bijection with no fixed point, valid for any batch size (the
-            # old intra-batch permutation is the identity for a single test
-            # agent). "zero" blanks the code embeddings fed to the decoder;
-            # "fixed" pins every agent to the same code.
-            shuffle_reference = codes.clone()
+            # Continuous-latent semantics ablation. "zero" blanks the latent,
+            # "fixed" pins all agents to a deterministic constant, and the
+            # remaining modes flip the latent sign.
+            shuffle_reference = latents.clone()
             if self.cfg.shuffle_mode == "fixed":
-                fixed_code = (
-                    self.cfg.shuffle_delta_geo * self.tokenizer.config.coordination_codebook_size
-                    + self.cfg.shuffle_delta_coord
-                )
-                codes = torch.full_like(codes, fixed_code)
+                latents = torch.full_like(latents, float(self.cfg.shuffle_delta_coord) * 0.1)
+            elif self.cfg.shuffle_mode == "zero":
+                latents = torch.zeros_like(latents)
             else:
-                gc0, cc0 = self.tokenizer.split_codes(codes)
-                if self.cfg.shuffle_mode in ("geo", "both"):
-                    gc0 = (gc0 + self.cfg.shuffle_delta_geo) % self.tokenizer.config.geometry_codebook_size
-                if self.cfg.shuffle_mode in ("coord", "both"):
-                    cc0 = (cc0 + self.cfg.shuffle_delta_coord) % self.tokenizer.config.coordination_codebook_size
-                codes = self.tokenizer.join_codes(gc0, cc0)
+                latents = -latents
         oracle_remaining_map: dict[int, int | None] = {}
         if self.cfg.code_source == "oracle":
-            plan = self._oracle_codes(observations, agents)
+            plan = self._oracle_latents(observations, agents)
             for row, agent in enumerate(agents):
-                code, segment_length = plan[agent]
-                codes[row] = code
+                latent, segment_length = plan[agent]
+                latents[row] = latent.to(self.device)
                 if self.cfg.oracle_duration == "segment":
                     oracle_remaining_map[agent] = segment_length
                 else:
                     oracle_remaining_map[agent] = None
-        gc, cc = self.tokenizer.split_codes(codes)
-        zero_codes = shuffle_reference is not None and self.cfg.shuffle_mode == "zero"
         start = time.perf_counter()
         if self.system is not None:
             decoded = self.system.decode(
                 frame["spatial"].index_select(0, rows),
-                torch.zeros_like(self.system.geometry_codebook(gc)) if zero_codes else self.system.geometry_codebook(gc),
-                torch.zeros_like(self.system.coordination_codebook(cc)) if zero_codes else self.system.coordination_codebook(cc),
+                latents,
                 frame["low_state"].index_select(0, rows),
             )
             termination = frame["policy_termination"].index_select(0, rows)
@@ -645,8 +631,7 @@ class TokenLMAPFInference:
             decoded = self.tokenizer.decode_step(
                 frame["patches"].index_select(0, rows),
                 frame["distances"].index_select(0, rows),
-                torch.zeros_like(self.tokenizer.geometry_codebook(gc)) if zero_codes else self.tokenizer.geometry_codebook(gc),
-                torch.zeros_like(self.tokenizer.coordination_codebook(cc)) if zero_codes else self.tokenizer.coordination_codebook(cc),
+                latents,
                 dynamic=frame["dynamics"].index_select(0, rows),
                 recurrent_context=states,
             )
@@ -658,20 +643,17 @@ class TokenLMAPFInference:
             # (level 2); throughput/reverts (level 3) come from the episode
             # metrics. If logits change but throughput does not, the PIBT
             # executor or the environment fallback is masking the code.
-            ogc, occ = self.tokenizer.split_codes(shuffle_reference)
             if self.system is not None:
                 orig_logits = self.system.decode(
                     frame["spatial"].index_select(0, rows),
-                    self.system.geometry_codebook(ogc),
-                    self.system.coordination_codebook(occ),
+                    shuffle_reference,
                     frame["low_state"].index_select(0, rows),
                 )
             else:
                 orig_logits = self.tokenizer.decode_step(
                     frame["patches"].index_select(0, rows),
                     frame["distances"].index_select(0, rows),
-                    self.tokenizer.geometry_codebook(ogc),
-                    self.tokenizer.coordination_codebook(occ),
+                    shuffle_reference,
                     dynamic=frame["dynamics"].index_select(0, rows),
                     recurrent_context=states,
                 )
@@ -683,7 +665,7 @@ class TokenLMAPFInference:
         return {
             agent: [
                 CandidateToken(
-                    int(codes[row]), (int(first_actions[row]),),
+                    latents[row].detach().cpu(), (int(first_actions[row]),),
                     oracle_remaining=oracle_remaining_map.get(agent),
                     terminate_after=bool(
                         termination is not None
@@ -695,10 +677,10 @@ class TokenLMAPFInference:
         }
 
     @torch.inference_mode()
-    def _oracle_codes(
+    def _oracle_latents(
         self, observations: list[dict], agents: list[int],
-    ) -> dict[int, tuple[int, int]]:
-        """Encode RHCR's fresh plan as oracle codes for the test agents.
+    ) -> dict[int, tuple[torch.Tensor, int]]:
+        """Encode RHCR's fresh plan as oracle latents for the test agents.
 
         Phase-2 oracle: a temporary RHCR controller is initialized from the
         current real state (forcing a new plan) and replayed forward up to
@@ -707,7 +689,7 @@ class TokenLMAPFInference:
         data, and the first segment is encoded with the frozen tokenizer
         encoder, conditioned on the decision frame's patch/distance/dynamic
         and the current GRU state (exactly the SFT encoding contract).
-        Returns {agent: (code, segment_length)}.
+        Returns {agent: (latent_mean, segment_length)}.
         """
         from rhcr_cpp.rhcr import RHCRConfig, RHCRInference
 
@@ -757,7 +739,7 @@ class TokenLMAPFInference:
         rhcr.act(init_observations)
         steps = [[int(action) for action in rhcr.act(observations)] for _ in range(max_len)]
         grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
-        plan: dict[int, tuple[int, int]] = {}
+        plan: dict[int, tuple[torch.Tensor, int]] = {}
         for agent in agents:
             future_actions = [steps[tick][agent] for tick in range(max_len)]
             future_positions = [tuple(self.states[agent].position)]
@@ -772,14 +754,14 @@ class TokenLMAPFInference:
             )
             lengths_t = torch.tensor([length], device=self.device, dtype=torch.long)
             row = torch.tensor([agent], device=self.device, dtype=torch.long)
-            _, _, gc, _, _, cc, _ = self.tokenizer.encode(
+            mean, _, _, _ = self.tokenizer.encode(
                 frame["patches"].index_select(0, row),
                 frame["distances"].index_select(0, row),
                 actions_t, lengths_t,
                 dynamic=frame["dynamics"].index_select(0, row),
                 recurrent_hidden=frame["state"].index_select(0, row),
             )
-            plan[agent] = (int(self.tokenizer.join_codes(gc, cc).item()), length)
+            plan[agent] = (mean[0].detach().cpu(), length)
         return plan
 
     @torch.inference_mode()
@@ -870,11 +852,9 @@ class TokenLMAPFInference:
         if not running:
             return
         rows = torch.tensor(running, device=self.device, dtype=torch.long)
-        codes = torch.tensor(
-            [self.states[agent].active.code for agent in running],
-            device=self.device, dtype=torch.long,
-        )
-        gc, cc = self.tokenizer.split_codes(codes)
+        latents = torch.stack(
+            [self.states[agent].active.code for agent in running]
+        ).to(self.device)
         start = time.perf_counter()
         if self.system is not None:
             # Online-dual: one decode step under the current frame's spatial
@@ -883,8 +863,7 @@ class TokenLMAPFInference:
             # ends after this atom.
             logits = self.system.decode(
                 frame["spatial"].index_select(0, rows),
-                self.system.geometry_codebook(gc),
-                self.system.coordination_codebook(cc),
+                latents,
                 frame["low_state"].index_select(0, rows),
             )
             termination = frame["policy_termination"].index_select(0, rows)
@@ -892,8 +871,7 @@ class TokenLMAPFInference:
             logits = self.tokenizer.decode_step(
                 frame["patches"].index_select(0, rows),
                 frame["distances"].index_select(0, rows),
-                self.tokenizer.geometry_codebook(gc),
-                self.tokenizer.coordination_codebook(cc),
+                latents,
                 dynamic=frame["dynamics"].index_select(0, rows),
                 recurrent_context=frame["state"].index_select(0, rows),
             )
@@ -959,12 +937,12 @@ class TokenLMAPFInference:
 
     def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
         source = "wait" if action == WAIT else "pibt"
-        codebook_size = (
-            self.policy.config.codebook_size if self.policy is not None
-            else self.system.geometry_codebook.num_embeddings * self.system.coordination_codebook.num_embeddings
+        latent_dim = (
+            self.policy.config.cvae_latent_dim if self.policy is not None
+            else self.system.policy_config.cvae_latent_dim
         )
         candidate = CandidateToken(
-            codebook_size, (action,), source
+            torch.zeros(latent_dim), (action,), source
         )
         # Inline the single-step case of _safe_prefix_path: PIBT candidates are
         # always one action, so skip the general path machinery in the hot loop.
