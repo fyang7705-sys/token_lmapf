@@ -596,6 +596,7 @@ class OnlineDualToken(nn.Module):
         if len(rows):
             label_source = latents.reshape(batch * ticks, -1)
             state = h_states.reshape(batch * ticks, -1)
+            # policy_source = self.latent_head(state)
             policy_source = self.latent_head(state).detach()
             zero_source = torch.zeros_like(label_source)
             random_source = torch.randn_like(label_source)

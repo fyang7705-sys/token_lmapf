@@ -18,7 +18,7 @@ from tqdm.auto import tqdm
 
 # Process-local only. Workers never share controller state with one another;
 # a cached token controller is reset before every independent evaluation task.
-_EVALUATION_TOKEN_CONTROLLER_CACHE: dict[tuple[str, str, str, str, str, str], object] = {}
+_EVALUATION_TOKEN_CONTROLLER_CACHE: dict[tuple[object, ...], object] = {}
 
 
 def _online_view_rows(rows: list[dict]) -> list[dict]:
@@ -84,14 +84,25 @@ def _write_online_views(rows: list[dict], run_dir: Path) -> None:
     }
     run_views(_online_view_rows(rows), views, eval_dir=run_dir / "figures")
 
-def _held_out_splits(data_cfg: dict) -> dict[str, tuple[int, int]]:
-    """Scenario offsets of the train/val/test episode windows."""
+def _held_out_splits(data_cfg: dict, total: int | None = None) -> dict[str, tuple[int, int]]:
     train = int(data_cfg.get("train_episodes", 20))
     val = int(data_cfg.get("val_episodes", 18))
     test = int(data_cfg.get("test_episodes", 18))
     if min(train, val, test) < 0:
         raise ValueError("data episode split counts must be non-negative")
-    return {"train": (0, train), "val": (train, val), "test": (train + val, test)}
+    if total is None:
+        return {"train": (0, train), "val": (train, val), "test": (train + val, test)}
+    total = int(total)
+    if total < val + test:
+        raise ValueError(
+            f"scenario pool too small for a tail val/test split: need at least "
+            f"{val + test} scenarios, found {total}"
+        )
+    return {
+        "train": (0, train),
+        "val": (total - val - test, val),
+        "test": (total - test, test),
+    }
 
 
 def _native_jobs(
@@ -100,13 +111,10 @@ def _native_jobs(
     start_offset: int | None = None,
     count: int | None = None,
     agent_counts: list[int] | None = None,
+    tail: int | None = None,
 ):
-    """Yield held-out benchmark scenarios using the collection split rule."""
     from .pogema_data import collection_experiments
 
-    test_start, _ = _held_out_splits(config["data"])["test"]
-    start_offset = test_start if start_offset is None else int(start_offset)
-    count = int(config["evaluation"]["episodes"]) if count is None else int(count)
     agent_grid = (
         [int(value) for value in agent_counts]
         if agent_counts is not None
@@ -118,11 +126,31 @@ def _native_jobs(
         scenarios = list(raw["scenarios"].values())
         if experiment["map_names"] is not None:
             scenarios = [scenario for scenario in scenarios if scenario["map_name"] in experiment["map_names"]]
-        first = experiment["scenario_offset"] + start_offset
-        selected = scenarios[first : first + count]
-        if len(selected) != count:
+        splits = _held_out_splits(config["data"], total=len(scenarios))
+        test_start, _ = splits["test"]
+        if tail is not None:
+            # Tail window: the last ``tail`` scenarios of the pool (like the
+            # default eval test window). Keeps validation disjoint from any
+            # start-offset training window without an explicit offset.
+            if int(tail) > len(scenarios):
+                raise ValueError(
+                    f"tail window {tail} exceeds scenario pool size "
+                    f"{len(scenarios)} for {experiment['name']}"
+                )
+            window_start = len(scenarios) - int(tail)
+            window_count = int(tail)
+        elif start_offset is None:
+            window_start = test_start
+            window_count = int(config["evaluation"]["episodes"])
+        else:
+            window_start = int(start_offset)
+            window_count = int(config["evaluation"]["episodes"]) if count is None else int(count)
+        first = experiment["scenario_offset"] + window_start
+        selected = scenarios[first : first + window_count]
+        if len(selected) != window_count:
             raise ValueError(
-                f"not enough held-out scenarios for {experiment['name']}: requested {count}, found {len(selected)}"
+                f"not enough held-out scenarios for {experiment['name']}: "
+                f"requested {window_count}, found {len(selected)}"
             )
         for num_agents in agent_grid or experiment["num_agents"]:
             for relative_index, scenario in enumerate(selected):
@@ -219,6 +247,8 @@ def _make_evaluation_token_controller(
         goal_visible_bias=float(evaluation.get("goal_visible_bias", 5.0)),
         token_commit_cap=evaluation.get("token_commit_cap"),
         fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
+        soft_collision=bool(evaluation.get("soft_collision", False)),
+        reset_recurrent_on_task=bool(evaluation.get("reset_recurrent_on_task", False)),
         code_source=code_source,
         oracle_duration=oracle_duration,
         oracle_test_agents=oracle.get("test_agents"),
@@ -284,6 +314,7 @@ def _run_online_evaluation_task(task: dict) -> dict:
         cache_key = (
             str(run_dir), task["device"], controller_name,
             code_source, oracle_duration, shuffle_mode,
+            bool(evaluation.get("soft_collision", False)),
         )
         controller = _EVALUATION_TOKEN_CONTROLLER_CACHE.get(cache_key)
         if controller is None:
@@ -369,6 +400,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             goal_visible_bias=float(evaluation.get("goal_visible_bias", 5.0)),
             token_commit_cap=evaluation.get("token_commit_cap"),
             fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
+            soft_collision=bool(evaluation.get("soft_collision", False)),
             # Oracle evaluation: code_source replaces the policy's
             # code with RHCR-encoded oracle codes (or a shuffled ablation),
             # oracle_duration "segment"/"stop" selects 2A/2B, and

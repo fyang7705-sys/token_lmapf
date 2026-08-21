@@ -62,6 +62,8 @@ if Extra is not None:
         # tick). 0.0 keeps the legacy static ranking. Mirrors Follower's
         # dynamic cost: routes around dense cells without a re-planner.
         fill_congestion_weight: float = 0.0
+        soft_collision: bool = False
+        reset_recurrent_on_task: bool = False
         # Phase-2 oracle evaluation. ``code_source``:
         #   "policy"   — the policy's top-1 code (default; unchanged path)
         #   "oracle"   — RHCR is re-invoked from the current real state and
@@ -1114,7 +1116,8 @@ class TokenLMAPFInference:
 
     @torch.inference_mode()
     def _act_async_top1_pibt(self, observations, rewards=None) -> list[int]:
-        """Persistent top-1 tokens with single-tick reservation and PIBT safety."""
+        """Persistent top-1 tokens with configurable dynamic collision handling."""
+        soft_collision = bool(getattr(self.cfg, "soft_collision", False))
         self.reservations = ReservationTable()
         self.last_policy_agents = []
         # Per-tick dynamic occupancy for the congestion-aware fill ranking.
@@ -1148,8 +1151,14 @@ class TokenLMAPFInference:
                     order_dirty = True
                     recurrent_resets.append(agent)
                 self._finalize_active_token(agent, status="interrupted")
-                fallback.add(agent)
                 self.async_fallbacks += 1
+                if soft_collision:
+                    # The previous intended action was reverted by POGEMA.
+                    # Re-issue the policy token from the new real state now;
+                    # there is no PIBT recovery step in this mode.
+                    idle.append(agent)
+                else:
+                    fallback.add(agent)
                 continue
             state.goal = observed_goal
             active = state.active
@@ -1191,7 +1200,8 @@ class TokenLMAPFInference:
         if order_dirty or len(self._priority_order) != len(pool):
             self._priority_order = sorted(pool, key=self._priority, reverse=True)
 
-        self._reset_recurrent_agents(recurrent_resets)
+        if bool(getattr(self.cfg, "reset_recurrent_on_task", False)):
+            self._reset_recurrent_agents(recurrent_resets)
 
         self._advance_dynamic_context(observations)
         assert self._dynamic_frame is not None
@@ -1279,6 +1289,32 @@ class TokenLMAPFInference:
             agent for agent, state in enumerate(self.states)
             if state.active is None
         )
+        if soft_collision:
+            actions: list[int] = []
+            token_agents = getattr(self, "_token_agents", None)
+            for agent, state in enumerate(self.states):
+                # Mixed oracle evaluation overwrites non-token agents with
+                # RHCR actions below; do not count their placeholders as waits.
+                if token_agents is not None and agent not in token_agents:
+                    actions.append(WAIT)
+                    continue
+                active = state.active
+                if active is None or active.next_action is None:
+                    actions.append(WAIT)
+                    state.planned_position = state.position
+                    self.wait_steps += 1
+                    continue
+                action = active.next_action
+                actions.append(action)
+                state.planned_position = apply_action(state.position, action)
+                active.cursor += 1
+            self.clock += 1
+            if getattr(self, "_rhcr_action_cache", None) is not None:
+                for agent in range(len(actions)):
+                    if token_agents is not None and agent not in token_agents:
+                        actions[agent] = int(self._rhcr_action_cache[agent])
+            return actions
+
         for agent in self._priority_order:
             if agent in fallback:
                 continue

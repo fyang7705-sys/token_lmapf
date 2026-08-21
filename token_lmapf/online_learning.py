@@ -1,8 +1,8 @@
 ﻿"""Online-dual training with decoder RL and policy imitation.
 
-Decoder RL uses policy latents in the real environment and anchors every tick
-to the frozen original tokenizer decoder. Policy IL separately collects live
-controller anchors and labels short RHCR branches.
+Decoder RL uses policy latents in the real environment, dense progress shaping,
+and frozen-tokenizer re-encoding rewards at token boundaries. Policy IL
+separately collects live controller anchors and labels short RHCR branches.
 """
 
 from __future__ import annotations
@@ -19,10 +19,12 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from .constants import apply_action
+from .constants import ACTION_TO_DELTA, WAIT, action_from_positions, apply_action
+from .coordination import ActiveToken, PlanningTransaction
 from .dynamic_models import OnlineDualToken, load_dynamic_policy, load_dynamic_tokenizer, load_online_dual
 from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
 from .pogema_integration import _oracle_segment
+from .reservation import ReservationTable
 from .training import seed_everything
 
 # Parameter prefixes for decoder RL and policy IL. The shared CNN and frozen
@@ -84,6 +86,26 @@ def _freeze_decoder_rl(system: torch.nn.Module, trainable: str = "decoder") -> l
     return params
 
 
+def _decoder_rl_parameter_groups(
+    system: torch.nn.Module, trainable: str,
+) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+    """Return disjoint actor/critic parameter groups for decoder MAPPO."""
+    selected = _freeze_decoder_rl(system, trainable)
+    selected_ids = {id(parameter) for parameter in selected}
+    actor: list[torch.nn.Parameter] = []
+    critic: list[torch.nn.Parameter] = []
+    for name, parameter in system.named_parameters():
+        if id(parameter) not in selected_ids:
+            continue
+        if name.startswith("centralized_value_head."):
+            critic.append(parameter)
+        else:
+            actor.append(parameter)
+    if len(actor) + len(critic) != len(selected):
+        raise RuntimeError("decoder RL parameter partition omitted trainable parameters")
+    return actor, critic
+
+
 def _decoder_rl_execution_reward_terms(
     grid: np.ndarray,
     distance_fields: dict[tuple[int, int], np.ndarray],
@@ -139,20 +161,246 @@ def _decoder_rl_new_token_mask(
     return ~initialized | expired
 
 
-def _tick_distillation_loss(
-    student_logits: torch.Tensor,
-    teacher_logits: torch.Tensor,
-    temperature: float,
+def _decoder_rl_latent_reencoding_mse(
+    twin,
+    contexts: torch.Tensor,
+    action_chunks: list[list[int]],
+    latents: torch.Tensor,
 ) -> torch.Tensor:
-    """KL(teacher || student) over every agent at one environment tick."""
-    temperature = float(temperature)
-    if temperature <= 0:
-        raise ValueError("decoder_rl.distillation_temperature must be positive")
-    teacher_prob = torch.nn.functional.softmax(teacher_logits / temperature, dim=-1)
-    student_log_prob = torch.nn.functional.log_softmax(student_logits / temperature, dim=-1)
-    return torch.nn.functional.kl_div(
-        student_log_prob, teacher_prob, reduction="batchmean"
-    ) * (temperature ** 2)
+    """Re-encode completed real-action chunks and return per-segment MSE."""
+    if not action_chunks or len(action_chunks) != int(contexts.shape[0]):
+        raise ValueError("latent re-encoding requires one non-empty action chunk per context")
+    lengths = torch.tensor(
+        [len(chunk) for chunk in action_chunks], device=contexts.device, dtype=torch.long,
+    )
+    if bool((lengths <= 0).any()):
+        raise ValueError("latent re-encoding does not accept empty segments")
+    max_length = int(lengths.max())
+    if max_length > int(twin.config.max_len):
+        raise ValueError(
+            f"real action segment length {max_length} exceeds tokenizer max_len={twin.config.max_len}"
+        )
+    actions = torch.full(
+        (len(action_chunks), max_length), WAIT,
+        device=contexts.device, dtype=torch.long,
+    )
+    for row, chunk in enumerate(action_chunks):
+        actions[row, : len(chunk)] = torch.tensor(
+            chunk, device=contexts.device, dtype=torch.long,
+        )
+    with torch.no_grad():
+        posterior_mean, _ = twin.cvae_encoder(contexts, actions, lengths)
+    return (latents - posterior_mean).square().mean(-1)
+
+
+def _decoder_rl_segment_reward(
+    goal_completions: torch.Tensor,
+    progress_delta: torch.Tensor,
+    invalid_static: torch.Tensor,
+    dynamic_blocked: torch.Tensor,
+    latent_mse: torch.Tensor,
+    *,
+    goal_weight: float,
+    progress_weight: float,
+    invalid_penalty: float,
+    dynamic_block_penalty: float,
+    latent_consistency_weight: float,
+) -> torch.Tensor:
+    """Return the terminal reward for independently completed token segments."""
+    return (
+        float(goal_weight) * goal_completions
+        + float(progress_weight) * progress_delta
+        - float(invalid_penalty) * invalid_static
+        - float(dynamic_block_penalty) * dynamic_blocked
+        - float(latent_consistency_weight) * latent_mse
+    )
+
+
+def _decoder_rl_tick_progress_reward(
+    progress: torch.Tensor, tick_progress_weight: float,
+) -> torch.Tensor:
+    """Small dense shaping reward; ``progress`` is already clipped per tick."""
+    return float(tick_progress_weight) * progress
+
+
+def _decoder_rl_finish_progress_interval(
+    accumulated: float,
+    entry_distance: float | None,
+    end_distance: float | None,
+) -> float:
+    """Close one same-goal interval without comparing different goals."""
+    if entry_distance is None or end_distance is None:
+        return float(accumulated)
+    return float(accumulated) + float(entry_distance) - float(end_distance)
+
+
+def _decoder_rl_reservation_pibt_actions(
+    grid: np.ndarray,
+    distance_fields: dict[tuple[int, int], np.ndarray],
+    positions: list[tuple[int, int]],
+    goals: list[tuple[int, int]],
+    proposed_actions: list[int],
+    task_start_ticks: list[int],
+    tick: int,
+) -> tuple[list[int], set[int]]:
+    """Project one joint decoder action through reservation + local PIBT."""
+    count = len(positions)
+    if not (len(goals) == len(proposed_actions) == len(task_start_ticks) == count):
+        raise ValueError("decoder RL reservation/PIBT inputs must have equal agent counts")
+    table = ReservationTable()
+    active: list[ActiveToken | None] = [None] * count
+    fallback: set[int] = set()
+
+    def priority(agent: int) -> tuple[int, int]:
+        return int(tick) - int(task_start_ticks[agent]), -int(agent)
+
+    order = sorted(range(count), key=priority, reverse=True)
+
+    def make_active(agent: int, action: int, source: str = "pibt") -> ActiveToken | None:
+        if action not in ACTION_TO_DELTA:
+            return None
+        start = positions[agent]
+        destination = apply_action(start, int(action))
+        legal = (
+            0 <= destination[0] < grid.shape[0]
+            and 0 <= destination[1] < grid.shape[1]
+            and int(grid[destination]) == 0
+        )
+        if not legal:
+            return None
+        return ActiveToken(
+            code=None, actions=(int(action),), path=(start, destination),
+            source="wait" if int(action) == WAIT else source, progress=0.0,
+        )
+
+    # Preserve every conflict-free decoder proposal first. Rejected roots and
+    # any agents they block are the only agents reassigned by local PIBT.
+    for agent in order:
+        token = make_active(agent, int(proposed_actions[agent]), "policy")
+        if token is None or table.replace_plan(agent, int(tick), list(token.path)):
+            fallback.add(agent)
+            continue
+        active[agent] = token
+
+    transaction = PlanningTransaction(table)
+
+    def candidate_actions(agent: int, preferred: tuple[int, ...] = ()) -> list[int]:
+        ordered = list(dict.fromkeys(
+            int(action) for action in preferred
+            if int(action) in ACTION_TO_DELTA and int(action) != WAIT
+        ))
+        moves = [
+            int(action) for action in ACTION_TO_DELTA
+            if int(action) != WAIT and int(action) not in ordered
+        ]
+        field = _cached_distance_field(distance_fields, grid, goals[agent])
+        start = positions[agent]
+
+        def progress(action: int) -> float:
+            destination = apply_action(start, action)
+            if not (
+                0 <= destination[0] < grid.shape[0]
+                and 0 <= destination[1] < grid.shape[1]
+                and int(grid[destination]) == 0
+            ):
+                return float("-inf")
+            return float(field[start]) - float(field[destination])
+
+        moves.sort(key=lambda action: (-progress(action), action))
+        return ordered + moves + [WAIT]
+
+    def run_pibt(root: int) -> bool:
+        marker = transaction.marker()
+        root_priority = priority(root)
+        participants: set[int] = set()
+        assigned: set[int] = set()
+        visiting: set[int] = set()
+
+        def restore(choice_marker: int, old_participants: set[int], old_assigned: set[int]) -> None:
+            transaction.rollback(choice_marker)
+            participants.clear()
+            participants.update(old_participants)
+            assigned.clear()
+            assigned.update(old_assigned)
+
+        def assign(agent: int, preferred: tuple[int, ...] = ()) -> bool:
+            if agent in assigned:
+                return True
+            if agent in visiting:
+                return False
+            visiting.add(agent)
+            if agent not in participants:
+                participants.add(agent)
+                transaction.stage_unplanned(agent, int(tick), "pibt")
+            for action in candidate_actions(agent, preferred):
+                choice_marker = transaction.marker()
+                old_participants, old_assigned = set(participants), set(assigned)
+                token = make_active(agent, action)
+                if token is None:
+                    continue
+                conflicts = transaction.table.conflicts(agent, int(tick), list(token.path))
+                owners = {conflict.other_agent for conflict in conflicts}
+                if any(owner in visiting or priority(owner) >= root_priority for owner in owners):
+                    continue
+                if all(assign(owner) for owner in sorted(owners, key=priority, reverse=True)):
+                    conflicts = transaction.table.conflicts(agent, int(tick), list(token.path))
+                    if not conflicts and transaction.stage_plan(
+                        agent, int(tick), token, "pibt",
+                    ):
+                        assigned.add(agent)
+                        visiting.remove(agent)
+                        return True
+                restore(choice_marker, old_participants, old_assigned)
+            visiting.remove(agent)
+            return False
+
+        if assign(root, (int(proposed_actions[root]),)):
+            return True
+        transaction.rollback(marker)
+        return False
+
+    def stage_component_wait(root: int) -> bool:
+        marker = transaction.marker()
+        component: set[int] = set()
+        pending = [root]
+        while pending:
+            agent = pending.pop()
+            if agent in component:
+                continue
+            conflicts = transaction.table.hold_conflicts(agent, int(tick), positions[agent])
+            component.add(agent)
+            transaction.stage_unplanned(agent, int(tick), "component_wait")
+            pending.extend(
+                conflict.other_agent for conflict in conflicts
+                if conflict.other_agent not in component
+            )
+        for agent in sorted(component):
+            token = make_active(agent, WAIT)
+            if token is None or not transaction.stage_plan(
+                agent, int(tick), token, "component_wait",
+            ):
+                transaction.rollback(marker)
+                return False
+        return True
+
+    for agent in (candidate for candidate in order if candidate in fallback):
+        if transaction.plans.get(agent) is not None:
+            continue
+        if not run_pibt(agent) and not stage_component_wait(agent):
+            raise RuntimeError("decoder RL PIBT fallback has no collision-free WAIT transaction")
+
+    for agent, token in transaction.plans.items():
+        active[agent] = token
+    transaction.commit()
+    applied = [
+        WAIT if token is None or token.next_action is None else int(token.next_action)
+        for token in active
+    ]
+    interventions = {
+        agent for agent, (proposed, executed) in enumerate(zip(proposed_actions, applied))
+        if int(proposed) != int(executed)
+    }
+    return applied, interventions
 
 
 def _ppo_gae(
@@ -269,8 +517,8 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         # inter-op pool was already initialized.
         pass
     seed_everything(seed)
-    system, _ = load_online_dual(str(payload["checkpoint"]), device)
-    system.eval()
+    system, twin = load_online_dual(str(payload["checkpoint"]), device)
+    system.eval(); twin.eval()
 
     from .pogema_benchmark import _load_benchmark, _map_size, wrap_global_guidance
     from .pogema_data import _register_maps_once
@@ -284,8 +532,15 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     stop_threshold = float(decoder_cfg.get("stop_threshold", 0.5))
     goal_weight = float(decoder_cfg.get("goal_completion_weight", 1.0))
     progress_weight = float(decoder_cfg.get("progress_weight", 1.0))
+    tick_progress_weight = float(decoder_cfg.get("tick_progress_weight", 0.01))
     invalid_penalty = float(decoder_cfg.get("invalid_static_penalty", 1.0))
     dynamic_block_penalty = float(decoder_cfg.get("dynamic_block_penalty", 0.25))
+    latent_consistency_weight = float(decoder_cfg.get("latent_consistency_weight", 0.1))
+    collision_handling = str(decoder_cfg.get("collision_handling", "soft_collision"))
+    if collision_handling not in {"soft_collision", "reservation_pibt"}:
+        raise ValueError(
+            "decoder_rl.collision_handling must be 'soft_collision' or 'reservation_pibt'"
+        )
     radius = int(cfg["data"].get("patch_radius", 5))
     max_steps = int(decoder_cfg.get("rollout_steps", cfg["evaluation"]["steps"]))
 
@@ -317,21 +572,100 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     distance_fields = _precompute_distance_fields(
         grid, [*scenario_streams, *observation_streams],
     )
-    h = l = None
+    h = l = twin_hidden = None
     active_latents = torch.zeros(
         num_agents, system.tokenizer_config.cvae_latent_dim, device=device,
     )
     initialized = torch.zeros(num_agents, device=device, dtype=torch.bool)
     active_ages = torch.zeros(num_agents, device=device, dtype=torch.long)
+    safety_reissue = torch.zeros(num_agents, device=device, dtype=torch.bool)
     policy_tokens = 0
     duration_sum = 0.0
     duration_count = 0
+    segment_count = 0
+    segment_reward_total = 0.0
+    latent_mse_total = 0.0
+    segment_contexts = torch.zeros(
+        num_agents, system.tokenizer_config.hidden_dim, device=device,
+    )
+    segment_actions: list[list[int]] = [[] for _ in range(num_agents)]
+    segment_goals: list[tuple[int, int] | None] = [None] * num_agents
+    segment_entry_distances: list[float | None] = [None] * num_agents
+    segment_progress = [0.0] * num_agents
+    segment_goal_completions = [0.0] * num_agents
+    segment_invalid = [0.0] * num_agents
+    segment_blocked = [0.0] * num_agents
+    task_start_ticks = [0] * num_agents
     trajectory = {
         "frames": [], "latents": [], "actions": [], "rewards": [], "dones": [],
         "old_log_probs": [], "old_values": [], "low_inputs": [],
         "centralized_contexts": [],
     }
-    reward_total = progress_total = invalid_total = blocked_total = goals_total = 0.0
+    reward_total = tick_progress_total = 0.0
+    progress_total = invalid_total = blocked_total = goals_total = 0.0
+    distance_limit = int(np.iinfo(np.int32).max)
+
+    def distance_at(position: tuple[int, int], goal: tuple[int, int]) -> float | None:
+        value = int(_cached_distance_field(distance_fields, grid, goal)[position])
+        return None if value >= distance_limit else float(value)
+
+    def close_segments(rows: list[int], end_positions: list[tuple[int, int]]) -> None:
+        nonlocal duration_sum, duration_count, segment_count
+        nonlocal segment_reward_total, latent_mse_total, reward_total
+        nonlocal progress_total, invalid_total, blocked_total, goals_total
+        if not rows:
+            return
+        if not trajectory["rewards"]:
+            raise RuntimeError("cannot close a decoder token before its first action")
+        chunks = [segment_actions[agent] for agent in rows]
+        mse = _decoder_rl_latent_reencoding_mse(
+            twin,
+            segment_contexts.index_select(0, torch.tensor(rows, device=device)),
+            chunks,
+            active_latents.index_select(0, torch.tensor(rows, device=device)),
+        )
+        completed_progress = []
+        for agent in rows:
+            delta = float(segment_progress[agent])
+            goal = segment_goals[agent]
+            end_distance = distance_at(end_positions[agent], goal) if goal is not None else None
+            entry_distance = segment_entry_distances[agent]
+            delta = _decoder_rl_finish_progress_interval(
+                delta, entry_distance, end_distance,
+            )
+            completed_progress.append(delta)
+        progress_t = torch.tensor(completed_progress, device=device)
+        goals_t = torch.tensor([segment_goal_completions[a] for a in rows], device=device)
+        invalid_t = torch.tensor([segment_invalid[a] for a in rows], device=device)
+        blocked_t = torch.tensor([segment_blocked[a] for a in rows], device=device)
+        terminal_reward = _decoder_rl_segment_reward(
+            goals_t, progress_t, invalid_t, blocked_t, mse,
+            goal_weight=goal_weight, progress_weight=progress_weight,
+            invalid_penalty=invalid_penalty,
+            dynamic_block_penalty=dynamic_block_penalty,
+            latent_consistency_weight=latent_consistency_weight,
+        )
+        reward_tick = trajectory["rewards"][-1]
+        for local_row, agent in enumerate(rows):
+            reward_tick[agent] += terminal_reward[local_row].cpu()
+            duration_sum += float(len(segment_actions[agent]))
+            duration_count += 1
+            segment_actions[agent] = []
+            segment_goals[agent] = None
+            segment_entry_distances[agent] = None
+            segment_progress[agent] = 0.0
+            segment_goal_completions[agent] = 0.0
+            segment_invalid[agent] = 0.0
+            segment_blocked[agent] = 0.0
+        count = len(rows)
+        segment_count += count
+        segment_reward_total += float(terminal_reward.sum())
+        latent_mse_total += float(mse.sum())
+        reward_total += float(terminal_reward.sum())
+        progress_total += float(progress_t.sum())
+        invalid_total += float(invalid_t.sum())
+        blocked_total += float(blocked_t.sum())
+        goals_total += float(goals_t.sum())
 
     for tick in range(max_steps):
         positions = [tuple(int(v) for v in obs["global_xy"]) for obs in observations]
@@ -342,6 +676,9 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
             frames_np.append(_agent_frame(grid, positions, goals, agent, radius, field))
         frames = torch.from_numpy(np.asarray(frames_np, dtype=np.float32)).to(device)
         with torch.no_grad():
+            twin_hidden, _ = twin.shared_context(
+                frames[:, :1], frames[:, 1:2], frames[:, 2:3], twin_hidden,
+            )
             spatial = system.backbone(frames)
             pooled = spatial.mean(dim=(2, 3))
             h = system.gru_h(pooled, torch.zeros_like(pooled) if h is None else h)
@@ -352,18 +689,25 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
 
             new_token = _decoder_rl_new_token_mask(
                 initialized, active_ages, termination, stop_threshold, max_token_len,
-            )
+            ) | safety_reissue
             new_rows = torch.nonzero(new_token).squeeze(-1)
             if int(new_rows.numel()) > 0:
-                for agent in new_rows.tolist():
-                    if bool(initialized[agent]):
-                        duration_sum += float(active_ages[agent])
-                        duration_count += 1
+                row_list = new_rows.tolist()
+                close_segments(
+                    [agent for agent in row_list if bool(initialized[agent])], positions,
+                )
                 active_latents.index_copy_(
                     0, new_rows, policy_latents.index_select(0, new_rows).detach(),
                 )
+                segment_contexts.index_copy_(
+                    0, new_rows, twin_hidden.index_select(0, new_rows).detach(),
+                )
                 initialized.index_fill_(0, new_rows, True)
                 active_ages.index_fill_(0, new_rows, 0)
+                safety_reissue.index_fill_(0, new_rows, False)
+                for agent in row_list:
+                    segment_goals[agent] = goals[agent]
+                    segment_entry_distances[agent] = distance_at(positions[agent], goals[agent])
                 policy_tokens += int(new_rows.numel())
 
             logits = system.decode(spatial, active_latents, l)
@@ -375,20 +719,53 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                 active_latents, l, centralized_context,
             )
 
-        next_observations, env_rewards, terminated, truncated, _ = env.step(actions_t.tolist())
+        proposed_actions = [int(action) for action in actions_t.tolist()]
+        if collision_handling == "reservation_pibt":
+            environment_actions, safety_interventions = _decoder_rl_reservation_pibt_actions(
+                grid, distance_fields, positions, goals, proposed_actions,
+                task_start_ticks, tick,
+            )
+        else:
+            environment_actions = proposed_actions
+            safety_interventions = set()
+        # PPO stores the sampled proposal and its log-probability. The safety
+        # executor only changes the environment transition; segment
+        # re-encoding below still uses the realized position delta.
+        next_observations, env_rewards, terminated, truncated, _ = env.step(environment_actions)
+        if safety_interventions:
+            safety_reissue.index_fill_(
+                0,
+                torch.tensor(sorted(safety_interventions), device=device, dtype=torch.long),
+                True,
+            )
         next_positions = [
             tuple(int(v) for v in obs["global_xy"]) for obs in next_observations
         ]
         progress, invalid, blocked, completed = _decoder_rl_execution_reward_terms(
             grid, distance_fields, positions, goals, actions_t, next_positions, env_rewards,
         )
-        individual_reward = (
-            goal_weight * completed.float()
-            + progress_weight * progress
-            - invalid_penalty * invalid.float()
-            - dynamic_block_penalty * blocked.float()
-        )
-        reward = individual_reward
+        reward = _decoder_rl_tick_progress_reward(progress, tick_progress_weight)
+        next_goals = [
+            tuple(int(v) for v in obs["global_target_xy"]) for obs in next_observations
+        ]
+        for agent in range(num_agents):
+            segment_actions[agent].append(
+                action_from_positions(positions[agent], next_positions[agent])
+            )
+            segment_invalid[agent] += float(invalid[agent])
+            segment_blocked[agent] += float(blocked[agent])
+            if bool(completed[agent]):
+                task_start_ticks[agent] = tick + 1
+                old_end_distance = distance_at(next_positions[agent], goals[agent])
+                entry_distance = segment_entry_distances[agent]
+                segment_progress[agent] = _decoder_rl_finish_progress_interval(
+                    segment_progress[agent], entry_distance, old_end_distance,
+                )
+                segment_goal_completions[agent] += 1.0
+                segment_goals[agent] = next_goals[agent]
+                segment_entry_distances[agent] = distance_at(
+                    next_positions[agent], next_goals[agent],
+                )
 
         trajectory["frames"].append(frames.cpu().to(torch.float16))
         trajectory["latents"].append(active_latents.cpu())
@@ -398,31 +775,33 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         trajectory["old_values"].append(old_values.cpu())
         trajectory["low_inputs"].append(low_input.cpu())
         trajectory["centralized_contexts"].append(centralized_context.cpu())
-        reward_total += float(reward.mean())
-        progress_total += float(progress.mean())
-        invalid_total += float(invalid.float().mean())
-        blocked_total += float(blocked.float().mean())
-        goals_total += float(completed.float().mean())
+        tick_reward_sum = float(reward.sum())
+        reward_total += tick_reward_sum
+        tick_progress_total += tick_reward_sum
         observations = next_observations
         dones = torch.tensor([bool(a or b) for a, b in zip(terminated, truncated)], dtype=torch.bool)
         trajectory["dones"].append(dones)
         active_ages += 1
-        h = h.detach(); l = l.detach()
+        h = h.detach(); l = l.detach(); twin_hidden = twin_hidden.detach()
         if bool(dones.all()):
             break
 
-    duration_sum += float(active_ages[initialized].sum())
-    duration_count += int(initialized.sum())
+    final_positions = [tuple(int(v) for v in obs["global_xy"]) for obs in observations]
+    close_segments(torch.nonzero(initialized).squeeze(-1).tolist(), final_positions)
     return {
         **{name: torch.stack(values, 0) for name, values in trajectory.items()},
         "policy_tokens": policy_tokens,
         "policy_duration_sum": duration_sum,
         "policy_duration_count": duration_count,
         "reward": reward_total,
+        "segment_reward": segment_reward_total,
+        "tick_progress_reward": tick_progress_total,
         "progress": progress_total,
         "invalid": invalid_total,
         "blocked": blocked_total,
         "goals": goals_total,
+        "segments": segment_count,
+        "latent_mse_sum": latent_mse_total,
         "steps": len(trajectory["actions"]),
     }
 
@@ -439,18 +818,23 @@ def _environment_decoder_rl_update(
         return {
             "decoder_loss": 0.0, "decoder_progress_reward": 0.0,
             "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0,
-            "decoder_distillation_loss": 0.0,
             "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
             "decoder_dynamic_block_rate": 0.0,
+            "decoder_tick_progress_reward": 0.0,
+            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
-    trainable = _freeze_decoder_rl(system, str(decoder_cfg.get("trainable", "actor_critic")))
+    actor_parameters, critic_parameters = _decoder_rl_parameter_groups(
+        system, str(decoder_cfg.get("trainable", "actor_critic")),
+    )
+    trainable = [*actor_parameters, *critic_parameters]
     if not trainable:
         return {
             "decoder_loss": 0.0, "decoder_progress_reward": 0.0,
             "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0,
-            "decoder_distillation_loss": 0.0,
             "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
             "decoder_dynamic_block_rate": 0.0,
+            "decoder_tick_progress_reward": 0.0,
+            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
 
     from .evaluation import _native_jobs
@@ -458,7 +842,9 @@ def _environment_decoder_rl_update(
     rollout_workers = max(1, int(decoder_cfg.get("rollout_workers", 4)))
     jobs_per_epoch = int(decoder_cfg.get("rollout_jobs_per_epoch", rollout_workers))
     agent_counts = decoder_cfg.get("rollout_agent_counts")
-    train_scenarios = int(cfg["data"].get("train_episodes", jobs_per_epoch))
+    train_scenarios = int(decoder_cfg.get(
+        "scenario_pool", cfg["data"].get("train_episodes", jobs_per_epoch),
+    ))
     candidate_jobs = list(_native_jobs(
         cfg, start_offset=0, count=train_scenarios, agent_counts=agent_counts,
     ))
@@ -466,25 +852,37 @@ def _environment_decoder_rl_update(
         return {
             "decoder_loss": 0.0, "decoder_progress_reward": 0.0,
             "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0,
-            "decoder_distillation_loss": 0.0,
             "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
             "decoder_dynamic_block_rate": 0.0,
+            "decoder_tick_progress_reward": 0.0,
+            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
 
-    optimizer = torch.optim.AdamW(trainable, lr=float(decoder_cfg.get("learning_rate", 1e-5)))
+    actor_learning_rate = float(decoder_cfg.get("learning_rate", 1e-5))
+    critic_learning_rate = float(decoder_cfg.get(
+        "critic_learning_rate", actor_learning_rate,
+    ))
+    actor_optimizer = (
+        torch.optim.AdamW(actor_parameters, lr=actor_learning_rate)
+        if actor_parameters else None
+    )
+    critic_optimizer = (
+        torch.optim.AdamW(critic_parameters, lr=critic_learning_rate)
+        if critic_parameters else None
+    )
     for key in (
-        "goal_completion_weight", "progress_weight",
+        "goal_completion_weight", "progress_weight", "tick_progress_weight",
         "invalid_static_penalty", "dynamic_block_penalty",
+        "latent_consistency_weight",
     ):
         if float(decoder_cfg.get(key, 0.0)) < 0:
             raise ValueError(f"decoder_rl.{key} must be non-negative")
+    collision_handling = str(decoder_cfg.get("collision_handling", "soft_collision"))
+    if collision_handling not in {"soft_collision", "reservation_pibt"}:
+        raise ValueError(
+            "decoder_rl.collision_handling must be 'soft_collision' or 'reservation_pibt'"
+        )
     entropy_weight = float(decoder_cfg.get("entropy_weight", 0.0))
-    distillation_weight = float(decoder_cfg.get("distillation_weight", 1.0))
-    distillation_temperature = float(decoder_cfg.get("distillation_temperature", 1.0))
-    if distillation_weight < 0:
-        raise ValueError("decoder_rl.distillation_weight must be non-negative")
-    if distillation_temperature <= 0:
-        raise ValueError("decoder_rl.distillation_temperature must be positive")
     twin.to(device).eval()
     for parameter in twin.parameters():
         parameter.requires_grad_(False)
@@ -505,16 +903,43 @@ def _environment_decoder_rl_update(
         raise ValueError("decoder_rl.ppo_clip_ratio must be between 0 and 1")
     value_weight = float(decoder_cfg.get("value_weight", 0.5))
     max_grad_norm = float(decoder_cfg.get("max_grad_norm", 1.0))
+    actor_max_grad_norm = float(decoder_cfg.get("actor_max_grad_norm", max_grad_norm))
+    critic_max_grad_norm = float(decoder_cfg.get("critic_max_grad_norm", max_grad_norm))
     rollout_device = str(decoder_cfg.get("rollout_device", "cpu"))
     if torch.device(rollout_device).type != "cpu":
         raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
+    validation_jobs_count = int(decoder_cfg.get(
+        "validation_jobs", min(jobs_per_epoch, 8),
+    ))
+    validation_scenarios = int(decoder_cfg.get(
+        "validation_scenario_pool", cfg["data"].get("val_episodes", validation_jobs_count),
+    ))
+    validation_agent_counts = decoder_cfg.get("validation_agent_counts", agent_counts)
+    validation_seed = int(seed_offset) + 80_000_000
+    validation_candidate_jobs = list(_native_jobs(
+        cfg,
+        tail=validation_scenarios,
+        agent_counts=validation_agent_counts,
+    ))
+    if not validation_candidate_jobs:
+        raise ValueError(
+            "decoder_rl fixed validation has no scenarios; check "
+            "validation_start_offset / validation_scenario_pool against the "
+            "scenario pool"
+        )
+    validation_jobs_fixed = _sample_distinct_scenario_jobs(
+        validation_candidate_jobs,
+        validation_jobs_count,
+        validation_seed,
+    )
     best_reward, stale = -math.inf, 0
     best_trainable_state = None
     best_metrics = None
     last = {
-        "loss": 0.0, "distillation": 0.0,
-        "reward": 0.0, "progress": 0.0, "invalid": 0.0,
+        "loss": 0.0, "reward": 0.0, "segment_reward": 0.0,
+        "tick_progress_reward": 0.0, "progress": 0.0, "invalid": 0.0,
         "blocked": 0.0, "goals": 0.0, "steps": 0.0,
+        "segments": 0, "latent_mse_sum": 0.0,
         "approx_kl": 0.0, "clip_fraction": 0.0, "ppo_updates": 0,
         "actor_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
         "policy_tokens": 0, "policy_duration_sum": 0.0, "policy_duration_count": 0,
@@ -525,11 +950,6 @@ def _environment_decoder_rl_update(
             epoch_seed = int(seed_offset) + epoch * 100_000
             jobs = _sample_distinct_scenario_jobs(candidate_jobs, jobs_per_epoch, epoch_seed)
             system.to(device).eval()
-            sampled_trainable_state = {
-                name: parameter.detach().cpu().clone()
-                for name, parameter in system.named_parameters()
-                if parameter.requires_grad
-            }
             _save_system(system, twin, snapshot_path)
             payloads = [
                 {
@@ -553,13 +973,14 @@ def _environment_decoder_rl_update(
                         )
                     results = list(result_iter)
 
-            # Freeze GAE and the teacher targets from the sampling snapshot,
-            # then reuse this same rollout batch for K PPO epochs.
+            # Freeze GAE from the sampling snapshot, then reuse this same
+            # rollout batch for K PPO epochs.
             system.eval()
             totals = {
-                "loss": 0.0, "distillation": 0.0,
-                "reward": 0.0, "progress": 0.0, "invalid": 0.0,
+                "loss": 0.0, "reward": 0.0, "segment_reward": 0.0,
+                "tick_progress_reward": 0.0, "progress": 0.0, "invalid": 0.0,
                 "blocked": 0.0, "goals": 0.0, "steps": 0.0,
+                "segments": 0, "latent_mse_sum": 0.0,
                 "approx_kl": 0.0, "clip_fraction": 0.0, "ppo_updates": 0,
                 "actor_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
                 "policy_tokens": 0, "policy_duration_sum": 0.0, "policy_duration_count": 0,
@@ -575,34 +996,16 @@ def _environment_decoder_rl_update(
                 result["advantages"] = advantages
                 result["returns"] = returns
 
-                frames = result["frames"].to(device=device, dtype=torch.float32)
-                latents = result["latents"].to(device=device, dtype=torch.float32)
-                ticks, agents = frames.shape[:2]
-                with torch.no_grad():
-                    flat_frames = frames.reshape(ticks * agents, *frames.shape[2:])
-                    teacher_spatial_flat = twin.shared_context.backbone(flat_frames)
-                    teacher_spatial = teacher_spatial_flat.view(
-                        ticks, agents, *teacher_spatial_flat.shape[1:]
-                    )
-                    teacher_pooled = teacher_spatial.mean(dim=(3, 4))
-                    teacher_low_state = torch.zeros(
-                        agents, system.tokenizer_config.hidden_dim, device=device,
-                    )
-                    teacher_logits = []
-                    for tick in range(ticks):
-                        teacher_low_state = twin.low_level_gru(
-                            teacher_pooled[tick], teacher_low_state,
-                        )
-                        teacher_logits.append(twin.latent_decoder(
-                            teacher_spatial[tick], teacher_low_state, latents[tick],
-                        ))
-                    result["teacher_logits"] = torch.stack(teacher_logits).cpu().to(torch.float16)
                 totals["reward"] += float(result["reward"])
+                totals["segment_reward"] += float(result["segment_reward"])
+                totals["tick_progress_reward"] += float(result["tick_progress_reward"])
                 totals["progress"] += float(result["progress"])
                 totals["invalid"] += float(result["invalid"])
                 totals["blocked"] += float(result["blocked"])
                 totals["goals"] += float(result["goals"])
                 totals["steps"] += float(result["steps"])
+                totals["segments"] += int(result["segments"])
+                totals["latent_mse_sum"] += float(result["latent_mse_sum"])
                 totals["policy_tokens"] += int(result["policy_tokens"])
                 totals["policy_duration_sum"] += float(result["policy_duration_sum"])
                 totals["policy_duration_count"] += int(result["policy_duration_count"])
@@ -638,10 +1041,6 @@ def _environment_decoder_rl_update(
                         result["advantages"].reshape(-1) for result in nonempty
                     ]),
                     "returns": torch.cat([result["returns"].reshape(-1) for result in nonempty]),
-                    "teacher_logits": torch.cat([
-                        result["teacher_logits"].reshape(-1, result["teacher_logits"].shape[-1])
-                        for result in nonempty
-                    ]),
                 }
                 if int(flat["advantages"].numel()) > 1:
                     flat["advantages"] = (
@@ -678,29 +1077,34 @@ def _environment_decoder_rl_update(
                         centralized_context_mb = flat["centralized_contexts"].index_select(
                             0, indices,
                         ).to(device=device, dtype=torch.float32)
+                        # The centralized critic consumes the sampled joint
+                        # context as state, but its value gradient must not
+                        # update the actor's recurrent representation.
                         values_mb = system.centralized_decoder_value(
-                            latents_mb, low_state_mb, centralized_context_mb,
+                            latents_mb.detach(), low_state_mb.detach(),
+                            centralized_context_mb.detach(),
                         )
                         returns_mb = flat["returns"].index_select(0, indices).to(device)
                         value_loss = torch.nn.functional.mse_loss(values_mb, returns_mb)
-                        teacher_logits_mb = flat["teacher_logits"].index_select(0, indices).to(
-                            device=device, dtype=torch.float32,
-                        )
-                        distillation_loss = _tick_distillation_loss(
-                            logits_mb, teacher_logits_mb, distillation_temperature,
-                        )
                         entropy = distribution.entropy().mean()
-                        loss = (
-                            actor_loss + value_weight * value_loss
-                            - entropy_weight * entropy
-                            + distillation_weight * distillation_loss
-                        )
-                        optimizer.zero_grad(set_to_none=True)
-                        loss.backward()
-                        torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
-                        optimizer.step()
+                        actor_objective = actor_loss - entropy_weight * entropy
+                        critic_objective = value_weight * value_loss
+                        if actor_optimizer is not None:
+                            actor_optimizer.zero_grad(set_to_none=True)
+                            actor_objective.backward()
+                            torch.nn.utils.clip_grad_norm_(
+                                actor_parameters, actor_max_grad_norm,
+                            )
+                            actor_optimizer.step()
+                        if critic_optimizer is not None:
+                            critic_optimizer.zero_grad(set_to_none=True)
+                            critic_objective.backward()
+                            torch.nn.utils.clip_grad_norm_(
+                                critic_parameters, critic_max_grad_norm,
+                            )
+                            critic_optimizer.step()
+                        loss = actor_objective.detach() + critic_objective.detach()
                         totals["loss"] += float(loss.detach())
-                        totals["distillation"] += float(distillation_loss.detach())
                         totals["approx_kl"] += float(approx_kl.detach())
                         totals["clip_fraction"] += float(clip_fraction.detach())
                         totals["actor_loss"] += float(actor_loss.detach())
@@ -709,18 +1113,71 @@ def _environment_decoder_rl_update(
                         totals["ppo_updates"] += 1
                 update_count = max(int(totals["ppo_updates"]), 1)
                 totals["loss"] /= update_count
-                totals["distillation"] /= update_count
                 totals["approx_kl"] /= update_count
                 totals["clip_fraction"] /= update_count
                 totals["actor_loss"] /= update_count
                 totals["value_loss"] /= update_count
                 totals["entropy"] /= update_count
             last = totals
-            reward_monitor = totals["reward"] / max(totals["steps"], 1.0)
+            segment_denominator = max(totals["segments"], 1)
+            reward_monitor = totals["reward"] / segment_denominator
+            # Fixed validation rollout: evaluate the post-update system on
+            # the same held-out jobs every epoch. Only this reward selects
+            # the best checkpoint and drives early stopping.
+            validation_snapshot_path = Path(temp_dir) / "validation.pt"
+            _save_system(system, twin, validation_snapshot_path)
+            validation_payloads = [
+                {
+                    "cfg": cfg, "checkpoint": str(validation_snapshot_path), "job": job,
+                    "epoch": epoch, "job_index": job_index,
+                    "seed": validation_seed + job_index,
+                    "device": rollout_device,
+                }
+                for job_index, job in enumerate(validation_jobs_fixed)
+            ]
+            validation_worker_count = min(rollout_workers, len(validation_payloads))
+            if validation_worker_count <= 1:
+                validation_results = [
+                    _decoder_rl_rollout_job(payload) for payload in validation_payloads
+                ]
+            else:
+                with ProcessPoolExecutor(max_workers=validation_worker_count) as pool:
+                    result_iter = pool.map(_decoder_rl_rollout_job, validation_payloads)
+                    if bool(decoder_cfg.get("progress", True)):
+                        result_iter = tqdm(
+                            result_iter, total=len(validation_payloads),
+                            desc=f"decoder val {epoch} x{validation_worker_count}",
+                            leave=False,
+                        )
+                    validation_results = list(result_iter)
+            validation_segments = max(
+                sum(int(result["segments"]) for result in validation_results), 1,
+            )
+            validation_reward_monitor = (
+                sum(float(result["reward"]) for result in validation_results)
+                / validation_segments
+            )
+            validation_metrics = {
+                "validation_reward_score": validation_reward_monitor,
+                "validation_goal_completion": (
+                    sum(float(result["goals"]) for result in validation_results)
+                    / validation_segments
+                ),
+                "validation_dynamic_blocked": (
+                    sum(float(result["blocked"]) for result in validation_results)
+                    / validation_segments
+                ),
+                "validation_invalid_static": (
+                    sum(float(result["invalid"]) for result in validation_results)
+                    / validation_segments
+                ),
+                "validation_segments": int(sum(
+                    int(result["segments"]) for result in validation_results
+                )),
+            }
             print(json.dumps({
                 "stage": "decoder_rl", "epoch": epoch,
                 "loss": totals["loss"],
-                "distillation_loss": totals["distillation"],
                 "ppo_approx_kl": totals["approx_kl"],
                 "ppo_clip_fraction": totals["clip_fraction"],
                 "ppo_updates": totals["ppo_updates"],
@@ -728,16 +1185,27 @@ def _environment_decoder_rl_update(
                 "mappo_central_value_loss": totals["value_loss"],
                 "mappo_entropy": totals["entropy"],
                 "reward_score": reward_monitor,
-                "goal_completion": totals["goals"] / max(totals["steps"], 1.0),
-                "progress": totals["progress"] / max(totals["steps"], 1.0),
-                "invalid_static": totals["invalid"] / max(totals["steps"], 1.0),
-                "dynamic_blocked": totals["blocked"] / max(totals["steps"], 1.0),
+                "validation_reward_score": validation_reward_monitor,
+                "segment_reward": totals["segment_reward"] / segment_denominator,
+                "tick_progress_reward": totals["tick_progress_reward"] / segment_denominator,
+                "latent_consistency_mse": totals["latent_mse_sum"] / segment_denominator,
+                "goal_completion": totals["goals"] / segment_denominator,
+                "progress": totals["progress"] / segment_denominator,
+                "invalid_static": totals["invalid"] / segment_denominator,
+                "dynamic_blocked": totals["blocked"] / segment_denominator,
+                "segments": totals["segments"],
                 "policy_tokens": totals["policy_tokens"],
             }))
-            if reward_monitor > best_reward + min_delta:
-                best_reward, stale = reward_monitor, 0
-                best_trainable_state = sampled_trainable_state
+            if validation_reward_monitor > best_reward + min_delta:
+                best_reward, stale = validation_reward_monitor, 0
+                # Save the post-update state (not the pre-rollout snapshot).
+                best_trainable_state = {
+                    name: parameter.detach().cpu().clone()
+                    for name, parameter in system.named_parameters()
+                    if parameter.requires_grad
+                }
                 best_metrics = dict(totals)
+                best_metrics.update(validation_metrics)
             else:
                 stale += 1
             if epoch >= min_epochs and patience > 0 and stale >= patience:
@@ -750,13 +1218,19 @@ def _environment_decoder_rl_update(
         last = best_metrics
     result = {
         "decoder_loss": last["loss"],
-        "decoder_reward_score": last["reward"] / max(last["steps"], 1.0),
-        "decoder_goal_completion_rate": last["goals"] / max(last["steps"], 1.0),
-        "decoder_progress_reward": last["progress"] / max(last["steps"], 1.0),
-        "decoder_invalid_static_rate": last["invalid"] / max(last["steps"], 1.0),
-        "decoder_dynamic_block_rate": last["blocked"] / max(last["steps"], 1.0),
+        "decoder_reward_score": last["reward"] / max(last["segments"], 1),
+        "decoder_goal_completion_rate": last["goals"] / max(last["segments"], 1),
+        "decoder_progress_reward": last["progress"] / max(last["segments"], 1),
+        "decoder_tick_progress_reward": (
+            last["tick_progress_reward"] / max(last["segments"], 1)
+        ),
+        "decoder_invalid_static_rate": last["invalid"] / max(last["segments"], 1),
+        "decoder_dynamic_block_rate": last["blocked"] / max(last["segments"], 1),
+        "decoder_latent_consistency_mse": (
+            last["latent_mse_sum"] / max(last["segments"], 1)
+        ),
+        "decoder_segments": int(last["segments"]),
         "decoder_epochs": float(epoch),
-        "decoder_distillation_loss": last["distillation"],
         "decoder_ppo_approx_kl": last["approx_kl"],
         "decoder_ppo_clip_fraction": last["clip_fraction"],
         "decoder_ppo_updates": int(last["ppo_updates"]),
@@ -767,6 +1241,19 @@ def _environment_decoder_rl_update(
         "policy_mean_duration": (
             last["policy_duration_sum"] / max(last["policy_duration_count"], 1)
         ),
+        "decoder_validation_reward_score": last.get(
+            "validation_reward_score", best_reward,
+        ),
+        "decoder_validation_goal_completion": last.get(
+            "validation_goal_completion", 0.0,
+        ),
+        "decoder_validation_dynamic_blocked": last.get(
+            "validation_dynamic_blocked", 0.0,
+        ),
+        "decoder_validation_invalid_static": last.get(
+            "validation_invalid_static", 0.0,
+        ),
+        "decoder_validation_segments": int(last.get("validation_segments", 0)),
     }
     return result
 
@@ -843,7 +1330,8 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
     """CPU-side RHCR replay, frame construction, action extraction, and event slicing."""
     positions = [tuple(int(v) for v in p) for p in anchor["positions"]]
     targets = [tuple(int(v) for v in t) for t in anchor["targets"]]
-    streams = anchor["streams"]
+    initial_targets = list(targets)
+    streams = [list(stream) for stream in anchor["streams"]]
     grid = np.asarray(anchor["grid"], dtype=np.uint8)
     focal = int(anchor["focal"])
     exec_frames = np.asarray(anchor["exec_frames"], dtype=np.float32)
@@ -859,6 +1347,7 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
     ]
     rhcr, first_actions = _rhcr(_branch_observations(positions, targets, grid, init_streams), horizon)
     trajectories: list[list[tuple[int, int]]] = [list(positions)]
+    target_trajectories: list[list[tuple[int, int]]] = [list(targets)]
     all_actions: list[list[int]] = [first_actions]
     positions = [apply_action(p, a) for p, a in zip(positions, first_actions)]
     for i, position in enumerate(positions):
@@ -866,6 +1355,7 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
             targets[i] = tuple(int(v) for v in streams[i][1])
             streams[i] = streams[i][1:]
     trajectories.append(list(positions))
+    target_trajectories.append(list(targets))
     for _ in range(horizon - 1):
         actions = [int(a) for a in rhcr.act(_branch_observations(positions, targets, grid, streams))]
         all_actions.append(actions)
@@ -875,18 +1365,22 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
                 targets[i] = tuple(int(v) for v in streams[i][1])
                 streams[i] = streams[i][1:]
         trajectories.append(list(positions))
+        target_trajectories.append(list(targets))
 
-    field = distance_field(grid, targets[focal])
     frames = np.zeros((horizon, 3, 2 * radius + 1, 2 * radius + 1), dtype=np.float32)
     raw_distances = np.zeros((horizon, 2 * radius + 1, 2 * radius + 1), dtype=np.float32)
     for tick in range(horizon):
-        frames[tick] = _agent_frame(grid, trajectories[tick + 1], targets, focal, radius, field)
+        tick_targets = target_trajectories[tick + 1]
+        field = distance_field(grid, tick_targets[focal])
+        frames[tick] = _agent_frame(
+            grid, trajectories[tick + 1], tick_targets, focal, radius, field,
+        )
         raw_distances[tick] = _raw_distance_patch(field, trajectories[tick + 1][focal], radius)
 
     focal_actions = [tick[focal] for tick in all_actions]
     focal_positions = [trajectory[focal] for trajectory in trajectories[: horizon + 1]]
     length = _oracle_segment(
-        focal_actions, focal_positions, targets[focal], grid, horizon, int(event_min_len),
+        focal_actions, focal_positions, initial_targets[focal], grid, horizon, int(event_min_len),
     )
     length = max(1, min(length, horizon))
     segments = [(0, length)]
@@ -916,10 +1410,10 @@ def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
         covered = torch.zeros(total_ticks, dtype=torch.bool)
         starts = torch.zeros(total_ticks, dtype=torch.bool)
         for seg_start, length in segments:
-            length = min(int(length), int(twin.config.max_len), total_ticks - (history_len + int(seg_start)))
+            length = min(int(length), int(twin.config.max_len), total_ticks - (history_len - 1 + int(seg_start)))
             if length <= 0:
                 continue
-            tick = history_len + seg_start
+            tick = history_len - 1 + seg_start
             patch = frames_t[0, tick]
             segment_actions = torch.from_numpy(
                 focal_actions[seg_start : seg_start + length][None]
@@ -1005,6 +1499,39 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
     }
 
 
+@torch.no_grad()
+def _evaluate_policy_il_branches(
+    system,
+    branches: list[dict],
+    batch_size: int,
+    device: torch.device,
+    *,
+    action_loss_weight: float,
+    termination_weight: float,
+    decode_latents: str,
+) -> dict[str, float]:
+    """Evaluate one immutable branch set without changing model state."""
+    if not branches:
+        raise ValueError("policy IL validation requires at least one branch")
+    system.eval()
+    names = ("high_loss", "action_loss", "termination_loss", "high_accuracy")
+    totals = {name: 0.0 for name in names}
+    steps = 0
+    for lo in range(0, len(branches), int(batch_size)):
+        mini = _stack_branches(branches[lo : lo + int(batch_size)], device)
+        out = system.unroll(
+            mini["frames"], mini["latents"], mini["actions"],
+            mini["termination"], mini["covered"], mini["segment_starts"],
+            action_loss_weight=action_loss_weight,
+            termination_weight=termination_weight,
+            decode_latents=decode_latents,
+        )
+        for name in names:
+            totals[name] += float(out[name].detach())
+        steps += 1
+    return {name: value / max(steps, 1) for name, value in totals.items()}
+
+
 def _make_controller(
     config: dict,
     system_path: Path,
@@ -1030,6 +1557,7 @@ def _make_controller(
             if inference_device is None else inference_device
         ),
         fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.5)),
+        reset_recurrent_on_task=bool(evaluation.get("reset_recurrent_on_task", False)),
     ))
 
 
@@ -1041,6 +1569,7 @@ def collect_online_anchors(
     config: dict, controller, episodes: int,
     max_anchors: int | None = None, seed_offset: int = 0,
     agent_counts: list[int] | None = None, sampling: str | None = None,
+    scenario_start_offset: int = 0, scenario_count: int | None = None,
 ) -> list[dict]:
     """Roll out the frozen controller on train-window scenarios and snapshot
     anchor states at real policy-decision ticks.
@@ -1054,10 +1583,18 @@ def collect_online_anchors(
 
     benchmark_root = Path(config["pogema"]["benchmark_root"])
     create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    steps = int(config["evaluation"]["steps"])
-    train_scenarios = int(config["data"].get("train_episodes", episodes))
+    steps = int((config.get("policy_il", {}) or {}).get(
+        "steps", config["evaluation"]["steps"],
+    ))
+    train_scenarios = int(
+        (config.get("policy_il", {}) or {}).get(
+            "scenario_pool", config["data"].get("train_episodes", episodes),
+        )
+        if scenario_count is None else scenario_count
+    )
     candidates = list(_native_jobs(
-        config, start_offset=0, count=train_scenarios, agent_counts=agent_counts,
+        config, start_offset=int(scenario_start_offset), count=train_scenarios,
+        agent_counts=agent_counts,
     ))
     jobs = _sample_distinct_scenario_jobs(
         candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
@@ -1163,7 +1700,9 @@ def _collect_online_anchor_job(args) -> list[dict]:
             pass
     benchmark_root = Path(config["pogema"]["benchmark_root"])
     create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    steps = int(config["evaluation"]["steps"])
+    steps = int((config.get("policy_il", {}) or {}).get(
+        "steps", config["evaluation"]["steps"],
+    ))
     # Worker processes must not create their own tqdm bars: concurrent writes
     # make the console unreadable. The parent process owns the parallel
     # rollout progress bar in collect_online_anchors_parallel().
@@ -1248,13 +1787,20 @@ def collect_online_anchors_parallel(
     config: dict, system_path: Path, device: torch.device, episodes: int,
     max_anchors: int, seed_offset: int = 0,
     agent_counts: list[int] | None = None, workers: int = 1, sampling: str | None = None,
+    scenario_start_offset: int = 0, scenario_count: int | None = None,
 ) -> list[dict]:
     """Parallel rollout over independent benchmark jobs."""
     from .evaluation import _native_jobs
 
-    train_scenarios = int(config["data"].get("train_episodes", episodes))
+    train_scenarios = int(
+        (config.get("policy_il", {}) or {}).get(
+            "scenario_pool", config["data"].get("train_episodes", episodes),
+        )
+        if scenario_count is None else scenario_count
+    )
     candidates = list(_native_jobs(
-        config, start_offset=0, count=train_scenarios, agent_counts=agent_counts,
+        config, start_offset=int(scenario_start_offset), count=train_scenarios,
+        agent_counts=agent_counts,
     ))
     if not candidates:
         return []
@@ -1388,7 +1934,8 @@ def train_online_dual_online(
             "decoder_progress": row.get("decoder_progress_reward", 0.0),
             "decoder_invalid_static": row.get("decoder_invalid_static_rate", 0.0),
             "decoder_dynamic_blocked": row.get("decoder_dynamic_block_rate", 0.0),
-            "decoder_distillation_loss": row.get("decoder_distillation_loss", 0.0),
+            "decoder_latent_consistency_mse": row.get("decoder_latent_consistency_mse", 0.0),
+            "decoder_tick_progress_reward": row.get("decoder_tick_progress_reward", 0.0),
             "policy_loss": row.get("policy_high_loss", 0.0),
             "policy_termination_loss": row.get("policy_termination_loss", 0.0),
             "throughput": row.get("probe_avg_throughput", None),
@@ -1458,9 +2005,24 @@ def run_policy_il_stage(
         "rollout_jobs_per_iteration", policy_il.get("rollout_episodes", rollout_workers),
     ))
     anchors_per_iteration = int(policy_il.get("anchors_per_iteration", 64))
+    validation_jobs = int(policy_il.get("validation_jobs", min(rollout_episodes, 8)))
+    validation_anchors_count = int(policy_il.get(
+        "validation_anchors", min(anchors_per_iteration, 256),
+    ))
+    validation_scenario_count = int(policy_il.get(
+        "validation_scenario_pool", data_cfg.get("val_episodes", validation_jobs),
+    ))
+    validation_start_offset = int(policy_il.get(
+        "validation_start_offset",
+        policy_il.get("scenario_pool", data_cfg.get("train_episodes", rollout_episodes)),
+    ))
+    if min(validation_jobs, validation_anchors_count, validation_scenario_count) <= 0:
+        raise ValueError(
+            "policy_il validation_jobs, validation_anchors, and validation_scenario_pool "
+            "must be positive"
+        )
     branch_horizon = int(policy_il.get("branch_horizon", 24))
-    high_epochs = int(policy_il.get("high_epochs", 1))
-    policy_max_epochs = int(policy_il.get("policy_max_epochs", max(high_epochs, 1)))
+    policy_max_epochs = int(policy_il.get("policy_max_epochs",  1))
     policy_min_epochs = int(policy_il.get("policy_min_epochs", 1))
     policy_patience = int(policy_il.get("policy_patience", 2))
     policy_min_delta = float(policy_il.get("policy_min_delta", 1e-4))
@@ -1473,6 +2035,16 @@ def run_policy_il_stage(
     freeze_termination = bool(policy_il.get("freeze_termination", False))
     event_min_len = int(data_cfg.get("event_min_len", 3))
     radius = int(data_cfg.get("patch_radius", 5))
+    decode_latents = str(policy_il.get("decode_latents", "policy"))
+    base_decode_latents = (
+        decode_latents[:-6] if decode_latents.endswith("_token") else decode_latents
+    )
+    if base_decode_latents not in {"labels", "policy", "zero", "random", "mixed", "robust"}:
+        raise ValueError(
+            "policy_il.decode_latents must be one of "
+            "labels/policy/zero/random/mixed/robust, optionally suffixed with "
+            "'_token' to hold the segment-start latent constant over each segment"
+        )
 
     models_dir = run_dir / "models"
     metrics_dir = run_dir / "metrics"
@@ -1491,38 +2063,89 @@ def run_policy_il_stage(
         system = OnlineDualToken(twin, policy).to(device).eval()
         system_path.parent.mkdir(parents=True, exist_ok=True)
         _save_system(system, twin, system_path)
-    _save_system(system, twin, checkpoint_path)
-    controller = _make_controller(cfg, checkpoint_path, device)
-
-    if rollout_workers > 1:
-        anchors = collect_online_anchors_parallel(
-            cfg, checkpoint_path, device, rollout_episodes,
-            max_anchors=anchors_per_iteration, seed_offset=seed,
-            agent_counts=policy_il.get("rollout_agent_counts"),
-            workers=rollout_workers, sampling=anchor_sampling,
-        )
-    else:
-        anchors = collect_online_anchors(
-            cfg, controller, rollout_episodes,
-            max_anchors=anchors_per_iteration, seed_offset=seed,
-            agent_counts=policy_il.get("rollout_agent_counts"),
-            sampling=anchor_sampling,
-        )
-    if not anchors:
-        raise RuntimeError("no anchors collected for policy IL")
-    branches = build_expert_branches(
-        anchors, branch_horizon, event_min_len, radius, device, twin,
-        workers=branch_workers, progress=bool(policy_il.get("progress", True)),
-    )
-
-    system.train()
     _freeze_policy_il(system, freeze_termination)
     trainable = [p for p in system.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=high_learning_rate)
-    last_metrics = {"high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0, "high_accuracy": 0.0, "epochs": 0.0}
+    last_metrics = {
+        "high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0,
+        "high_accuracy": 0.0, "val_high_loss": 0.0,
+        "val_action_loss": 0.0, "val_termination_loss": 0.0,
+        "val_high_accuracy": 0.0, "epochs": 0.0,
+    }
+    anchors: list[dict] = []
+    branches: list[dict] = []
+
+    # Build validation data exactly once from a disjoint scenario window and
+    # the pre-IL policy snapshot. Every epoch is therefore compared on the
+    # same anchors, RHCR branches, frames, actions, and posterior latents.
+    system.to(device).eval()
+    _save_system(system, twin, checkpoint_path)
+    validation_seed = int(seed) + 90_000_000
+    validation_agent_counts = policy_il.get(
+        "validation_agent_counts", policy_il.get("rollout_agent_counts"),
+    )
+    if rollout_workers > 1:
+        validation_anchors = collect_online_anchors_parallel(
+            cfg, checkpoint_path, device, validation_jobs,
+            max_anchors=validation_anchors_count, seed_offset=validation_seed,
+            agent_counts=validation_agent_counts, workers=rollout_workers,
+            sampling="random", scenario_start_offset=validation_start_offset,
+            scenario_count=validation_scenario_count,
+        )
+    else:
+        validation_controller = _make_controller(cfg, checkpoint_path, device)
+        validation_anchors = collect_online_anchors(
+            cfg, validation_controller, validation_jobs,
+            max_anchors=validation_anchors_count, seed_offset=validation_seed,
+            agent_counts=validation_agent_counts, sampling="random",
+            scenario_start_offset=validation_start_offset,
+            scenario_count=validation_scenario_count,
+        )
+    if not validation_anchors:
+        raise RuntimeError("no fixed validation anchors collected for policy IL")
+    validation_branches = build_expert_branches(
+        validation_anchors, branch_horizon, event_min_len, radius, device, twin,
+        workers=branch_workers, progress=bool(policy_il.get("progress", True)),
+    )
+    if not validation_branches:
+        raise RuntimeError("no fixed validation branches generated for policy IL")
+
     best_loss, stale = math.inf, 0
-    max_epochs = max(high_epochs, policy_max_epochs)
+    best_trainable_state = None
+    best_metrics = None
+    max_epochs = policy_max_epochs
     for epoch in range(1, max_epochs + 1):
+        # Sample from the policy produced by the previous epoch. Parallel
+        # workers load this checkpoint; the single-worker path constructs a
+        # fresh controller from the same snapshot.
+        system.to(device).eval()
+        _save_system(system, twin, checkpoint_path)
+        epoch_seed = int(seed) + epoch * 100_000
+        if rollout_workers > 1:
+            anchors = collect_online_anchors_parallel(
+                cfg, checkpoint_path, device, rollout_episodes,
+                max_anchors=anchors_per_iteration, seed_offset=epoch_seed,
+                agent_counts=policy_il.get("rollout_agent_counts"),
+                workers=rollout_workers, sampling=anchor_sampling,
+            )
+        else:
+            controller = _make_controller(cfg, checkpoint_path, device)
+            anchors = collect_online_anchors(
+                cfg, controller, rollout_episodes,
+                max_anchors=anchors_per_iteration, seed_offset=epoch_seed,
+                agent_counts=policy_il.get("rollout_agent_counts"),
+                sampling=anchor_sampling,
+            )
+        if not anchors:
+            raise RuntimeError(f"no anchors collected for policy IL epoch {epoch}")
+        branches = build_expert_branches(
+            anchors, branch_horizon, event_min_len, radius, device, twin,
+            workers=branch_workers, progress=bool(policy_il.get("progress", True)),
+        )
+        if not branches:
+            raise RuntimeError(f"no expert branches generated for policy IL epoch {epoch}")
+
+        system.train()
         totals = {"high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0, "high_accuracy": 0.0}
         steps = 0
         indices = torch.randperm(len(branches))
@@ -1534,7 +2157,7 @@ def run_policy_il_stage(
                 mini["termination"], mini["covered"], mini["segment_starts"],
                 action_loss_weight=action_loss_weight,
                 termination_weight=termination_weight,
-                decode_latents="labels",
+                decode_latents=decode_latents,
             )
             out["loss"].backward()
             torch.nn.utils.clip_grad_norm_(trainable, 5.0)
@@ -1543,27 +2166,55 @@ def run_policy_il_stage(
                 totals[name] += float(out[name].detach())
             steps += 1
         last_metrics = {name: value / max(steps, 1) for name, value in totals.items()}
+        validation_metrics = _evaluate_policy_il_branches(
+            system, validation_branches, batch_size, device,
+            action_loss_weight=action_loss_weight,
+            termination_weight=termination_weight,
+            decode_latents=decode_latents,
+        )
+        last_metrics.update({f"val_{name}": value for name, value in validation_metrics.items()})
         last_metrics["epochs"] = float(epoch)
         print(json.dumps({
             "stage": "policy_il", "epoch": epoch,
             "high_loss": last_metrics["high_loss"],
             "termination_loss": last_metrics["termination_loss"],
             "high_accuracy": last_metrics["high_accuracy"],
+            "val_high_loss": last_metrics["val_high_loss"],
+            "val_action_loss": last_metrics["val_action_loss"],
+            "val_termination_loss": last_metrics["val_termination_loss"],
+            "val_high_accuracy": last_metrics["val_high_accuracy"],
         }))
-        if last_metrics["high_loss"] < best_loss - policy_min_delta:
-            best_loss, stale = last_metrics["high_loss"], 0
+        if last_metrics["val_high_loss"] < best_loss - policy_min_delta:
+            best_loss, stale = last_metrics["val_high_loss"], 0
+            with torch.no_grad():
+                best_trainable_state = {
+                    name: parameter.detach().clone()
+                    for name, parameter in system.named_parameters()
+                    if parameter.requires_grad
+                }
+            best_metrics = dict(last_metrics)
         else:
             stale += 1
-        if epoch >= max(policy_min_epochs, high_epochs) and policy_patience > 0 and stale >= policy_patience:
+        if epoch >= policy_min_epochs and policy_patience > 0 and stale >= policy_patience:
             break
 
     system.to(device).eval()
+    if best_trainable_state is not None:
+        with torch.no_grad():
+            for name, parameter in system.named_parameters():
+                if name in best_trainable_state:
+                    parameter.copy_(best_trainable_state[name].to(parameter.device))
+        last_metrics = best_metrics
     _save_system(system, twin, checkpoint_path)
     result = {
         "method": method,
         "architecture": "online_dual",
         "n_anchors": len(anchors),
         "n_segments": sum(branch["n_segments"] for branch in branches),
+        "n_validation_anchors": len(validation_anchors),
+        "n_validation_segments": sum(
+            branch["n_segments"] for branch in validation_branches
+        ),
         **last_metrics,
     }
     (metrics_dir / f"policy_il_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
