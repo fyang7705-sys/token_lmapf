@@ -270,6 +270,7 @@ def dynamic_policy_metrics(
         "action_accuracy", "exact_action_sequence", "endpoint_accuracy", "stop_accuracy",
     )}
     total = action_total = stop_total = 0
+    stop_predicted_positive = stop_target_positive = 0
     deltas = torch.tensor([ACTION_TO_DELTA[i] for i in range(len(ACTION_TO_DELTA))], device=device)
     for batch in loader:
         patch, dynamic, distance, goal, target, actions, lengths = _to(
@@ -314,11 +315,15 @@ def dynamic_policy_metrics(
         stop_logits = model.stop_head(states[:, : offset + 1]).squeeze(-1)
         stop_labels = batch["stop_labels"].to(device, non_blocking=device.type == "cuda")
         totals["stop_accuracy"] += int(((stop_logits > 0) == (stop_labels > 0.5)).sum())
+        stop_predicted_positive += int((stop_logits > 0).sum())
+        stop_target_positive += int((stop_labels > 0.5).sum())
         stop_total += stop_labels.numel()
         total += size
     result = {name: value / max(total, 1) for name, value in totals.items()}
     result["action_accuracy"] = totals["action_accuracy"] / max(action_total, 1)
     result["stop_accuracy"] = totals["stop_accuracy"] / max(stop_total, 1)
+    result["stop_predicted_positive_rate"] = stop_predicted_positive / max(stop_total, 1)
+    result["stop_target_positive_rate"] = stop_target_positive / max(stop_total, 1)
     return result
 
 
@@ -392,10 +397,12 @@ def train_dynamic_policy(
             )
             loss = F.mse_loss(predicted_latent, target)
             # Stop head supervision: decision-frame flags over all context
-            # ticks. States are detached so the stop head reads the real
-            # per-tick representation without reshaping it.
+            # ticks. Policy states retain gradients so termination can shape
+            # GRU-H; only the frozen tokenizer reference remains isolated.
+            _, states = model.shared_context.unroll(
+                sequence, burn_in=burn_in, return_states=True,
+            )
             with torch.no_grad():
-                _, states = model.shared_context.unroll(sequence, burn_in=burn_in, return_states=True)
                 reference_state = tokenizer.shared_context.unroll(sequence, burn_in=burn_in)
             stop_labels = batch["stop_labels"].to(device, non_blocking=device.type == "cuda")
             stop_logits = model.stop_head(states).squeeze(-1)
@@ -417,8 +424,15 @@ def train_dynamic_policy(
             "stage": "policy_il", "epoch": epoch,
             "train_loss": row["train_loss"],
             "val_loss": row["val_loss"],
-            "val_top1_accuracy": row.get("val_top1_accuracy", 0.0),
+            "val_latent_cosine": row["val_latent_cosine"],
+            "val_first_action_accuracy": row["val_first_action_accuracy"],
             "val_stop_accuracy": row.get("val_stop_accuracy", 0.0),
+            "val_stop_predicted_positive_rate": row.get(
+                "val_stop_predicted_positive_rate", 0.0,
+            ),
+            "val_stop_target_positive_rate": row.get(
+                "val_stop_target_positive_rate", 0.0,
+            ),
         }))
         if validation["loss"] < best - min_delta:
             best, stale = validation["loss"], 0

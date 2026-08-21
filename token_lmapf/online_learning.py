@@ -27,14 +27,30 @@ from .pogema_integration import _oracle_segment
 from .reservation import ReservationTable
 from .training import seed_everything
 
-# Parameter prefixes for decoder RL and policy IL. The shared CNN and frozen
-# tokenizer twin are not updated during online-dual training.
+# Parameter prefixes for decoder RL and policy IL. The policy visual encoder
+# belongs to the coordinator; the decoder visual encoder remains part of the
+# frozen low-level execution interface.
 LOW_LEVEL = (
     "gru_l.", "latent_decoder.",
 )
 HIGH_LEVEL = (
-    "gru_h.", "latent_head.", "policy_termination_head.",
+    "policy_backbone.", "gru_h.", "latent_head.", "policy_termination_head.",
 )
+
+
+def _two_cnn_checkpoint_path(models_dir: Path, method: str) -> Path:
+    """Checkpoint namespace that cannot overwrite legacy single-CNN runs."""
+    return models_dir / f"online_dual_two_cnn_{method}.pt"
+
+
+def _load_two_cnn_or_none(path: Path, device: torch.device):
+    """Load a two-CNN checkpoint; legacy checkpoints are intentionally skipped."""
+    try:
+        return load_online_dual(str(path.resolve()), device)
+    except ValueError as exc:
+        if "online_dual_two_cnn checkpoint" in str(exc):
+            return None
+        raise
 
 
 def _save_system(system, twin, path: Path) -> None:
@@ -50,9 +66,9 @@ def _save_system(system, twin, path: Path) -> None:
 
 
 def _freeze_policy_il(system: torch.nn.Module, freeze_termination: bool = False) -> None:
-    """Train only the policy latent and termination heads."""
+    """Train the high-level visual encoder, latent, and termination branch."""
     for name, param in system.named_parameters():
-        if name.startswith("backbone"):
+        if name.startswith("decoder_backbone."):
             param.requires_grad_(False)
             continue
         param.requires_grad_(
@@ -62,7 +78,7 @@ def _freeze_policy_il(system: torch.nn.Module, freeze_termination: bool = False)
 
 
 def _freeze_decoder_rl(system: torch.nn.Module, trainable: str = "decoder") -> list[torch.nn.Parameter]:
-    """Freeze policy/backbone; expose decoder-side RL parameters."""
+    """Freeze policy branch/backbones; expose decoder-side RL parameters."""
     aliases = {
         "action_head": ("latent_decoder.action_head.",),
         "critic": ("centralized_value_head.",),
@@ -679,13 +695,17 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
             twin_hidden, _ = twin.shared_context(
                 frames[:, :1], frames[:, 1:2], frames[:, 2:3], twin_hidden,
             )
-            spatial = system.backbone(frames)
-            pooled = spatial.mean(dim=(2, 3))
-            h = system.gru_h(pooled, torch.zeros_like(pooled) if h is None else h)
+            policy_spatial = system.policy_backbone(frames)
+            decoder_spatial = system.decoder_backbone(frames)
+            policy_pooled = policy_spatial.mean(dim=(2, 3))
+            decoder_pooled = decoder_spatial.mean(dim=(2, 3))
+            h = system.gru_h(
+                policy_pooled, torch.zeros_like(policy_pooled) if h is None else h,
+            )
             policy_latents = system.latent_head(h)
             termination = system.policy_termination_head(h).squeeze(-1)
-            low_input = torch.zeros_like(pooled) if l is None else l
-            l = system.gru_l(pooled, low_input)
+            low_input = torch.zeros_like(decoder_pooled) if l is None else l
+            l = system.gru_l(decoder_pooled, low_input)
 
             new_token = _decoder_rl_new_token_mask(
                 initialized, active_ages, termination, stop_threshold, max_token_len,
@@ -710,7 +730,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                     segment_entry_distances[agent] = distance_at(positions[agent], goals[agent])
                 policy_tokens += int(new_rows.numel())
 
-            logits = system.decode(spatial, active_latents, l)
+            logits = system.decode(decoder_spatial, active_latents, l)
             distribution = torch.distributions.Categorical(logits=logits)
             actions_t = distribution.sample()
             old_log_probs = distribution.log_prob(actions_t)
@@ -1062,10 +1082,14 @@ def _environment_decoder_rl_update(
                             device=device, dtype=torch.float32,
                         )
                         with torch.no_grad():
-                            spatial_mb = system.backbone(frames_mb)
-                            pooled_mb = spatial_mb.mean(dim=(2, 3))
-                        low_state_mb = system.gru_l(pooled_mb.detach(), low_inputs_mb.detach())
-                        logits_mb = system.decode(spatial_mb, latents_mb, low_state_mb)
+                            decoder_spatial_mb = system.decoder_backbone(frames_mb)
+                            decoder_pooled_mb = decoder_spatial_mb.mean(dim=(2, 3))
+                        low_state_mb = system.gru_l(
+                            decoder_pooled_mb.detach(), low_inputs_mb.detach(),
+                        )
+                        logits_mb = system.decode(
+                            decoder_spatial_mb, latents_mb, low_state_mb,
+                        )
                         distribution = torch.distributions.Categorical(logits=logits_mb)
                         actions_mb = flat["actions"].index_select(0, indices).to(device)
                         new_log_probs = distribution.log_prob(actions_mb)
@@ -1898,7 +1922,7 @@ def train_online_dual_online(
     metrics_dir = run_dir / "metrics"
     models_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = models_dir / f"online_dual_{method}.pt"
+    checkpoint_path = _two_cnn_checkpoint_path(models_dir, method)
     history: list[dict] = []
     for iteration in range(resume_from + 1, iterations + 1):
         print(json.dumps({"stage": "train_online_dual", "iteration": iteration, "step": "decoder_rl"}))
@@ -1925,7 +1949,10 @@ def train_online_dual_online(
             probe = _probe_controller(cfg, controller, device, int(cfg["evaluation"]["steps"]))
             row.update({f"probe_{k}": v for k, v in probe.items()})
         history.append(row)
-        _save_system(*load_online_dual(str(checkpoint_path.resolve()), device), models_dir / f"online_dual_{method}_iter{iteration:02d}.pt")
+        _save_system(
+            *load_online_dual(str(checkpoint_path.resolve()), device),
+            models_dir / f"online_dual_two_cnn_{method}_iter{iteration:02d}.pt",
+        )
         print(json.dumps({
             "stage": "train_online_dual", "iteration": iteration,
             "decoder_loss": row.get("decoder_loss", 0.0),
@@ -1966,13 +1993,19 @@ def run_decoder_rl_stage(
     metrics_dir = run_dir / "metrics"
     models_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = models_dir / f"online_dual_{method}.pt"
+    checkpoint_path = _two_cnn_checkpoint_path(models_dir, method)
 
     system_path = Path(system_path)
     if checkpoint_path.exists():
         system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
     elif system_path.exists():
-        system, twin = load_online_dual(str(system_path.resolve()), device)
+        loaded = _load_two_cnn_or_none(system_path, device)
+        if loaded is None:
+            twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
+            policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
+            system = OnlineDualToken(twin, policy).to(device).eval()
+        else:
+            system, twin = loaded
     else:
         twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
         policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
@@ -2050,13 +2083,19 @@ def run_policy_il_stage(
     metrics_dir = run_dir / "metrics"
     models_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = models_dir / f"online_dual_{method}.pt"
+    checkpoint_path = _two_cnn_checkpoint_path(models_dir, method)
 
     system_path = Path(system_path)
     if checkpoint_path.exists():
         system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
     elif system_path.exists():
-        system, twin = load_online_dual(str(system_path.resolve()), device)
+        loaded = _load_two_cnn_or_none(system_path, device)
+        if loaded is None:
+            twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
+            policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
+            system = OnlineDualToken(twin, policy).to(device).eval()
+        else:
+            system, twin = loaded
     else:
         twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
         policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
@@ -2065,7 +2104,26 @@ def run_policy_il_stage(
         _save_system(system, twin, system_path)
     _freeze_policy_il(system, freeze_termination)
     trainable = [p for p in system.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=high_learning_rate)
+    policy_backbone_parameters = [
+        parameter for name, parameter in system.named_parameters()
+        if parameter.requires_grad and name.startswith("policy_backbone.")
+    ]
+    policy_head_parameters = [
+        parameter for name, parameter in system.named_parameters()
+        if parameter.requires_grad and not name.startswith("policy_backbone.")
+    ]
+    policy_backbone_learning_rate = float(policy_il.get(
+        "policy_backbone_learning_rate", high_learning_rate * 0.1,
+    ))
+    optimizer_groups = []
+    if policy_backbone_parameters:
+        optimizer_groups.append({
+            "params": policy_backbone_parameters,
+            "lr": policy_backbone_learning_rate,
+        })
+    if policy_head_parameters:
+        optimizer_groups.append({"params": policy_head_parameters, "lr": high_learning_rate})
+    optimizer = torch.optim.AdamW(optimizer_groups)
     last_metrics = {
         "high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0,
         "high_accuracy": 0.0, "val_high_loss": 0.0,

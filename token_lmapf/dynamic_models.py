@@ -399,7 +399,7 @@ class RecurrentDualTokenPolicy(nn.Module):
         # The stop head decides when the running token naturally ends
         # (label = decision-frame flag), replacing the legacy interrupt head.
         self.stop_head = nn.Linear(config.hidden_dim, 1)
-        nn.init.constant_(self.stop_head.bias, -2.0)
+        nn.init.constant_(self.stop_head.bias, 0.0)
 
     def forward(self, patch, goal_delta, dynamic, distance, hidden=None, return_state=False, context_sequence=None, burn_in=0, **_):
         del goal_delta  # goal information arrives through the patch/distance channels
@@ -428,7 +428,7 @@ def policy_from_tokenizer(tokenizer: DynamicDualVQVAE, dropout: float = 0.1) -> 
 
 
 class OnlineDualToken(nn.Module):
-    """docs/onlineML.md online-learning system: one shared CNN, two GRUs.
+    """Online hierarchy with distinct policy and decoder visual encoders.
 
     ``GRU_H`` (copied from the supervised policy) predicts a continuous latent
     and token termination; ``GRU_L`` conditions tick-level decoding. Both GRUs
@@ -440,13 +440,14 @@ class OnlineDualToken(nn.Module):
         self.tokenizer_config = tokenizer.config
         self.policy_config = policy.config
         h = tokenizer.config.hidden_dim
-        # Shared CNN: one backbone serves both GRUs (pooled) and the decoder
-        # (spatial features).
-        self.backbone = _copy_module(tokenizer.shared_context.backbone)
-        # High branch: GRU_H + latent head from the supervised policy.
+        # High branch: visual features stay compatible with the supervised
+        # policy that trained GRU_H and the latent head.
+        self.policy_backbone = _copy_module(policy.shared_context.backbone)
         self.gru_h = _copy_module(policy.shared_context.gru)
         self.latent_head = _copy_module(policy.latent_head)
-        # Low branch: GRU_L initialized from the shared GRU weights.
+        # Low branch: visual features remain compatible with the tokenizer
+        # decoder that executes a latent as primitive actions.
+        self.decoder_backbone = _copy_module(tokenizer.shared_context.backbone)
         self.gru_l = nn.GRUCell(h, h)
         self.gru_l.load_state_dict(tokenizer.shared_context.gru.state_dict())
         # Decoder stack copied from the tokenizer.
@@ -466,8 +467,7 @@ class OnlineDualToken(nn.Module):
             nn.Tanh(),
             nn.Linear(h, 1),
         )
-        self.policy_termination_head = nn.Linear(h, 1)
-        nn.init.constant_(self.policy_termination_head.bias, -1.0)
+        self.policy_termination_head = _copy_module(policy.stop_head)
 
     # -- execution ---------------------------------------------------------
 
@@ -475,22 +475,21 @@ class OnlineDualToken(nn.Module):
         self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
         h: torch.Tensor | None = None, l: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Advance both GRUs one tick; return (latent, termination_logit, h, l, spatial).
-
-        ``spatial`` is the backbone feature map of this tick's frame, cached
-        so the decoder can reuse it without a second CNN forward.
-        """
-        spatial = self.backbone(torch.cat((patch, dynamic, distance), 1))
-        pooled = spatial.mean(dim=(2, 3))
+        """Advance both GRUs; return the low-level decoder spatial feature."""
+        visual_input = torch.cat((patch, dynamic, distance), 1)
+        policy_spatial = self.policy_backbone(visual_input)
+        decoder_spatial = self.decoder_backbone(visual_input)
+        policy_pooled = policy_spatial.mean(dim=(2, 3))
+        decoder_pooled = decoder_spatial.mean(dim=(2, 3))
         if h is None:
-            h = torch.zeros_like(pooled)
+            h = torch.zeros_like(policy_pooled)
         if l is None:
-            l = torch.zeros_like(pooled)
-        h = self.gru_h(pooled, h)
-        l = self.gru_l(pooled, l)
+            l = torch.zeros_like(decoder_pooled)
+        h = self.gru_h(policy_pooled, h)
+        l = self.gru_l(decoder_pooled, l)
         latent = self.latent_head(h)
         termination_logit = self.policy_termination_head(h).squeeze(-1)
-        return latent, termination_logit, h, l, spatial
+        return latent, termination_logit, h, l, decoder_spatial
 
     def decode(
         self, spatial: torch.Tensor, latent: torch.Tensor, low_state: torch.Tensor,
@@ -563,9 +562,13 @@ class OnlineDualToken(nn.Module):
         """
         batch, ticks = frames.shape[:2]
         flat_frames = frames.reshape(batch * ticks, *frames.shape[2:])
-        spatial = self.backbone(flat_frames)
-        pooled = spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
-        spatial = spatial.view(batch, ticks, *spatial.shape[1:])
+        policy_spatial = self.policy_backbone(flat_frames)
+        decoder_spatial = self.decoder_backbone(flat_frames)
+        policy_pooled = policy_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
+        decoder_pooled = decoder_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
+        decoder_spatial = decoder_spatial.view(
+            batch, ticks, *decoder_spatial.shape[1:]
+        )
         if init_h is None:
             init_h = torch.zeros(batch, self.tokenizer_config.hidden_dim, device=frames.device)
         if init_l is None:
@@ -576,12 +579,12 @@ class OnlineDualToken(nn.Module):
         for tick in range(ticks):
             if tick < burn_in:
                 with torch.no_grad():
-                    h = self.gru_h(pooled[:, tick], h.detach())
-                    l = self.gru_l(pooled[:, tick], l.detach())
+                    h = self.gru_h(policy_pooled[:, tick], h.detach())
+                    l = self.gru_l(decoder_pooled[:, tick], l.detach())
                 h = h.detach(); l = l.detach()
             else:
-                h = self.gru_h(pooled[:, tick], h)
-                l = self.gru_l(pooled[:, tick], l)
+                h = self.gru_h(policy_pooled[:, tick], h)
+                l = self.gru_l(decoder_pooled[:, tick], l)
             h_states.append(h)
             l_states.append(l)
         h_states = torch.stack(h_states, 1)
@@ -637,7 +640,9 @@ class OnlineDualToken(nn.Module):
                         if bool(termination[batch_index, tick]) and bool(covered[batch_index, tick]):
                             active = None
             action_logits = self.decode(
-                spatial.reshape(batch * ticks, *spatial.shape[2:]).index_select(0, rows),
+                decoder_spatial.reshape(
+                    batch * ticks, *decoder_spatial.shape[2:]
+                ).index_select(0, rows),
                 decode_source.index_select(0, rows),
                 l_states.reshape(batch * ticks, -1).index_select(0, rows),
             )
@@ -682,7 +687,7 @@ class OnlineDualToken(nn.Module):
 
     def checkpoint(self) -> dict:
         return {
-            "architecture": "online_dual", "tokenizer_config": asdict(self.tokenizer_config),
+            "architecture": "online_dual_two_cnn", "tokenizer_config": asdict(self.tokenizer_config),
             "policy_config": asdict(self.policy_config), "state_dict": self.state_dict(),
         }
 
@@ -708,8 +713,12 @@ def load_online_dual(
     gets an explicit warning instead of silent garbage.
     """
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "online_dual":
-        raise ValueError("expected an online_dual checkpoint")
+    if checkpoint.get("architecture") != "online_dual_two_cnn":
+        raise ValueError(
+            "expected an online_dual_two_cnn checkpoint; legacy single-CNN "
+            "online checkpoints must be reinitialized from tokenizer_event.pt "
+            "and policy_event.pt"
+        )
     if not any(key.startswith("policy_termination_head.") for key in checkpoint["state_dict"]):
         raise ValueError("online_dual checkpoint predates policy-side termination; rerun SFT")
     tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
