@@ -162,6 +162,74 @@ def _decoder_rl_execution_reward_terms(
     )
 
 
+def _decoder_rl_agent_frames_vectorized(
+    grid: np.ndarray,
+    positions: list[tuple[int, int]],
+    goals: list[tuple[int, int]],
+    radius: int,
+    distance_fields: dict[tuple[int, int], np.ndarray],
+) -> np.ndarray:
+    """Build every agent's three-channel local frame in one NumPy pass.
+
+    This exactly preserves :func:`_agent_frame`'s boundary padding and target
+    marker semantics, while replacing its agent-by-agent dynamic occupancy
+    loop with a broadcasted relative-position scatter.
+    """
+    positions_array = np.asarray(positions, dtype=np.int64)
+    goals_array = np.asarray(goals, dtype=np.int64)
+    count = int(positions_array.shape[0])
+    side = 2 * int(radius) + 1
+    offsets = np.arange(-int(radius), int(radius) + 1, dtype=np.int64)
+    offset_x, offset_y = np.meshgrid(offsets, offsets, indexing="ij")
+    row = positions_array[:, 0, None, None] + offset_x
+    col = positions_array[:, 1, None, None] + offset_y
+
+    padded_grid = np.pad(grid, int(radius), mode="constant", constant_values=1)
+    static = padded_grid[row + int(radius), col + int(radius)].astype(np.float32)
+    target_relative = goals_array - positions_array + int(radius)
+    target_visible = (
+        (target_relative[:, 0] >= 0) & (target_relative[:, 0] < side)
+        & (target_relative[:, 1] >= 0) & (target_relative[:, 1] < side)
+    )
+    visible_rows = np.nonzero(target_visible)[0]
+    static[visible_rows, target_relative[visible_rows, 0], target_relative[visible_rows, 1]] = -1.0
+
+    dynamic = np.zeros((count, side, side), dtype=np.float32)
+    relative_positions = positions_array[None, :, :] - positions_array[:, None, :] + int(radius)
+    owner, other = np.indices((count, count))
+    in_patch = (
+        (owner != other)
+        & (relative_positions[..., 0] >= 0) & (relative_positions[..., 0] < side)
+        & (relative_positions[..., 1] >= 0) & (relative_positions[..., 1] < side)
+    )
+    owner = owner[in_patch]
+    dynamic[owner, relative_positions[in_patch, 0], relative_positions[in_patch, 1]] = 1.0
+
+    fields = np.stack([
+        _cached_distance_field(distance_fields, grid, tuple(goal))
+        for goal in goals_array
+    ])
+    distance_limit = np.iinfo(np.int32).max
+    padded_fields = np.pad(
+        fields, ((0, 0), (int(radius), int(radius)), (int(radius), int(radius))),
+        mode="constant", constant_values=distance_limit,
+    )
+    agents = np.arange(count)[:, None, None]
+    local_distance = padded_fields[agents, row + int(radius), col + int(radius)]
+    current_distance = fields[np.arange(count), positions_array[:, 0], positions_array[:, 1]]
+    guidance = np.ones((count, side, side), dtype=np.float32)
+    reachable = (current_distance[:, None, None] < distance_limit) & (local_distance < distance_limit)
+    guidance[reachable] = (
+        np.clip(
+            local_distance[reachable].astype(np.int64)
+            - np.broadcast_to(current_distance[:, None, None], local_distance.shape)[reachable],
+            -20,
+            20,
+        ).astype(np.float32) / 20.0
+    )
+    return np.stack((static, dynamic, guidance), axis=1).astype(np.float32, copy=False)
+
+
 def _decoder_rl_new_token_mask(
     initialized: torch.Tensor,
     active_ages: torch.Tensor,
@@ -729,11 +797,10 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     for tick in range(max_steps):
         positions = [tuple(int(v) for v in obs["global_xy"]) for obs in observations]
         goals = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
-        frames_np = []
-        for agent in range(num_agents):
-            field = _cached_distance_field(distance_fields, grid, goals[agent])
-            frames_np.append(_agent_frame(grid, positions, goals, agent, radius, field))
-        frames = torch.from_numpy(np.asarray(frames_np, dtype=np.float32)).to(device)
+        frames_np = _decoder_rl_agent_frames_vectorized(
+            grid, positions, goals, radius, distance_fields,
+        )
+        frames = torch.from_numpy(frames_np).to(device)
         with torch.no_grad():
             twin_hidden, _ = twin.shared_context(
                 frames[:, :1], frames[:, 1:2], frames[:, 2:3], twin_hidden,
@@ -1110,20 +1177,39 @@ def _environment_decoder_rl_update(
                         flat["advantages"] - flat["advantages"].mean()
                     ) / (flat["advantages"].std(unbiased=False) + 1e-6)
                 sample_count = int(flat["actions"].numel())
-                generator = torch.Generator().manual_seed(epoch_seed + 17)
+                # Keep the complete sampled PPO batch resident on the learner
+                # device. Reusing it for K PPO epochs avoids CPU gathers and a
+                # PCIe transfer for every minibatch.
+                flat_gpu = {
+                    "frames": flat["frames"].to(
+                        device=device, dtype=torch.float32, non_blocking=True,
+                    ),
+                    "latents": flat["latents"].to(
+                        device=device, dtype=torch.float32, non_blocking=True,
+                    ),
+                    "actions": flat["actions"].to(device=device, non_blocking=True),
+                    "old_log_probs": flat["old_log_probs"].to(
+                        device=device, non_blocking=True,
+                    ),
+                    "low_inputs": flat["low_inputs"].to(
+                        device=device, dtype=torch.float32, non_blocking=True,
+                    ),
+                    "centralized_contexts": flat["centralized_contexts"].to(
+                        device=device, dtype=torch.float32, non_blocking=True,
+                    ),
+                    "advantages": flat["advantages"].to(device=device, non_blocking=True),
+                    "returns": flat["returns"].to(device=device, non_blocking=True),
+                }
+                generator = torch.Generator(device=device).manual_seed(epoch_seed + 17)
                 for _ in range(ppo_epochs):
-                    permutation = torch.randperm(sample_count, generator=generator)
+                    permutation = torch.randperm(
+                        sample_count, generator=generator, device=device,
+                    )
                     for lo in range(0, sample_count, ppo_minibatch_size):
                         indices = permutation[lo : lo + ppo_minibatch_size]
-                        frames_mb = flat["frames"].index_select(0, indices).to(
-                            device=device, dtype=torch.float32,
-                        )
-                        latents_mb = flat["latents"].index_select(0, indices).to(
-                            device=device, dtype=torch.float32,
-                        )
-                        low_inputs_mb = flat["low_inputs"].index_select(0, indices).to(
-                            device=device, dtype=torch.float32,
-                        )
+                        frames_mb = flat_gpu["frames"].index_select(0, indices)
+                        latents_mb = flat_gpu["latents"].index_select(0, indices)
+                        low_inputs_mb = flat_gpu["low_inputs"].index_select(0, indices)
                         with torch.no_grad():
                             decoder_spatial_mb = system.decoder_backbone(frames_mb)
                             decoder_pooled_mb = decoder_spatial_mb.mean(dim=(2, 3))
@@ -1134,16 +1220,16 @@ def _environment_decoder_rl_update(
                             decoder_spatial_mb, latents_mb, low_state_mb,
                         )
                         distribution = torch.distributions.Categorical(logits=logits_mb)
-                        actions_mb = flat["actions"].index_select(0, indices).to(device)
+                        actions_mb = flat_gpu["actions"].index_select(0, indices)
                         new_log_probs = distribution.log_prob(actions_mb)
-                        old_log_probs = flat["old_log_probs"].index_select(0, indices).to(device)
-                        advantages_mb = flat["advantages"].index_select(0, indices).to(device)
+                        old_log_probs = flat_gpu["old_log_probs"].index_select(0, indices)
+                        advantages_mb = flat_gpu["advantages"].index_select(0, indices)
                         actor_loss, approx_kl, clip_fraction = _ppo_clipped_policy_loss(
                             new_log_probs, old_log_probs, advantages_mb, ppo_clip_ratio,
                         )
-                        centralized_context_mb = flat["centralized_contexts"].index_select(
+                        centralized_context_mb = flat_gpu["centralized_contexts"].index_select(
                             0, indices,
-                        ).to(device=device, dtype=torch.float32)
+                        )
                         # The centralized critic consumes the sampled joint
                         # context as state, but its value gradient must not
                         # update the actor's recurrent representation.
@@ -1151,7 +1237,7 @@ def _environment_decoder_rl_update(
                             latents_mb.detach(), low_state_mb.detach(),
                             centralized_context_mb.detach(),
                         )
-                        returns_mb = flat["returns"].index_select(0, indices).to(device)
+                        returns_mb = flat_gpu["returns"].index_select(0, indices)
                         value_loss = torch.nn.functional.mse_loss(values_mb, returns_mb)
                         entropy = distribution.entropy().mean()
                         actor_objective = actor_loss - entropy_weight * entropy
