@@ -63,6 +63,7 @@ class SegmentDataset(Dataset):
         self.action_values = self.actions
         self._episode_maps: dict[str, np.ndarray] | None = None
         self._episode_positions: dict[str, list[np.ndarray]] | None = None
+        self._episode_targets: dict[str, list[np.ndarray]] | None = None
         self._decision_frames: set[tuple[str, int, int]] | None = None
 
     def __getstate__(self) -> dict:
@@ -132,6 +133,24 @@ class SegmentDataset(Dataset):
                             np.asarray(agent["positions"], dtype=np.int16) for agent in record["agents"]
                         ]
         return self._episode_positions
+
+    def _target_trajectories(self) -> dict[str, list[np.ndarray]]:
+        """Load per-tick lifelong targets for persistent recurrent training."""
+        if self._episode_targets is None:
+            split = self.path.stem.rsplit("_", 1)[-1]
+            episode_path = self.path.parent / f"episodes_{split}.jsonl"
+            self._episode_targets = {}
+            if episode_path.exists():
+                with episode_path.open("r", encoding="utf-8") as handle:
+                    for line in handle:
+                        if not line.strip():
+                            continue
+                        record = json.loads(line)
+                        self._episode_targets[str(record["episode_id"])] = [
+                            np.asarray(agent["targets"], dtype=np.int16)
+                            for agent in record["agents"]
+                        ]
+        return self._episode_targets
 
     def decision_frames(self) -> set[tuple[str, int, int]]:
         """Per-agent expert decision frames: {(episode, agent_id, tick)}.

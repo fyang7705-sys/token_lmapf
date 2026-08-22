@@ -76,6 +76,12 @@ def train_policy(config: dict, run_dir: Path, device: torch.device) -> dict:
         tokenizer, Path(config.get("data_dir", "data")), run_dir, TOKENIZER_METHOD,
         config["data"], config["policy"], device, int(config["seed"]), source_method="event",
     )
+    from .dynamic_models import OnlineDualToken, load_dynamic_policy
+    from .online_learning import _save_system
+
+    policy = load_dynamic_policy(str(policy_checkpoint), device)
+    system = OnlineDualToken(tokenizer, policy).to(device).eval()
+    _save_system(system, tokenizer, run_dir / "models" / "online_dual_init.pt")
     return {TOKENIZER_METHOD: result}
 
 
@@ -83,7 +89,12 @@ def _compact_training_summary(result: dict) -> dict:
     test = result.get("test", {}) if isinstance(result, dict) else {}
     return {
         key: test[key]
-        for key in ("loss", "action_accuracy", "top1_accuracy", "length_accuracy")
+        for key in (
+            "selection_loss", "latent_mse", "latent_cosine",
+            "first_action_accuracy", "action_accuracy", "exact_action_sequence",
+            "endpoint_accuracy", "stop_bce", "stop_f1", "stop_balanced_accuracy",
+            "predicted_mean_duration", "expert_mean_duration",
+        )
         if key in test
     }
 
@@ -102,7 +113,7 @@ def _compact_online_summary(result: dict) -> dict:
         "decoder_ppo_clip_fraction", "decoder_ppo_updates",
         "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
         "decoder_mappo_entropy",
-        "policy_high_loss", "policy_termination_loss",
+        "policy_behavior_action_loss", "policy_termination_duration_loss",
         "probe_avg_throughput", "probe_token_static_rejections",
         "probe_token_reservation_rejections", "probe_token_full_policy_completion_rate",
     )
@@ -126,7 +137,15 @@ def _compact_decoder_rl_summary(result: dict) -> dict:
 
 
 def _compact_policy_il_summary(result: dict) -> dict:
-    keys = ("n_anchors", "n_segments", "high_loss", "termination_loss", "high_accuracy", "epochs")
+    keys = (
+        "n_anchors", "n_segments", "behavior_action_loss",
+        "termination_duration_loss", "action_accuracy",
+        "first_action_accuracy", "exact_segment_accuracy", "endpoint_accuracy",
+        "predicted_mean_duration", "expert_mean_duration",
+        "n_anchor_groups", "mean_anchors_per_group", "anchor_density_counts",
+        "mean_anchor_priority", "rhcr_calls",
+        "val_loss", "val_behavior_action_loss", "best_epoch", "epochs",
+    )
     return {key: result[key] for key in keys if key in result}
 
 

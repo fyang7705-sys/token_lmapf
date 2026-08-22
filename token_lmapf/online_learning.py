@@ -19,11 +19,11 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from .constants import ACTION_TO_DELTA, WAIT, action_from_positions, apply_action
+from .constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT, action_from_positions, apply_action
 from .coordination import ActiveToken, PlanningTransaction
+from .data import _boundary
 from .dynamic_models import OnlineDualToken, load_dynamic_policy, load_dynamic_tokenizer, load_online_dual
 from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
-from .pogema_integration import _oracle_segment
 from .reservation import ReservationTable
 from .training import seed_everything
 
@@ -39,8 +39,8 @@ HIGH_LEVEL = (
 
 
 def _two_cnn_checkpoint_path(models_dir: Path, method: str) -> Path:
-    """Checkpoint namespace that cannot overwrite legacy single-CNN runs."""
-    return models_dir / f"online_dual_two_cnn_{method}.pt"
+    """Checkpoint namespace for direct RHCR action imitation."""
+    return models_dir / f"online_dual_action_il_{method}.pt"
 
 
 def _load_two_cnn_or_none(path: Path, device: torch.device):
@@ -518,13 +518,56 @@ def _sample_distinct_scenario_jobs(
     return selected
 
 
+def _sample_balanced_scenario_jobs(
+    candidates: list[tuple], job_count: int, seed: int,
+) -> list[tuple]:
+    """Select distinct scenarios with near-equal agent-density counts."""
+    rng = np.random.default_rng(int(seed))
+    by_density: dict[int, list[tuple]] = {}
+    for job in candidates:
+        by_density.setdefault(int(job[4]), []).append(job)
+    densities = sorted(by_density)
+    if not densities:
+        return []
+    for density in densities:
+        rng.shuffle(by_density[density])
+    base, remainder = divmod(int(job_count), len(densities))
+    targets = {
+        density: base + int(index < remainder)
+        for index, density in enumerate(densities)
+    }
+    selected: list[tuple] = []
+    selected_scenarios: set[tuple[str, int]] = set()
+    for density in densities:
+        for job in by_density[density]:
+            scenario_key = (str(job[0]), int(job[2]))
+            if scenario_key in selected_scenarios:
+                continue
+            selected.append(job)
+            selected_scenarios.add(scenario_key)
+            if sum(int(item[4]) == density for item in selected) >= targets[density]:
+                break
+    if len(selected) < int(job_count):
+        remaining = [
+            job for job in candidates
+            if (str(job[0]), int(job[2])) not in selected_scenarios
+        ]
+        rng.shuffle(remaining)
+        selected.extend(remaining[: int(job_count) - len(selected)])
+    if len(selected) != int(job_count):
+        raise ValueError(
+            f"could not select {job_count} distinct balanced policy-IL jobs; got {len(selected)}"
+        )
+    return selected
+
+
 def _decoder_rl_rollout_job(payload: dict) -> dict:
     """CPU worker: collect one real-environment trajectory from an epoch snapshot."""
     cfg = payload["cfg"]
     seed = int(payload["seed"])
     device = torch.device(str(payload.get("device", "cpu")))
-    if device.type != "cpu":
-        raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
+    # if device.type != "cpu":
+    #     raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
     torch.set_num_threads(1)
     try:
         torch.set_num_interop_threads(1)
@@ -926,8 +969,8 @@ def _environment_decoder_rl_update(
     actor_max_grad_norm = float(decoder_cfg.get("actor_max_grad_norm", max_grad_norm))
     critic_max_grad_norm = float(decoder_cfg.get("critic_max_grad_norm", max_grad_norm))
     rollout_device = str(decoder_cfg.get("rollout_device", "cpu"))
-    if torch.device(rollout_device).type != "cpu":
-        raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
+    # if torch.device(rollout_device).type != "cpu":
+    #     raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
     validation_jobs_count = int(decoder_cfg.get(
         "validation_jobs", min(jobs_per_epoch, 8),
     ))
@@ -1350,11 +1393,42 @@ def _agent_frame(
     return np.stack((patch, dynamic, guidance)).astype(np.float32)
 
 
-def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, radius: int) -> dict:
+def _rhcr_horizon_segments(
+    actions: list[int],
+    positions: list[tuple[int, int]],
+    targets: list[tuple[int, int]],
+    grid: np.ndarray,
+    max_len: int,
+    event_min_len: int,
+) -> list[tuple[int, int]]:
+    """Partition a complete RHCR horizon with the offline event rule."""
+    if not actions:
+        return []
+    start = 0
+    segments: list[tuple[int, int]] = []
+    for tick in range(1, len(actions)):
+        if _boundary(
+            actions, positions, targets, grid, start, tick,
+            int(max_len), int(event_min_len),
+        ) is None:
+            continue
+        segments.append((start, tick - start))
+        start = tick
+    if start < len(actions):
+        segments.append((start, len(actions) - start))
+    return segments
+
+
+def build_expert_branch_replay(
+    anchor: dict,
+    horizon: int,
+    event_min_len: int,
+    radius: int,
+    max_segment_len: int | None = None,
+) -> dict:
     """CPU-side RHCR replay, frame construction, action extraction, and event slicing."""
     positions = [tuple(int(v) for v in p) for p in anchor["positions"]]
     targets = [tuple(int(v) for v in t) for t in anchor["targets"]]
-    initial_targets = list(targets)
     streams = [list(stream) for stream in anchor["streams"]]
     grid = np.asarray(anchor["grid"], dtype=np.uint8)
     focal = int(anchor["focal"])
@@ -1363,6 +1437,7 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
     history_len = int(exec_frames.shape[0])
     horizon = int(horizon)
     radius = int(radius)
+    max_segment_len = horizon if max_segment_len is None else int(max_segment_len)
 
     pad = horizon + 6
     init_streams = [
@@ -1403,67 +1478,156 @@ def build_expert_branch_replay(anchor: dict, horizon: int, event_min_len: int, r
 
     focal_actions = [tick[focal] for tick in all_actions]
     focal_positions = [trajectory[focal] for trajectory in trajectories[: horizon + 1]]
-    length = _oracle_segment(
-        focal_actions, focal_positions, initial_targets[focal], grid, horizon, int(event_min_len),
+    focal_targets = [target[focal] for target in target_trajectories[: horizon + 1]]
+    segments = _rhcr_horizon_segments(
+        focal_actions, focal_positions, focal_targets, grid,
+        max_segment_len, int(event_min_len),
     )
-    length = max(1, min(length, horizon))
-    segments = [(0, length)]
+    if not segments or segments[0][0] != 0:
+        raise RuntimeError("RHCR first-segment replay did not start at tick zero")
+    first_length = int(segments[0][1])
+    segments = [(0, first_length)]
 
     return {
-        "frames": np.concatenate((exec_frames, frames[:length]), axis=0),
-        "raw_distances": np.concatenate((exec_raw_distances, raw_distances[:length]), axis=0),
-        "focal_actions": np.asarray(focal_actions[:length], dtype=np.int64),
+        "frames": np.concatenate((exec_frames, frames[:first_length]), axis=0),
+        "raw_distances": np.concatenate((exec_raw_distances, raw_distances[:first_length]), axis=0),
+        "focal_actions": np.asarray(focal_actions[:first_length], dtype=np.int64),
         "segments": segments,
         "history_len": history_len,
     }
 
 
-def encode_expert_branch(replay: dict, device: torch.device, twin) -> dict:
-    """Encode replay segments with the frozen twin tokenizer in the main process."""
+def build_expert_group_replays(
+    anchors: list[dict],
+    horizon: int,
+    event_min_len: int,
+    radius: int,
+    max_segment_len: int,
+) -> list[dict]:
+    """Run RHCR once for a joint state and extract multiple focal segments."""
+    if not anchors:
+        return []
+    reference = anchors[0]
+    positions = [tuple(int(v) for v in point) for point in reference["positions"]]
+    targets = [tuple(int(v) for v in target) for target in reference["targets"]]
+    streams = [list(stream) for stream in reference["streams"]]
+    grid = np.asarray(reference["grid"], dtype=np.uint8)
+    for anchor in anchors[1:]:
+        if anchor.get("group_key") != reference.get("group_key"):
+            raise ValueError("grouped RHCR anchors must share one job/tick key")
+        if anchor["positions"] != reference["positions"] or anchor["targets"] != reference["targets"]:
+            raise ValueError("grouped RHCR anchors do not share the same joint state")
+
+    horizon = int(horizon)
+    pad = horizon + 6
+    init_streams = [
+        list(stream) + [stream[-1]] * pad if len(stream) else list(stream)
+        for stream in streams
+    ]
+    rhcr, first_actions = _rhcr(
+        _branch_observations(positions, targets, grid, init_streams), horizon,
+    )
+    trajectories: list[list[tuple[int, int]]] = [list(positions)]
+    target_trajectories: list[list[tuple[int, int]]] = [list(targets)]
+    all_actions: list[list[int]] = [first_actions]
+    positions = [apply_action(position, action) for position, action in zip(positions, first_actions)]
+    for agent, position in enumerate(positions):
+        if position == targets[agent] and len(streams[agent]) > 1:
+            targets[agent] = tuple(int(v) for v in streams[agent][1])
+            streams[agent] = streams[agent][1:]
+    trajectories.append(list(positions))
+    target_trajectories.append(list(targets))
+    for _ in range(horizon - 1):
+        actions = [
+            int(action) for action in rhcr.act(
+                _branch_observations(positions, targets, grid, streams)
+            )
+        ]
+        all_actions.append(actions)
+        positions = [apply_action(position, action) for position, action in zip(positions, actions)]
+        for agent, position in enumerate(positions):
+            if position == targets[agent] and len(streams[agent]) > 1:
+                targets[agent] = tuple(int(v) for v in streams[agent][1])
+                streams[agent] = streams[agent][1:]
+        trajectories.append(list(positions))
+        target_trajectories.append(list(targets))
+
+    replays: list[dict] = []
+    for anchor in anchors:
+        focal = int(anchor["focal"])
+        focal_actions = [actions[focal] for actions in all_actions]
+        focal_positions = [trajectory[focal] for trajectory in trajectories]
+        focal_targets = [target[focal] for target in target_trajectories]
+        segments = _rhcr_horizon_segments(
+            focal_actions, focal_positions, focal_targets, grid,
+            int(max_segment_len), int(event_min_len),
+        )
+        if not segments or int(segments[0][0]) != 0:
+            raise RuntimeError("grouped RHCR first segment did not start at zero")
+        first_length = int(segments[0][1])
+        frames = np.zeros(
+            (first_length, 3, 2 * int(radius) + 1, 2 * int(radius) + 1), dtype=np.float32,
+        )
+        raw_distances = np.zeros(
+            (first_length, 2 * int(radius) + 1, 2 * int(radius) + 1), dtype=np.float32,
+        )
+        for tick in range(first_length):
+            tick_targets = target_trajectories[tick + 1]
+            field = distance_field(grid, tick_targets[focal])
+            frames[tick] = _agent_frame(
+                grid, trajectories[tick + 1], tick_targets, focal, int(radius), field,
+            )
+            raw_distances[tick] = _raw_distance_patch(
+                field, trajectories[tick + 1][focal], int(radius),
+            )
+        exec_frames = np.asarray(anchor["exec_frames"], dtype=np.float32)
+        exec_raw_distances = np.asarray(anchor["exec_raw_distances"], dtype=np.float32)
+        replays.append({
+            "frames": np.concatenate((exec_frames, frames), axis=0),
+            "raw_distances": np.concatenate(
+                (exec_raw_distances, raw_distances), axis=0,
+            ),
+            "focal_actions": np.asarray(focal_actions[:first_length], dtype=np.int64),
+            "segments": [(0, first_length)],
+            "history_len": int(exec_frames.shape[0]),
+        })
+    return replays
+
+
+def prepare_expert_branch(replay: dict, device: torch.device) -> dict:
+    """Convert one first-segment RHCR replay into aligned IL tensors."""
     frames_np = np.asarray(replay["frames"], dtype=np.float32)
     raw_distances_np = np.asarray(replay["raw_distances"], dtype=np.float32)
     focal_actions = np.asarray(replay["focal_actions"], dtype=np.int64)
     segments = [(int(start), int(length)) for start, length in replay["segments"]]
     history_len = int(replay["history_len"])
-    with torch.no_grad():
-        frames_t = torch.from_numpy(frames_np).to(device)[None]
-        total_ticks = int(frames_t.shape[1])
-        latents = torch.zeros(total_ticks, twin.config.cvae_latent_dim, dtype=torch.float32, device=device)
-        actions = torch.zeros(total_ticks, dtype=torch.long)
-        termination = torch.zeros(total_ticks)
-        covered = torch.zeros(total_ticks, dtype=torch.bool)
-        starts = torch.zeros(total_ticks, dtype=torch.bool)
-        for seg_start, length in segments:
-            length = min(int(length), int(twin.config.max_len), total_ticks - (history_len - 1 + int(seg_start)))
-            if length <= 0:
-                continue
-            tick = history_len - 1 + seg_start
-            patch = frames_t[0, tick]
-            segment_actions = torch.from_numpy(
-                focal_actions[seg_start : seg_start + length][None]
-            ).to(device=device, dtype=torch.long)
-            mean, _, _, _ = twin.encode(
-                patch[:1][None],
-                patch[2:][None],
-                segment_actions,
-                torch.tensor([length], device=device, dtype=torch.long),
-                dynamic=patch[1:2][None],
-                context_sequence=frames_t[:, : tick + 1],
-                burn_in=tick,
-            )
-            latents[tick : tick + length] = mean[0]
-            actions[tick : tick + length] = torch.tensor(
-                focal_actions[seg_start : seg_start + length], dtype=torch.long
-            )
-            termination[tick + length - 1] = 1.0
-            covered[tick : tick + length] = True
-            starts[tick] = True
+    frames_t = torch.from_numpy(frames_np).to(device)
+    total_ticks = int(frames_t.shape[0])
+    actions = torch.zeros(total_ticks, dtype=torch.long)
+    termination = torch.zeros(total_ticks)
+    covered = torch.zeros(total_ticks, dtype=torch.bool)
+    starts = torch.zeros(total_ticks, dtype=torch.bool)
+    segment_lengths = torch.zeros(total_ticks, dtype=torch.long)
+    if len(segments) != 1 or int(segments[0][0]) != 0:
+        raise ValueError("policy IL requires exactly the first RHCR segment")
+    length = int(segments[0][1])
+    tick = history_len - 1
+    if length <= 0 or tick + length > total_ticks:
+        raise ValueError("invalid first RHCR segment alignment")
+    segment_lengths[tick] = length
+    actions[tick : tick + length] = torch.tensor(
+        focal_actions[:length], dtype=torch.long,
+    )
+    termination[tick + length - 1] = 1.0
+    covered[tick : tick + length] = True
+    starts[tick] = True
 
     return {
-        "frames": frames_t[0],
+        "frames": frames_t,
         "raw_distances": torch.from_numpy(raw_distances_np).to(device),
-        "latents": latents.cpu(), "actions": actions, "termination": termination,
+        "actions": actions, "termination": termination,
         "covered": covered, "segment_starts": starts,
+        "segment_lengths": segment_lengths,
         "history_len": history_len,
         "n_segments": len(segments),
     }
@@ -1473,26 +1637,39 @@ def build_expert_branches(
     anchors: list[dict], horizon: int, event_min_len: int, radius: int,
     device: torch.device, twin, workers: int = 0, progress: bool = True,
 ) -> list[dict]:
-    """Build expert branches; parallelize CPU RHCR replay when workers > 1."""
+    """Build first segments, sharing one joint RHCR replay per job/tick."""
     workers = max(int(workers), 0)
+    grouped: dict[str, list[dict]] = {}
+    for index, anchor in enumerate(anchors):
+        grouped.setdefault(str(anchor.get("group_key", f"unique:{index}")), []).append(anchor)
+    anchor_groups = list(grouped.values())
     if workers <= 1:
-        replay_iter = (
-            build_expert_branch_replay(anchor, horizon, event_min_len, radius)
-            for anchor in anchors
+        group_iter = (
+            build_expert_group_replays(
+                group, horizon, event_min_len, radius, int(twin.config.max_len),
+            )
+            for group in anchor_groups
         )
-        replays = list(tqdm(replay_iter, total=len(anchors), desc="branch replay", leave=False)) if progress else list(replay_iter)
+        grouped_replays = list(tqdm(
+            group_iter, total=len(anchor_groups), desc="joint branch replay", leave=False,
+        )) if progress else list(group_iter)
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            replay_iter = pool.map(
-                build_expert_branch_replay,
-                anchors,
-                [horizon] * len(anchors),
-                [event_min_len] * len(anchors),
-                [radius] * len(anchors),
+            group_iter = pool.map(
+                build_expert_group_replays,
+                anchor_groups,
+                [horizon] * len(anchor_groups),
+                [event_min_len] * len(anchor_groups),
+                [radius] * len(anchor_groups),
+                [int(twin.config.max_len)] * len(anchor_groups),
             )
-            replays = list(tqdm(replay_iter, total=len(anchors), desc=f"branch replay x{workers}", leave=False)) if progress else list(replay_iter)
-    encode_iter = (encode_expert_branch(replay, device, twin) for replay in replays)
-    return list(tqdm(encode_iter, total=len(replays), desc="branch encode", leave=False)) if progress else list(encode_iter)
+            grouped_replays = list(tqdm(
+                group_iter, total=len(anchor_groups),
+                desc=f"joint branch replay x{workers}", leave=False,
+            )) if progress else list(group_iter)
+    replays = [replay for group_replays in grouped_replays for replay in group_replays]
+    prepare_iter = (prepare_expert_branch(replay, device) for replay in replays)
+    return list(tqdm(prepare_iter, total=len(replays), desc="branch prepare", leave=False)) if progress else list(prepare_iter)
 
 
 def _stack_branches(branches: list[dict], device: torch.device) -> dict:
@@ -1501,25 +1678,26 @@ def _stack_branches(branches: list[dict], device: torch.device) -> dict:
     max_ticks = max(ticks)
     frames = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[1:])
     raw_distances = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[2:])
-    latents = torch.zeros(len(branches), max_ticks, branches[0]["latents"].shape[-1])
     actions = torch.zeros(len(branches), max_ticks, dtype=torch.long)
     termination = torch.zeros(len(branches), max_ticks)
     covered = torch.zeros(len(branches), max_ticks, dtype=torch.bool)
     starts = torch.zeros(len(branches), max_ticks, dtype=torch.bool)
+    segment_lengths = torch.zeros(len(branches), max_ticks, dtype=torch.long)
     for row, branch in enumerate(branches):
         tick_count = branch["frames"].shape[0]
         frames[row, :tick_count] = branch["frames"]
         raw_distances[row, :tick_count] = branch["raw_distances"]
-        latents[row, :tick_count] = branch["latents"]
         actions[row, :tick_count] = branch["actions"]
         termination[row, :tick_count] = branch["termination"]
         covered[row, :tick_count] = branch["covered"]
         starts[row, :tick_count] = branch["segment_starts"]
+        segment_lengths[row, :tick_count] = branch["segment_lengths"]
     return {
-        "frames": frames.to(device), "latents": latents.to(device),
+        "frames": frames.to(device),
         "raw_distances": raw_distances.to(device),
         "actions": actions.to(device), "termination": termination.to(device),
         "covered": covered.to(device), "segment_starts": starts.to(device),
+        "segment_lengths": segment_lengths.to(device),
     }
 
 
@@ -1529,26 +1707,27 @@ def _evaluate_policy_il_branches(
     branches: list[dict],
     batch_size: int,
     device: torch.device,
-    *,
-    action_loss_weight: float,
-    termination_weight: float,
-    decode_latents: str,
+    imitation_kwargs: dict,
 ) -> dict[str, float]:
     """Evaluate one immutable branch set without changing model state."""
     if not branches:
         raise ValueError("policy IL validation requires at least one branch")
     system.eval()
-    names = ("high_loss", "action_loss", "termination_loss", "high_accuracy")
+    names = (
+        "loss", "behavior_action_loss", "termination_duration_loss",
+        "action_accuracy", "first_action_accuracy", "exact_segment_accuracy",
+        "endpoint_accuracy", "predicted_termination_rate", "expert_termination_rate",
+        "predicted_mean_duration", "expert_mean_duration",
+        "early_termination_rate", "late_termination_rate",
+    )
     totals = {name: 0.0 for name in names}
     steps = 0
     for lo in range(0, len(branches), int(batch_size)):
         mini = _stack_branches(branches[lo : lo + int(batch_size)], device)
-        out = system.unroll(
-            mini["frames"], mini["latents"], mini["actions"],
+        out = system.action_imitation_unroll(
+            mini["frames"], mini["actions"],
             mini["termination"], mini["covered"], mini["segment_starts"],
-            action_loss_weight=action_loss_weight,
-            termination_weight=termination_weight,
-            decode_latents=decode_latents,
+            mini["segment_lengths"], **imitation_kwargs,
         )
         for name in names:
             totals[name] += float(out[name].detach())
@@ -1589,6 +1768,114 @@ def _policy_decision_agents(controller, num_agents: int) -> list[int]:
     return [int(agent) for agent in controller.last_policy_agents[:num_agents]]
 
 
+def _anchor_sampling_metadata(controller, agent: int, frame: np.ndarray) -> dict:
+    metadata = getattr(controller, "last_policy_metadata", {}).get(int(agent), {})
+    latent = np.asarray(metadata.get("latent", ()), dtype=np.float32)
+    termination_probability = float(metadata.get("termination_probability", 0.5))
+    action_entropy = float(metadata.get("action_entropy", math.log(NUM_ACTIONS)))
+    dynamic = np.asarray(frame[1], dtype=np.float32)
+    congestion = float(np.clip(dynamic.sum() / max(dynamic.size, 1), 0.0, 1.0))
+    uncertainty = 1.0 - abs(2.0 * termination_probability - 1.0)
+    normalized_entropy = action_entropy / max(math.log(NUM_ACTIONS), 1e-6)
+    priority = 0.4 * uncertainty + 0.3 * normalized_entropy + 0.3 * congestion
+    return {
+        "candidate_latent": latent,
+        "termination_probability": termination_probability,
+        "action_entropy": action_entropy,
+        "local_congestion": congestion,
+        "priority_score": float(priority),
+    }
+
+
+def _latent_cosine_distance(left: np.ndarray, right: np.ndarray) -> float:
+    if left.size == 0 or right.size == 0 or left.shape != right.shape:
+        return 1.0
+    denominator = float(np.linalg.norm(left) * np.linalg.norm(right))
+    if denominator <= 1e-12:
+        return 1.0
+    return float(1.0 - np.clip(float(np.dot(left, right)) / denominator, -1.0, 1.0))
+
+
+def _select_anchor_mixture(
+    candidates: list[dict], count: int, rng: np.random.Generator,
+    *, prioritized: bool,
+) -> list[dict]:
+    """Select 50% priority, 25% latent diversity, and 25% uniform anchors."""
+    count = min(max(int(count), 0), len(candidates))
+    if count == 0:
+        return []
+    if not prioritized:
+        indices = rng.choice(len(candidates), size=count, replace=False)
+        return [candidates[int(index)] for index in sorted(indices.tolist())]
+
+    priority_count = count // 2
+    diversity_count = count // 4
+    selected: list[dict] = sorted(
+        candidates, key=lambda item: float(item.get("priority_score", 0.0)), reverse=True,
+    )[:priority_count]
+    selected_ids = {id(item) for item in selected}
+    remaining = [item for item in candidates if id(item) not in selected_ids]
+    for _ in range(min(diversity_count, len(remaining))):
+        if not selected:
+            chosen_index = int(rng.integers(len(remaining)))
+        else:
+            chosen_index = max(
+                range(len(remaining)),
+                key=lambda index: min(
+                    _latent_cosine_distance(
+                        np.asarray(remaining[index].get("candidate_latent", ()), dtype=np.float32),
+                        np.asarray(reference.get("candidate_latent", ()), dtype=np.float32),
+                    )
+                    for reference in selected
+                ),
+            )
+        chosen = remaining.pop(chosen_index)
+        selected.append(chosen)
+    uniform_count = count - len(selected)
+    if uniform_count > 0:
+        indices = rng.choice(len(remaining), size=uniform_count, replace=False)
+        selected.extend(remaining[int(index)] for index in indices.tolist())
+    return selected
+
+
+def _balanced_anchor_selection(
+    anchors: list[dict], count: int, seed: int, sampling: str,
+) -> list[dict]:
+    """Balance density and jobs before applying the requested local mixture."""
+    count = min(int(count), len(anchors))
+    if count <= 0:
+        return []
+    rng = np.random.default_rng(int(seed))
+    prioritized = str(sampling) == "stratified_priority"
+    by_density: dict[int, dict[str, list[dict]]] = {}
+    for anchor in anchors:
+        density = int(anchor["num_agents"])
+        job_key = str(anchor["job_key"])
+        by_density.setdefault(density, {}).setdefault(job_key, []).append(anchor)
+    densities = sorted(by_density)
+    selected: list[dict] = []
+    used: set[int] = set()
+    base, remainder = divmod(count, len(densities))
+    for density_index, density in enumerate(densities):
+        density_target = base + int(density_index < remainder)
+        jobs = sorted(by_density[density])
+        job_base, job_remainder = divmod(density_target, len(jobs))
+        for job_index, job_key in enumerate(jobs):
+            target = job_base + int(job_index < job_remainder)
+            chosen = _select_anchor_mixture(
+                by_density[density][job_key], target, rng, prioritized=prioritized,
+            )
+            selected.extend(chosen)
+            used.update(id(item) for item in chosen)
+    if len(selected) < count:
+        remaining = [anchor for anchor in anchors if id(anchor) not in used]
+        selected.extend(_select_anchor_mixture(
+            remaining, count - len(selected), rng, prioritized=prioritized,
+        ))
+    selected.sort(key=lambda item: int(item["candidate_order"]))
+    return selected[:count]
+
+
 def collect_online_anchors(
     config: dict, controller, episodes: int,
     max_anchors: int | None = None, seed_offset: int = 0,
@@ -1620,7 +1907,7 @@ def collect_online_anchors(
         config, start_offset=int(scenario_start_offset), count=train_scenarios,
         agent_counts=agent_counts,
     ))
-    jobs = _sample_distinct_scenario_jobs(
+    jobs = _sample_balanced_scenario_jobs(
         candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
     )
     policy_il = config.get("policy_il", {}) or {}
@@ -1628,6 +1915,8 @@ def collect_online_anchors(
     sampling = str(sampling or policy_il.get("anchor_sampling", "random"))
     stop_when_full = sampling in {"early_stop", "prefix"}
     anchor_budget = int(max_anchors) if stop_when_full and max_anchors is not None else None
+    max_anchors_per_tick = max(1, int(policy_il.get("max_anchors_per_tick", 4)))
+    sampling_rng = np.random.default_rng(int(config.get("seed", 0)) + int(seed_offset))
     anchors: list[dict] = []
     job_iter = tqdm(jobs, desc="online rollout jobs", leave=False) if progress else jobs
     for job_index, (experiment, maps, scenario_index, scenario, num_agents) in enumerate(job_iter):
@@ -1679,10 +1968,10 @@ def collect_online_anchors(
             dones = [bool(a or b) for a, b in zip(terminated, truncated)]
             anchor_agents = _policy_decision_agents(controller, num_agents)
             if anchor_agents:
+                tick_candidates = []
                 for agent in anchor_agents:
-                    if anchor_budget is not None and len(anchors) >= anchor_budget:
-                        break
-                    anchors.append({
+                    frame = exec_histories[agent][-1]
+                    tick_candidates.append({
                         "positions": actual,
                         "targets": current_targets,
                         "streams": streams,
@@ -1690,7 +1979,20 @@ def collect_online_anchors(
                         "focal": agent,
                         "exec_frames": np.stack(exec_histories[agent], axis=0),
                         "exec_raw_distances": np.stack(exec_raw_histories[agent], axis=0),
+                        "num_agents": int(num_agents),
+                        "job_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}",
+                        "group_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}:{tick}",
+                        "tick": int(tick),
+                        "candidate_order": int((job_index * steps + tick) * num_agents + agent),
+                        **_anchor_sampling_metadata(controller, agent, frame),
                     })
+                tick_selected = _select_anchor_mixture(
+                    tick_candidates, max_anchors_per_tick, sampling_rng,
+                    prioritized=sampling == "stratified_priority",
+                )
+                if anchor_budget is not None:
+                    tick_selected = tick_selected[:max(anchor_budget - len(anchors), 0)]
+                anchors.extend(tick_selected)
                 if progress and hasattr(tick_iter, "set_postfix"):
                     tick_iter.set_postfix(anchors=len(anchors))
                 if anchor_budget is not None and len(anchors) >= anchor_budget:
@@ -1700,10 +2002,9 @@ def collect_online_anchors(
         if anchor_budget is not None and len(anchors) >= anchor_budget:
             break
     if max_anchors is not None and len(anchors) > int(max_anchors):
-        rng = np.random.default_rng(int(config.get("seed", 0)) + int(seed_offset))
-        indices = rng.choice(len(anchors), size=int(max_anchors), replace=False)
-        indices.sort()
-        anchors = [anchors[int(index)] for index in indices]
+        anchors = _balanced_anchor_selection(
+            anchors, int(max_anchors), int(config.get("seed", 0)) + int(seed_offset), sampling,
+        )
     return anchors
 
 
@@ -1733,6 +2034,10 @@ def _collect_online_anchor_job(args) -> list[dict]:
     progress = False
     policy_il = config.get("policy_il", {}) or {}
     stop_when_full = str(sampling) in {"early_stop", "prefix"}
+    max_anchors_per_tick = max(1, int(policy_il.get("max_anchors_per_tick", 4)))
+    sampling_rng = np.random.default_rng(
+        int(config.get("seed", 0)) + int(seed_offset) + int(job_index) * 10_007
+    )
     experiment, maps, scenario_index, scenario, num_agents = job
     _register_maps_once(registry, maps)
     starts = scenario["agents_xy"][:num_agents]
@@ -1786,10 +2091,10 @@ def _collect_online_anchor_job(args) -> list[dict]:
         dones = [bool(a or b) for a, b in zip(terminated, truncated)]
         anchor_agents = _policy_decision_agents(controller, num_agents)
         if anchor_agents:
+            tick_candidates = []
             for agent in anchor_agents:
-                if stop_when_full and max_anchors is not None and len(anchors) >= int(max_anchors):
-                    break
-                anchors.append({
+                frame = exec_histories[agent][-1]
+                tick_candidates.append({
                     "positions": actual,
                     "targets": current_targets,
                     "streams": streams,
@@ -1797,7 +2102,20 @@ def _collect_online_anchor_job(args) -> list[dict]:
                     "focal": agent,
                     "exec_frames": np.stack(exec_histories[agent], axis=0),
                     "exec_raw_distances": np.stack(exec_raw_histories[agent], axis=0),
+                    "num_agents": int(num_agents),
+                    "job_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}",
+                    "group_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}:{tick}",
+                    "tick": int(tick),
+                    "candidate_order": int((job_index * steps + tick) * num_agents + agent),
+                    **_anchor_sampling_metadata(controller, agent, frame),
                 })
+            tick_selected = _select_anchor_mixture(
+                tick_candidates, max_anchors_per_tick, sampling_rng,
+                prioritized=str(sampling) == "stratified_priority",
+            )
+            if stop_when_full and max_anchors is not None:
+                tick_selected = tick_selected[:max(int(max_anchors) - len(anchors), 0)]
+            anchors.extend(tick_selected)
             if progress and hasattr(tick_iter, "set_postfix"):
                 tick_iter.set_postfix(anchors=len(anchors))
             if stop_when_full and max_anchors is not None and len(anchors) >= int(max_anchors):
@@ -1828,7 +2146,7 @@ def collect_online_anchors_parallel(
     ))
     if not candidates:
         return []
-    jobs = _sample_distinct_scenario_jobs(
+    jobs = _sample_balanced_scenario_jobs(
         candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
     )
     workers = max(1, min(int(workers), len(jobs)))
@@ -1857,10 +2175,10 @@ def collect_online_anchors_parallel(
         for job_anchors in result_iter:
             anchors.extend(job_anchors)
     if len(anchors) > int(max_anchors):
-        rng = np.random.default_rng(int(config.get("seed", 0)) + int(seed_offset))
-        indices = rng.choice(len(anchors), size=int(max_anchors), replace=False)
-        indices.sort()
-        anchors = [anchors[int(index)] for index in indices]
+        anchors = _balanced_anchor_selection(
+            anchors, int(max_anchors),
+            int(config.get("seed", 0)) + int(seed_offset), sampling,
+        )
     return anchors
 
 
@@ -1951,7 +2269,7 @@ def train_online_dual_online(
         history.append(row)
         _save_system(
             *load_online_dual(str(checkpoint_path.resolve()), device),
-            models_dir / f"online_dual_two_cnn_{method}_iter{iteration:02d}.pt",
+            models_dir / f"online_dual_action_il_{method}_iter{iteration:02d}.pt",
         )
         print(json.dumps({
             "stage": "train_online_dual", "iteration": iteration,
@@ -1963,15 +2281,19 @@ def train_online_dual_online(
             "decoder_dynamic_blocked": row.get("decoder_dynamic_block_rate", 0.0),
             "decoder_latent_consistency_mse": row.get("decoder_latent_consistency_mse", 0.0),
             "decoder_tick_progress_reward": row.get("decoder_tick_progress_reward", 0.0),
-            "policy_loss": row.get("policy_high_loss", 0.0),
-            "policy_termination_loss": row.get("policy_termination_loss", 0.0),
+            "policy_behavior_action_loss": row.get(
+                "policy_behavior_action_loss", 0.0,
+            ),
+            "policy_termination_duration_loss": row.get(
+                "policy_termination_duration_loss", 0.0,
+            ),
             "throughput": row.get("probe_avg_throughput", None),
             "static_rejections": row.get("probe_token_static_rejections", None),
             "reservation_rejections": row.get("probe_token_reservation_rejections", None),
         }))
     result = {
-        "method": method, "architecture": "online_dual",
-        "frozen": "backbone,tokenizer encoder",
+        "method": method, "architecture": "online_dual_two_cnn",
+        "frozen": "decoder backbone,decoder branch,tokenizer twin during policy IL",
         "history": history,
     }
     (metrics_dir / f"online_dual_{method}.json").write_text(
@@ -2018,7 +2340,7 @@ def run_decoder_rl_stage(
     _save_system(system, twin, checkpoint_path)
     result = {
         "method": method,
-        "architecture": "online_dual",
+        "architecture": "online_dual_two_cnn",
         **metrics,
     }
     (metrics_dir / f"decoder_rl_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
@@ -2063,21 +2385,18 @@ def run_policy_il_stage(
     branch_workers = int(policy_il.get("branch_workers", 0))
     anchor_sampling = str(policy_il.get("anchor_sampling", "random"))
     high_learning_rate = float(policy_il.get("high_learning_rate", policy_il.get("learning_rate", 3e-4)))
-    action_loss_weight = float(policy_il.get("action_loss_weight", 1.0))
-    termination_weight = float(policy_il.get("termination_weight", 1.0))
-    freeze_termination = bool(policy_il.get("freeze_termination", False))
+    imitation_kwargs = {
+        "behavior_action_weight": float(policy_il.get("behavior_action_weight", 1.0)),
+        "termination_duration_weight": float(policy_il.get("termination_duration_weight", 0.1)),
+        "stop_threshold": float(policy_il.get("stop_threshold", 0.5)),
+    }
+    for name in ("behavior_action_weight", "termination_duration_weight"):
+        if imitation_kwargs[name] < 0:
+            raise ValueError(f"policy_il.{name} must be non-negative")
+    if not 0.0 < imitation_kwargs["stop_threshold"] < 1.0:
+        raise ValueError("policy_il.stop_threshold must be between 0 and 1")
     event_min_len = int(data_cfg.get("event_min_len", 3))
     radius = int(data_cfg.get("patch_radius", 5))
-    decode_latents = str(policy_il.get("decode_latents", "policy"))
-    base_decode_latents = (
-        decode_latents[:-6] if decode_latents.endswith("_token") else decode_latents
-    )
-    if base_decode_latents not in {"labels", "policy", "zero", "random", "mixed", "robust"}:
-        raise ValueError(
-            "policy_il.decode_latents must be one of "
-            "labels/policy/zero/random/mixed/robust, optionally suffixed with "
-            "'_token' to hold the segment-start latent constant over each segment"
-        )
 
     models_dir = run_dir / "models"
     metrics_dir = run_dir / "metrics"
@@ -2102,7 +2421,10 @@ def run_policy_il_stage(
         system = OnlineDualToken(twin, policy).to(device).eval()
         system_path.parent.mkdir(parents=True, exist_ok=True)
         _save_system(system, twin, system_path)
-    _freeze_policy_il(system, freeze_termination)
+    _freeze_policy_il(system, False)
+    twin.to(device).eval()
+    for parameter in twin.parameters():
+        parameter.requires_grad_(False)
     trainable = [p for p in system.parameters() if p.requires_grad]
     policy_backbone_parameters = [
         parameter for name, parameter in system.named_parameters()
@@ -2124,12 +2446,16 @@ def run_policy_il_stage(
     if policy_head_parameters:
         optimizer_groups.append({"params": policy_head_parameters, "lr": high_learning_rate})
     optimizer = torch.optim.AdamW(optimizer_groups)
-    last_metrics = {
-        "high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0,
-        "high_accuracy": 0.0, "val_high_loss": 0.0,
-        "val_action_loss": 0.0, "val_termination_loss": 0.0,
-        "val_high_accuracy": 0.0, "epochs": 0.0,
-    }
+    metric_names = (
+        "loss", "behavior_action_loss", "termination_duration_loss",
+        "action_accuracy", "first_action_accuracy", "exact_segment_accuracy",
+        "endpoint_accuracy", "predicted_termination_rate", "expert_termination_rate",
+        "predicted_mean_duration", "expert_mean_duration",
+        "early_termination_rate", "late_termination_rate",
+    )
+    last_metrics = {name: 0.0 for name in metric_names}
+    last_metrics.update({f"val_{name}": 0.0 for name in metric_names})
+    last_metrics["epochs"] = 0.0
     anchors: list[dict] = []
     branches: list[dict] = []
 
@@ -2168,9 +2494,27 @@ def run_policy_il_stage(
     if not validation_branches:
         raise RuntimeError("no fixed validation branches generated for policy IL")
 
-    best_loss, stale = math.inf, 0
-    best_trainable_state = None
-    best_metrics = None
+    epoch_zero_validation = _evaluate_policy_il_branches(
+        system, validation_branches, batch_size, device, imitation_kwargs,
+    )
+    last_metrics.update({
+        f"val_{name}": value for name, value in epoch_zero_validation.items()
+    })
+    best_loss, stale = epoch_zero_validation["loss"], 0
+    best_trainable_state = {
+        name: parameter.detach().clone()
+        for name, parameter in system.named_parameters()
+        if parameter.requires_grad
+    }
+    best_metrics = dict(last_metrics)
+    print(json.dumps({
+        "stage": "policy_il", "epoch": 0,
+        "val_loss": epoch_zero_validation["loss"],
+        "val_behavior_action_loss": epoch_zero_validation["behavior_action_loss"],
+        "val_termination_duration_loss": epoch_zero_validation["termination_duration_loss"],
+        "val_action_accuracy": epoch_zero_validation["action_accuracy"],
+        "val_predicted_mean_duration": epoch_zero_validation["predicted_mean_duration"],
+    }))
     max_epochs = policy_max_epochs
     for epoch in range(1, max_epochs + 1):
         # Sample from the policy produced by the previous epoch. Parallel
@@ -2204,18 +2548,19 @@ def run_policy_il_stage(
             raise RuntimeError(f"no expert branches generated for policy IL epoch {epoch}")
 
         system.train()
-        totals = {"high_loss": 0.0, "action_loss": 0.0, "termination_loss": 0.0, "high_accuracy": 0.0}
+        system.decoder_backbone.eval()
+        system.latent_decoder.eval()
+        twin.eval()
+        totals = {name: 0.0 for name in metric_names}
         steps = 0
         indices = torch.randperm(len(branches))
         for lo in range(0, len(branches), batch_size):
             mini = _stack_branches([branches[index] for index in indices[lo : lo + batch_size]], device)
             optimizer.zero_grad(set_to_none=True)
-            out = system.unroll(
-                mini["frames"], mini["latents"], mini["actions"],
+            out = system.action_imitation_unroll(
+                mini["frames"], mini["actions"],
                 mini["termination"], mini["covered"], mini["segment_starts"],
-                action_loss_weight=action_loss_weight,
-                termination_weight=termination_weight,
-                decode_latents=decode_latents,
+                mini["segment_lengths"], **imitation_kwargs,
             )
             out["loss"].backward()
             torch.nn.utils.clip_grad_norm_(trainable, 5.0)
@@ -2225,25 +2570,24 @@ def run_policy_il_stage(
             steps += 1
         last_metrics = {name: value / max(steps, 1) for name, value in totals.items()}
         validation_metrics = _evaluate_policy_il_branches(
-            system, validation_branches, batch_size, device,
-            action_loss_weight=action_loss_weight,
-            termination_weight=termination_weight,
-            decode_latents=decode_latents,
+            system, validation_branches, batch_size, device, imitation_kwargs,
         )
         last_metrics.update({f"val_{name}": value for name, value in validation_metrics.items()})
         last_metrics["epochs"] = float(epoch)
         print(json.dumps({
             "stage": "policy_il", "epoch": epoch,
-            "high_loss": last_metrics["high_loss"],
-            "termination_loss": last_metrics["termination_loss"],
-            "high_accuracy": last_metrics["high_accuracy"],
-            "val_high_loss": last_metrics["val_high_loss"],
-            "val_action_loss": last_metrics["val_action_loss"],
-            "val_termination_loss": last_metrics["val_termination_loss"],
-            "val_high_accuracy": last_metrics["val_high_accuracy"],
+            "behavior_action_loss": last_metrics["behavior_action_loss"],
+            "termination_duration_loss": last_metrics["termination_duration_loss"],
+            "action_accuracy": last_metrics["action_accuracy"],
+            "predicted_mean_duration": last_metrics["predicted_mean_duration"],
+            "val_loss": last_metrics["val_loss"],
+            "val_behavior_action_loss": last_metrics["val_behavior_action_loss"],
+            "val_termination_duration_loss": last_metrics["val_termination_duration_loss"],
+            "val_action_accuracy": last_metrics["val_action_accuracy"],
+            "val_predicted_mean_duration": last_metrics["val_predicted_mean_duration"],
         }))
-        if last_metrics["val_high_loss"] < best_loss - policy_min_delta:
-            best_loss, stale = last_metrics["val_high_loss"], 0
+        if last_metrics["val_loss"] < best_loss - policy_min_delta:
+            best_loss, stale = last_metrics["val_loss"], 0
             with torch.no_grad():
                 best_trainable_state = {
                     name: parameter.detach().clone()
@@ -2264,14 +2608,36 @@ def run_policy_il_stage(
                     parameter.copy_(best_trainable_state[name].to(parameter.device))
         last_metrics = best_metrics
     _save_system(system, twin, checkpoint_path)
+    anchor_group_counts: dict[str, int] = {}
+    for anchor in anchors:
+        key = str(anchor.get("group_key", "unknown"))
+        anchor_group_counts[key] = anchor_group_counts.get(key, 0) + 1
     result = {
         "method": method,
-        "architecture": "online_dual",
+        "architecture": "online_dual_two_cnn",
         "n_anchors": len(anchors),
         "n_segments": sum(branch["n_segments"] for branch in branches),
+        "n_anchor_groups": len(anchor_group_counts),
+        "mean_anchors_per_group": (
+            len(anchors) / max(len(anchor_group_counts), 1)
+        ),
+        "anchor_density_counts": {
+            str(density): sum(int(anchor.get("num_agents", -1)) == density for anchor in anchors)
+            for density in sorted({int(anchor.get("num_agents", -1)) for anchor in anchors})
+        },
+        "mean_anchor_priority": float(np.mean([
+            float(anchor.get("priority_score", 0.0)) for anchor in anchors
+        ])) if anchors else 0.0,
+        "rhcr_calls": len(anchor_group_counts),
         "n_validation_anchors": len(validation_anchors),
         "n_validation_segments": sum(
             branch["n_segments"] for branch in validation_branches
+        ),
+        "completed_epochs": int(epoch),
+        "best_epoch": int(last_metrics["epochs"]),
+        "validation_loss_improvement_vs_epoch0": (
+            float(epoch_zero_validation["loss"])
+            - float(last_metrics["val_loss"])
         ),
         **last_metrics,
     }

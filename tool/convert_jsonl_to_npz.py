@@ -32,11 +32,17 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import tempfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 
+from token_lmapf.geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
+
 FORMAT_VERSION = 2
+PERSISTENT_POLICY_FORMAT_VERSION = 1
+PERSISTENT_POLICY_CHUNK_SIZE = 256
 
 # Canonical vocabularies.  The semantic order MUST match
 # ``token_lmapf/data.py: SEMANTIC_NAMES`` because tokenizer training uses
@@ -189,6 +195,273 @@ def convert_data_dir(data_dir: Path, max_len: int, force: bool = False) -> list[
     for jsonl_path in sorted(data_dir.glob("segments_*.jsonl")):
         converted.append(convert_jsonl_to_npz(jsonl_path, max_len, force=force))
     return converted
+
+
+def _persistent_episode_arrays(payload: dict) -> tuple[int, dict[str, np.ndarray]]:
+    """Vectorized one-episode persistent frames; safe to execute in workers."""
+    episode = payload["episode"]
+    labels = payload["labels"]
+    max_len = int(payload["max_len"])
+    max_steps = int(payload["max_steps"])
+    patch_side = int(payload["patch_side"])
+    radius = patch_side // 2
+    grid = np.asarray(episode["static_map"], dtype=np.uint8)
+    agent_count = len(episode["agents"])
+    positions = np.stack([
+        np.asarray(agent["positions"], dtype=np.int16)[: max_steps + 1]
+        for agent in episode["agents"]
+    ])
+    targets = np.stack([
+        np.asarray(agent["targets"], dtype=np.int16)[: max_steps + 1]
+        for agent in episode["agents"]
+    ])
+    steps = len(episode["agents"][0]["actions"])
+    frames = np.zeros((agent_count, max_steps, 3, patch_side, patch_side), dtype=np.float32)
+    valid_ticks = np.zeros((agent_count, max_steps), dtype=np.bool_)
+    actions = np.full((agent_count, max_steps, max_len), -1, dtype=np.int8)
+    lengths = np.zeros((agent_count, max_steps), dtype=np.uint8)
+    starts = np.zeros((agent_count, max_steps), dtype=np.bool_)
+    fields: dict[tuple[int, int], np.ndarray] = {}
+
+    for tick in range(steps):
+        positions_t = positions[:, tick]
+        targets_t = targets[:, tick]
+        relative = positions_t[None, :, :] - positions_t[:, None, :]
+        valid = (
+            (np.abs(relative[:, :, 0]) <= radius)
+            & (np.abs(relative[:, :, 1]) <= radius)
+            & ~np.eye(agent_count, dtype=np.bool_)
+        )
+        dynamic = np.zeros((agent_count, patch_side, patch_side), dtype=np.float32)
+        focal_rows, other_rows = np.nonzero(valid)
+        if len(focal_rows):
+            dynamic[
+                focal_rows,
+                relative[focal_rows, other_rows, 0] + radius,
+                relative[focal_rows, other_rows, 1] + radius,
+            ] = 1.0
+        for focal in range(agent_count):
+            position = tuple(int(v) for v in positions_t[focal])
+            target = tuple(int(v) for v in targets_t[focal])
+            if target not in fields:
+                fields[target] = distance_field(grid, target)
+            patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
+            frames[focal, tick] = np.stack((
+                patch,
+                dynamic[focal],
+                distance_patch_from_field(fields[target], position, radius),
+            )).astype(np.float32)
+    valid_ticks[:, :steps] = True
+    for focal, focal_labels in labels.items():
+        for start, length, expert_actions in focal_labels:
+            if start + length > steps:
+                raise ValueError(
+                    f"segment exceeds episode horizon: {episode['episode_id']} agent={focal}"
+                )
+            starts[focal, start] = True
+            lengths[focal, start] = length
+            actions[focal, start, :length] = expert_actions[:length]
+    return int(payload["row_start"]), {
+        "frames": frames,
+        "valid_ticks": valid_ticks,
+        "segment_actions": actions,
+        "segment_lengths": lengths,
+        "segment_starts": starts,
+    }
+
+
+def convert_persistent_policy_split(
+    data_dir: Path,
+    split: str,
+    max_len: int,
+    force: bool = False,
+    workers: int = 4,
+    progress: bool = True,
+    chunk_size: int = PERSISTENT_POLICY_CHUNK_SIZE,
+) -> Path:
+    """Build one chunked, uncompressed NPZ for persistent policy training."""
+    data_dir = Path(data_dir)
+    episodes_path = data_dir / f"episodes_{split}.jsonl"
+    segments_path = data_dir / f"segments_event_{split}.jsonl.npz"
+    output_path = data_dir / f"persistent_policy_{split}.npz"
+    if not episodes_path.exists() or not segments_path.exists():
+        raise FileNotFoundError(f"persistent policy sources missing for split={split}")
+    source_mtime = max(episodes_path.stat().st_mtime_ns, segments_path.stat().st_mtime_ns)
+    if output_path.exists() and not force:
+        try:
+            with np.load(output_path, allow_pickle=False) as cached:
+                if (
+                    int(cached["format_version"]) == PERSISTENT_POLICY_FORMAT_VERSION
+                    and int(cached["max_len"]) == int(max_len)
+                    and int(cached["source_mtime_ns"]) >= source_mtime
+                    and int(cached["chunk_count"]) > 0
+                ):
+                    return output_path
+        except (KeyError, OSError, ValueError):
+            pass
+
+    with np.load(segments_path, allow_pickle=False) as segment_cache:
+        by_agent: dict[tuple[str, int], list[tuple[int, int, np.ndarray]]] = {}
+        for episode, agent, start, length, actions in zip(
+            segment_cache["episode_id"].astype(str),
+            segment_cache["agent_id"].astype(np.int32),
+            segment_cache["t_start"].astype(np.int32),
+            segment_cache["length"].astype(np.int32),
+            segment_cache["actions"].astype(np.int8),
+        ):
+            actual_length = min(int(length), int(max_len))
+            by_agent.setdefault((str(episode), int(agent)), []).append((
+                int(start), actual_length, np.asarray(actions[:actual_length], dtype=np.int8),
+            ))
+        patch_side = int(segment_cache["patch"].shape[-1])
+
+    episodes: list[dict] = []
+    agent_counts: list[int] = []
+    max_steps = 0
+    with episodes_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            episode = json.loads(line)
+            episodes.append(episode)
+            agent_counts.append(len(episode["agents"]))
+            max_steps = max(max_steps, len(episode["agents"][0]["actions"]))
+    if not episodes or max_steps <= 0:
+        raise ValueError(f"no persistent policy sequences found in {episodes_path}")
+    total_agents = sum(agent_counts)
+    offsets = np.cumsum([0, *agent_counts], dtype=np.int64)
+    chunk_boundaries = [0]
+    current = 0
+    for agent_count in agent_counts:
+        if current > chunk_boundaries[-1] and current - chunk_boundaries[-1] + agent_count > int(chunk_size):
+            chunk_boundaries.append(current)
+        current += agent_count
+    if chunk_boundaries[-1] != total_agents:
+        chunk_boundaries.append(total_agents)
+    chunk_offsets = np.asarray(chunk_boundaries, dtype=np.int64)
+    episode_ids = np.empty(total_agents, dtype="<U128")
+    agent_ids = np.empty(total_agents, dtype=np.int32)
+
+    with tempfile.TemporaryDirectory(prefix=f"persistent_{split}_", dir=data_dir) as temp_name:
+        temp_dir = Path(temp_name)
+        chunk_paths: list[dict[str, Path]] = []
+        for chunk_index in range(len(chunk_offsets) - 1):
+            rows = int(chunk_offsets[chunk_index + 1] - chunk_offsets[chunk_index])
+            base = {
+                "frames": np.lib.format.open_memmap(
+                    temp_dir / f"frames_{chunk_index}.npy", mode="w+",
+                    dtype=np.float32, shape=(rows, max_steps, 3, patch_side, patch_side),
+                ),
+                "valid_ticks": np.lib.format.open_memmap(
+                    temp_dir / f"valid_ticks_{chunk_index}.npy", mode="w+",
+                    dtype=np.bool_, shape=(rows, max_steps),
+                ),
+                "segment_actions": np.lib.format.open_memmap(
+                    temp_dir / f"segment_actions_{chunk_index}.npy", mode="w+",
+                    dtype=np.int8, shape=(rows, max_steps, int(max_len)),
+                ),
+                "segment_lengths": np.lib.format.open_memmap(
+                    temp_dir / f"segment_lengths_{chunk_index}.npy", mode="w+",
+                    dtype=np.uint8, shape=(rows, max_steps),
+                ),
+                "segment_starts": np.lib.format.open_memmap(
+                    temp_dir / f"segment_starts_{chunk_index}.npy", mode="w+",
+                    dtype=np.bool_, shape=(rows, max_steps),
+                ),
+            }
+            base["segment_actions"][:] = -1
+            chunk_paths.append({name: Path(array.filename) for name, array in base.items()})
+            for array in base.values():
+                array.flush()
+                array._mmap.close()
+                del array
+
+        payloads = []
+        for episode_index, episode in enumerate(episodes):
+            episode_id = str(episode["episode_id"])
+            row_start = int(offsets[episode_index])
+            labels = {
+                focal: by_agent.get((episode_id, focal), [])
+                for focal in range(len(episode["agents"]))
+            }
+            payloads.append({
+                "episode": episode,
+                "labels": labels,
+                "max_len": int(max_len),
+                "max_steps": max_steps,
+                "patch_side": patch_side,
+                "row_start": row_start,
+            })
+        workers = max(1, min(int(workers), len(payloads)))
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_persistent_episode_arrays, payload) for payload in payloads]
+            iterator = as_completed(futures)
+            if progress:
+                from tqdm.auto import tqdm
+                iterator = tqdm(iterator, total=len(futures), desc=f"Persistent policy {split}", unit="episode")
+            for future in iterator:
+                row_start, arrays = future.result()
+                rows = arrays["frames"].shape[0]
+                chunk_index = int(np.searchsorted(chunk_offsets, row_start, side="right") - 1)
+                chunk_start = int(chunk_offsets[chunk_index])
+                local_start = row_start - chunk_start
+                if local_start + rows > int(chunk_offsets[chunk_index + 1] - chunk_start):
+                    raise RuntimeError("episode crosses persistent policy chunk boundary")
+                for name, value in arrays.items():
+                    target = np.load(chunk_paths[chunk_index][name], mmap_mode="r+")
+                    target[local_start : local_start + rows] = value
+                    target.flush()
+                    target._mmap.close()
+                    del target
+                episode = episodes[int(np.searchsorted(offsets, row_start, side="right") - 1)]
+                episode_ids[row_start : row_start + rows] = str(episode["episode_id"])
+                agent_ids[row_start : row_start + rows] = np.arange(rows, dtype=np.int32)
+
+        archive = {
+            "chunk_offsets": chunk_offsets,
+            "episode_id": episode_ids,
+            "agent_id": agent_ids,
+            "max_len": np.asarray(max_len, dtype=np.int32),
+            "source_mtime_ns": np.asarray(source_mtime, dtype=np.int64),
+            "format_version": np.asarray(PERSISTENT_POLICY_FORMAT_VERSION, dtype=np.int32),
+            "chunk_count": np.asarray(len(chunk_paths), dtype=np.int32),
+        }
+        mapped_arrays = []
+        for chunk_index, paths in enumerate(chunk_paths):
+            for name, path in paths.items():
+                mapped = np.load(path, mmap_mode="r")
+                archive[f"{name}_{chunk_index:04d}"] = mapped
+                mapped_arrays.append(mapped)
+        temporary = output_path.with_name(output_path.name + ".tmp.npz")
+        try:
+            np.savez(temporary, **archive)
+            temporary.replace(output_path)
+        finally:
+            archive.clear()
+            for mapped in mapped_arrays:
+                mmap = getattr(mapped, "_mmap", None)
+                if mmap is not None:
+                    mmap.close()
+            if temporary.exists():
+                temporary.unlink()
+    print(f"converted persistent policy {split}: {total_agents} agent episodes -> {output_path.name}")
+    return output_path
+
+
+def convert_persistent_policy_data_dir(
+    data_dir: Path,
+    max_len: int,
+    force: bool = False,
+    workers: int = 4,
+    progress: bool = True,
+) -> list[Path]:
+    return [
+        convert_persistent_policy_split(
+            data_dir, split, max_len, force=force, workers=workers, progress=progress,
+        )
+        for split in ("train", "val", "test")
+    ]
+
 
 
 def _check(jsonl_path: Path, npz_path: Path, samples: int = 5) -> bool:

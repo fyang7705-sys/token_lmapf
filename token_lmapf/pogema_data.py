@@ -12,7 +12,7 @@ from typing import Iterable
 import numpy as np
 import yaml
 
-from tool.convert_jsonl_to_npz import convert_data_dir
+from tool.convert_jsonl_to_npz import convert_data_dir, convert_persistent_policy_data_dir
 
 from .constants import action_from_positions
 from .data import DataConfig, iter_jsonl, read_jsonl, segment_episode, segment_event_prefixes, write_jsonl
@@ -492,6 +492,12 @@ def generate_pogema_dataset(
                     progress.close()
             metadata_counts[f"{method}_{split}"] = segment_count[0]
     convert_data_dir(output, int(base_cfg.max_segment_len))
+    convert_persistent_policy_data_dir(
+        output,
+        int(base_cfg.max_segment_len),
+        workers=min(max(workers, 1), 4),
+        progress=show_progress,
+    )
     metadata_config = asdict(base_cfg)
     metadata_config.pop("num_agents", None)
     metadata = {

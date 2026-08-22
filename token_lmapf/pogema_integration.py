@@ -218,6 +218,7 @@ class TokenLMAPFInference:
         self.goal_visible_overrides = 0
         self.pibt_runtime = 0.0
         self.last_policy_agents: list[int] = []
+        self.last_policy_metadata: dict[int, dict[str, object]] = {}
         self.recurrent_hidden: torch.Tensor | None = None
         self.oracle_recurrent_hidden: torch.Tensor | None = None
         self.oracle_calls = 0
@@ -675,7 +676,21 @@ class TokenLMAPFInference:
             self.shuffle_action_changes.append(
                 float((decoded.argmax(-1) != orig_logits.argmax(-1)).float().mean())
             )
-        first_actions = self._decoder_action_logits(decoded, observations, agents).argmax(-1)
+        action_logits = self._decoder_action_logits(decoded, observations, agents)
+        first_actions = action_logits.argmax(-1)
+        action_entropy = torch.distributions.Categorical(logits=action_logits).entropy()
+        if termination is None:
+            termination_probability = torch.sigmoid(
+                frame["stop"].index_select(0, rows)
+            )
+        else:
+            termination_probability = torch.sigmoid(termination)
+        for row, agent in enumerate(agents):
+            self.last_policy_metadata[int(agent)] = {
+                "latent": latents[row].detach().cpu().numpy().astype(np.float32),
+                "termination_probability": float(termination_probability[row]),
+                "action_entropy": float(action_entropy[row]),
+            }
         return {
             agent: [
                 CandidateToken(
@@ -1120,6 +1135,7 @@ class TokenLMAPFInference:
         soft_collision = bool(getattr(self.cfg, "soft_collision", False))
         self.reservations = ReservationTable()
         self.last_policy_agents = []
+        self.last_policy_metadata = {}
         # Per-tick dynamic occupancy for the congestion-aware fill ranking.
         self._occupancy = {}
         for state in self.states:
