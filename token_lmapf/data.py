@@ -27,6 +27,7 @@ class DataConfig:
     train_episodes: int = 32
     val_episodes: int = 8
     test_episodes: int = 8
+    shuffle_splits: bool = True
     num_agents: int = 6
     episode_steps: int = 64
     max_segment_len: int = 8

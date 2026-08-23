@@ -23,7 +23,7 @@ from .constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT, action_from_positions
 from .coordination import ActiveToken, PlanningTransaction
 from .data import _boundary
 from .dynamic_models import (
-    OnlineDualToken, gaussian_kl_expert_to_policy, load_dynamic_policy,
+    OnlineDualToken, load_dynamic_policy,
     load_dynamic_tokenizer, load_online_dual,
 )
 from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
@@ -34,10 +34,11 @@ from .training import seed_everything
 # belongs to the coordinator; the decoder visual encoder remains part of the
 # frozen low-level execution interface.
 LOW_LEVEL = (
-    "gru_l.", "latent_decoder.",
+    "decoder_backbone.", "gru_l.", "latent_decoder.",
 )
 HIGH_LEVEL = (
-    "policy_backbone.", "gru_h.", "latent_mean_head.", "latent_logstd_head.",
+    "policy_backbone.", "gru_h.", "policy_planner.",
+    "latent_head.",
     "policy_termination_head.",
 )
 
@@ -52,7 +53,7 @@ def _load_two_cnn_or_none(path: Path, device: torch.device):
     try:
         return load_online_dual(str(path.resolve()), device)
     except ValueError as exc:
-        if "online_dual_two_cnn_gaussian checkpoint" in str(exc):
+        if "deterministic_spatial_online_dual checkpoint" in str(exc):
             return None
         raise
 
@@ -72,9 +73,6 @@ def _save_system(system, twin, path: Path) -> None:
 def _freeze_policy_il(system: torch.nn.Module, freeze_termination: bool = False) -> None:
     """Train the high-level visual encoder, latent, and termination branch."""
     for name, param in system.named_parameters():
-        if name.startswith("decoder_backbone."):
-            param.requires_grad_(False)
-            continue
         param.requires_grad_(
             name.startswith(HIGH_LEVEL)
             and not (freeze_termination and name.startswith("policy_termination_head"))
@@ -249,16 +247,18 @@ def _decoder_rl_new_token_mask(
     return ~initialized | expired
 
 
-def _decoder_rl_latent_reencoding_kl(
+def _decoder_rl_latent_reencoding_mse(
     twin,
     contexts: torch.Tensor,
+    spatial: torch.Tensor,
     action_chunks: list[list[int]],
-    policy_means: torch.Tensor,
-    policy_logstds: torch.Tensor,
+    issued_latents: torch.Tensor,
 ) -> torch.Tensor:
-    """Return KL(q(realized actions) || p(policy at token issuance))."""
+    """Return per-dimension MSE between realized and issued latents."""
     if not action_chunks or len(action_chunks) != int(contexts.shape[0]):
         raise ValueError("latent re-encoding requires one non-empty action chunk per context")
+    if spatial.shape[0] != contexts.shape[0]:
+        raise ValueError("latent re-encoding requires one spatial feature per context")
     lengths = torch.tensor(
         [len(chunk) for chunk in action_chunks], device=contexts.device, dtype=torch.long,
     )
@@ -278,10 +278,10 @@ def _decoder_rl_latent_reencoding_kl(
             chunk, device=contexts.device, dtype=torch.long,
         )
     with torch.no_grad():
-        posterior_mean, posterior_logvar = twin.cvae_encoder(contexts, actions, lengths)
-    return gaussian_kl_expert_to_policy(
-        posterior_mean, posterior_logvar, policy_means, policy_logstds,
-    ).sum(-1)
+        realized_latent = twin.intent_encoder(
+            contexts, spatial, actions, lengths,
+        )
+    return (realized_latent - issued_latents).square().mean(-1)
 
 
 def _decoder_rl_segment_reward(
@@ -289,7 +289,7 @@ def _decoder_rl_segment_reward(
     progress_delta: torch.Tensor,
     invalid_static: torch.Tensor,
     dynamic_blocked: torch.Tensor,
-    latent_kl: torch.Tensor,
+    latent_consistency: torch.Tensor,
     *,
     goal_weight: float,
     progress_weight: float,
@@ -303,7 +303,7 @@ def _decoder_rl_segment_reward(
         + float(progress_weight) * progress_delta
         - float(invalid_penalty) * invalid_static
         - float(dynamic_block_penalty) * dynamic_blocked
-        - float(latent_consistency_weight) * latent_kl
+        - float(latent_consistency_weight) * latent_consistency
     )
 
 
@@ -651,7 +651,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         # inter-op pool was already initialized.
         pass
     seed_everything(seed)
-    latent_generator = torch.Generator(device=device).manual_seed(seed + 17_171)
     system, twin = load_online_dual(str(payload["checkpoint"]), device)
     system.eval(); twin.eval()
 
@@ -709,10 +708,9 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     )
     h = l = twin_hidden = None
     active_latents = torch.zeros(
-        num_agents, system.tokenizer_config.cvae_latent_dim, device=device,
+        num_agents, system.tokenizer_config.latent_dim, device=device,
     )
-    active_policy_means = torch.zeros_like(active_latents)
-    active_policy_logstds = torch.zeros_like(active_latents)
+    active_policy_latents = torch.zeros_like(active_latents)
     initialized = torch.zeros(num_agents, device=device, dtype=torch.bool)
     active_ages = torch.zeros(num_agents, device=device, dtype=torch.long)
     safety_reissue = torch.zeros(num_agents, device=device, dtype=torch.bool)
@@ -721,9 +719,12 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     duration_count = 0
     segment_count = 0
     segment_reward_total = 0.0
-    latent_kl_total = 0.0
+    latent_consistency_total = 0.0
     segment_contexts = torch.zeros(
         num_agents, system.tokenizer_config.hidden_dim, device=device,
+    )
+    segment_spatial = torch.zeros(
+        num_agents, system.tokenizer_config.hidden_dim, 3, 3, device=device,
     )
     segment_actions: list[list[int]] = [[] for _ in range(num_agents)]
     segment_goals: list[tuple[int, int] | None] = [None] * num_agents
@@ -734,7 +735,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     segment_blocked = [0.0] * num_agents
     task_start_ticks = [0] * num_agents
     trajectory = {
-        "frames": [], "latents": [], "policy_means": [], "policy_logstds": [],
+        "frames": [], "latents": [],
         "actions": [], "rewards": [], "dones": [],
         "old_log_probs": [], "old_values": [], "low_inputs": [],
         "centralized_contexts": [],
@@ -749,19 +750,19 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
 
     def close_segments(rows: list[int], end_positions: list[tuple[int, int]]) -> None:
         nonlocal duration_sum, duration_count, segment_count
-        nonlocal segment_reward_total, latent_kl_total, reward_total
+        nonlocal segment_reward_total, latent_consistency_total, reward_total
         nonlocal progress_total, invalid_total, blocked_total, goals_total
         if not rows:
             return
         if not trajectory["rewards"]:
             raise RuntimeError("cannot close a decoder token before its first action")
         chunks = [segment_actions[agent] for agent in rows]
-        latent_kl = _decoder_rl_latent_reencoding_kl(
+        latent_consistency = _decoder_rl_latent_reencoding_mse(
             twin,
             segment_contexts.index_select(0, torch.tensor(rows, device=device)),
+            segment_spatial.index_select(0, torch.tensor(rows, device=device)),
             chunks,
-            active_policy_means.index_select(0, torch.tensor(rows, device=device)),
-            active_policy_logstds.index_select(0, torch.tensor(rows, device=device)),
+            active_policy_latents.index_select(0, torch.tensor(rows, device=device)),
         )
         completed_progress = []
         for agent in rows:
@@ -778,7 +779,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         invalid_t = torch.tensor([segment_invalid[a] for a in rows], device=device)
         blocked_t = torch.tensor([segment_blocked[a] for a in rows], device=device)
         terminal_reward = _decoder_rl_segment_reward(
-            goals_t, progress_t, invalid_t, blocked_t, latent_kl,
+            goals_t, progress_t, invalid_t, blocked_t, latent_consistency,
             goal_weight=goal_weight, progress_weight=progress_weight,
             invalid_penalty=invalid_penalty,
             dynamic_block_penalty=dynamic_block_penalty,
@@ -799,7 +800,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         count = len(rows)
         segment_count += count
         segment_reward_total += float(terminal_reward.sum())
-        latent_kl_total += float(latent_kl.sum())
+        latent_consistency_total += float(latent_consistency.sum())
         reward_total += float(terminal_reward.sum())
         progress_total += float(progress_t.sum())
         invalid_total += float(invalid_t.sum())
@@ -814,7 +815,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         )
         frames = torch.from_numpy(frames_np).to(device)
         with torch.no_grad():
-            twin_hidden, _ = twin.shared_context(
+            twin_hidden, twin_spatial = twin.shared_context(
                 frames[:, :1], frames[:, 1:2], frames[:, 2:3], twin_hidden,
             )
             policy_spatial = system.policy_backbone(frames)
@@ -824,8 +825,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
             h = system.gru_h(
                 policy_pooled, torch.zeros_like(policy_pooled) if h is None else h,
             )
-            policy_means = system.latent_mean_head(h)
-            policy_logstds = system.latent_logstd_head(h).clamp(-4.0, 2.0)
             termination = system.policy_termination_head(h).squeeze(-1)
             low_input = torch.zeros_like(decoder_pooled) if l is None else l
             l = system.gru_l(decoder_pooled, low_input)
@@ -839,20 +838,18 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                 close_segments(
                     [agent for agent in row_list if bool(initialized[agent])], positions,
                 )
-                issued_means = policy_means.index_select(0, new_rows).detach()
-                issued_logstds = policy_logstds.index_select(0, new_rows).detach()
-                epsilon = torch.randn(
-                    issued_means.shape, device=device, dtype=issued_means.dtype,
-                    generator=latent_generator,
-                )
-                issued_latents = issued_means + issued_logstds.exp() * epsilon
+                issued_latents = system.issue_latent(
+                    h, policy_spatial, new_rows,
+                ).detach()
                 active_latents.index_copy_(
                     0, new_rows, issued_latents,
                 )
-                active_policy_means.index_copy_(0, new_rows, issued_means)
-                active_policy_logstds.index_copy_(0, new_rows, issued_logstds)
+                active_policy_latents.index_copy_(0, new_rows, issued_latents)
                 segment_contexts.index_copy_(
                     0, new_rows, twin_hidden.index_select(0, new_rows).detach(),
+                )
+                segment_spatial.index_copy_(
+                    0, new_rows, twin_spatial.index_select(0, new_rows).detach(),
                 )
                 initialized.index_fill_(0, new_rows, True)
                 active_ages.index_fill_(0, new_rows, 0)
@@ -921,8 +918,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
 
         trajectory["frames"].append(frames.cpu().to(torch.float16))
         trajectory["latents"].append(active_latents.cpu())
-        trajectory["policy_means"].append(active_policy_means.cpu())
-        trajectory["policy_logstds"].append(active_policy_logstds.cpu())
         trajectory["actions"].append(actions_t.cpu())
         trajectory["rewards"].append(reward.cpu())
         trajectory["old_log_probs"].append(old_log_probs.cpu())
@@ -955,7 +950,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         "blocked": blocked_total,
         "goals": goals_total,
         "segments": segment_count,
-        "latent_kl_sum": latent_kl_total,
+        "latent_consistency_sum": latent_consistency_total,
         "steps": len(trajectory["actions"]),
     }
 
@@ -975,7 +970,7 @@ def _environment_decoder_rl_update(
             "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
             "decoder_dynamic_block_rate": 0.0,
             "decoder_tick_progress_reward": 0.0,
-            "decoder_latent_consistency_kl": 0.0, "decoder_segments": 0,
+            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
     actor_parameters, critic_parameters = _decoder_rl_parameter_groups(
         system, str(decoder_cfg.get("trainable", "actor_critic")),
@@ -988,7 +983,7 @@ def _environment_decoder_rl_update(
             "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
             "decoder_dynamic_block_rate": 0.0,
             "decoder_tick_progress_reward": 0.0,
-            "decoder_latent_consistency_kl": 0.0, "decoder_segments": 0,
+            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
 
     from .evaluation import _native_jobs
@@ -1009,7 +1004,7 @@ def _environment_decoder_rl_update(
             "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
             "decoder_dynamic_block_rate": 0.0,
             "decoder_tick_progress_reward": 0.0,
-            "decoder_latent_consistency_kl": 0.0, "decoder_segments": 0,
+            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
 
     actor_learning_rate = float(decoder_cfg.get("learning_rate", 1e-5))
@@ -1093,7 +1088,7 @@ def _environment_decoder_rl_update(
         "loss": 0.0, "reward": 0.0, "segment_reward": 0.0,
         "tick_progress_reward": 0.0, "progress": 0.0, "invalid": 0.0,
         "blocked": 0.0, "goals": 0.0, "steps": 0.0,
-        "segments": 0, "latent_kl_sum": 0.0,
+        "segments": 0, "latent_consistency_sum": 0.0,
         "approx_kl": 0.0, "clip_fraction": 0.0, "ppo_updates": 0,
         "actor_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
         "policy_tokens": 0, "policy_duration_sum": 0.0, "policy_duration_count": 0,
@@ -1134,7 +1129,7 @@ def _environment_decoder_rl_update(
                 "loss": 0.0, "reward": 0.0, "segment_reward": 0.0,
                 "tick_progress_reward": 0.0, "progress": 0.0, "invalid": 0.0,
                 "blocked": 0.0, "goals": 0.0, "steps": 0.0,
-                "segments": 0, "latent_kl_sum": 0.0,
+                "segments": 0, "latent_consistency_sum": 0.0,
                 "approx_kl": 0.0, "clip_fraction": 0.0, "ppo_updates": 0,
                 "actor_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
                 "policy_tokens": 0, "policy_duration_sum": 0.0, "policy_duration_count": 0,
@@ -1159,7 +1154,7 @@ def _environment_decoder_rl_update(
                 totals["goals"] += float(result["goals"])
                 totals["steps"] += float(result["steps"])
                 totals["segments"] += int(result["segments"])
-                totals["latent_kl_sum"] += float(result["latent_kl_sum"])
+                totals["latent_consistency_sum"] += float(result["latent_consistency_sum"])
                 totals["policy_tokens"] += int(result["policy_tokens"])
                 totals["policy_duration_sum"] += float(result["policy_duration_sum"])
                 totals["policy_duration_count"] += int(result["policy_duration_count"])
@@ -1234,11 +1229,10 @@ def _environment_decoder_rl_update(
                         frames_mb = flat_gpu["frames"].index_select(0, indices)
                         latents_mb = flat_gpu["latents"].index_select(0, indices)
                         low_inputs_mb = flat_gpu["low_inputs"].index_select(0, indices)
-                        with torch.no_grad():
-                            decoder_spatial_mb = system.decoder_backbone(frames_mb)
-                            decoder_pooled_mb = decoder_spatial_mb.mean(dim=(2, 3))
+                        decoder_spatial_mb = system.decoder_backbone(frames_mb)
+                        decoder_pooled_mb = decoder_spatial_mb.mean(dim=(2, 3))
                         low_state_mb = system.gru_l(
-                            decoder_pooled_mb.detach(), low_inputs_mb.detach(),
+                            decoder_pooled_mb, low_inputs_mb.detach(),
                         )
                         logits_mb = system.decode(
                             decoder_spatial_mb, latents_mb, low_state_mb,
@@ -1365,7 +1359,7 @@ def _environment_decoder_rl_update(
                 "validation_reward_score": validation_reward_monitor,
                 "segment_reward": totals["segment_reward"] / segment_denominator,
                 "tick_progress_reward": totals["tick_progress_reward"] / segment_denominator,
-                "latent_consistency_kl": totals["latent_kl_sum"] / segment_denominator,
+                "latent_consistency_mse": totals["latent_consistency_sum"] / segment_denominator,
                 "goal_completion": totals["goals"] / segment_denominator,
                 "progress": totals["progress"] / segment_denominator,
                 "invalid_static": totals["invalid"] / segment_denominator,
@@ -1403,8 +1397,8 @@ def _environment_decoder_rl_update(
         ),
         "decoder_invalid_static_rate": last["invalid"] / max(last["segments"], 1),
         "decoder_dynamic_block_rate": last["blocked"] / max(last["segments"], 1),
-        "decoder_latent_consistency_kl": (
-            last["latent_kl_sum"] / max(last["segments"], 1)
+        "decoder_latent_consistency_mse": (
+            last["latent_consistency_sum"] / max(last["segments"], 1)
         ),
         "decoder_segments": int(last["segments"]),
         "decoder_epochs": float(epoch),
@@ -1821,7 +1815,6 @@ def _evaluate_policy_il_branches(
     batch_size: int,
     device: torch.device,
     imitation_kwargs: dict,
-    epsilon_seed: int = 0,
 ) -> dict[str, float]:
     """Evaluate one immutable branch set without changing model state."""
     if not branches:
@@ -1836,17 +1829,12 @@ def _evaluate_policy_il_branches(
     )
     totals = {name: 0.0 for name in names}
     steps = 0
-    generator = torch.Generator(device=device).manual_seed(int(epsilon_seed))
     for lo in range(0, len(branches), int(batch_size)):
         mini = _stack_branches(branches[lo : lo + int(batch_size)], device)
-        epsilon = torch.randn(
-            (*mini["frames"].shape[:2], system.tokenizer_config.cvae_latent_dim),
-            device=device, dtype=mini["frames"].dtype, generator=generator,
-        )
         out = system.action_imitation_unroll(
             mini["frames"], mini["actions"],
             mini["termination"], mini["covered"], mini["segment_starts"],
-            mini["segment_lengths"], epsilon=epsilon, **imitation_kwargs,
+            mini["segment_lengths"], **imitation_kwargs,
         )
         for name in names:
             totals[name] += float(out[name].detach())
@@ -2407,7 +2395,7 @@ def train_online_dual_online(
             "decoder_progress": row.get("decoder_progress_reward", 0.0),
             "decoder_invalid_static": row.get("decoder_invalid_static_rate", 0.0),
             "decoder_dynamic_blocked": row.get("decoder_dynamic_block_rate", 0.0),
-            "decoder_latent_consistency_kl": row.get("decoder_latent_consistency_kl", 0.0),
+            "decoder_latent_consistency_mse": row.get("decoder_latent_consistency_mse", 0.0),
             "decoder_tick_progress_reward": row.get("decoder_tick_progress_reward", 0.0),
             "policy_behavior_action_loss": row.get(
                 "policy_behavior_action_loss", 0.0,
@@ -2420,7 +2408,7 @@ def train_online_dual_online(
             "reservation_rejections": row.get("probe_token_reservation_rejections", None),
         }))
     result = {
-        "method": method, "architecture": "online_dual_two_cnn_gaussian",
+        "method": method, "architecture": "deterministic_spatial_online_dual",
         "frozen": "decoder backbone,decoder branch,tokenizer twin during policy IL",
         "history": history,
     }
@@ -2469,7 +2457,7 @@ def run_decoder_rl_stage(
     _save_system(system, twin, models_dir / "online_dual_online.pt")
     result = {
         "method": method,
-        "architecture": "online_dual_two_cnn_gaussian",
+        "architecture": "deterministic_spatial_online_dual",
         **metrics,
     }
     (metrics_dir / f"decoder_rl_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
@@ -2590,7 +2578,7 @@ def run_policy_il_stage(
 
     # Build validation data exactly once from a disjoint scenario window and
     # the pre-IL policy snapshot. Every epoch is therefore compared on the
-    # same anchors, RHCR branches, frames, actions, and posterior latents.
+    # same anchors, RHCR branches, frames, actions, and tokenizer latents.
     system.to(device).eval()
     _save_system(system, twin, checkpoint_path)
     validation_seed = int(seed) + 90_000_000
@@ -2625,7 +2613,6 @@ def run_policy_il_stage(
 
     epoch_zero_validation = _evaluate_policy_il_branches(
         system, validation_branches, batch_size, device, imitation_kwargs,
-        epsilon_seed=validation_seed + 1,
     )
     last_metrics.update({
         f"val_{name}": value for name, value in epoch_zero_validation.items()
@@ -2701,7 +2688,6 @@ def run_policy_il_stage(
         last_metrics = {name: value / max(steps, 1) for name, value in totals.items()}
         validation_metrics = _evaluate_policy_il_branches(
             system, validation_branches, batch_size, device, imitation_kwargs,
-            epsilon_seed=validation_seed + 1,
         )
         last_metrics.update({f"val_{name}": value for name, value in validation_metrics.items()})
         last_metrics["epochs"] = float(epoch)
@@ -2746,7 +2732,7 @@ def run_policy_il_stage(
         anchor_group_counts[key] = anchor_group_counts.get(key, 0) + 1
     result = {
         "method": method,
-        "architecture": "online_dual_two_cnn_gaussian",
+        "architecture": "deterministic_spatial_online_dual",
         "n_anchors": len(anchors),
         "n_segments": sum(branch["n_segments"] for branch in branches),
         "n_anchor_groups": len(anchor_group_counts),

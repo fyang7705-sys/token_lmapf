@@ -387,7 +387,8 @@ def generate_pogema_dataset(
     else:
         jobs: list[dict] = []
         order_by_split = {split: 0 for split in counts}
-        for experiment_spec in experiments:
+        required_scenarios = sum(int(count) for count in counts.values())
+        for experiment_index, experiment_spec in enumerate(experiments):
             experiment_path = experiment_spec["path"]
             raw = yaml.safe_load(experiment_path.read_text(encoding="utf-8"))
             maps = yaml.safe_load((experiment_path.parent / "maps.yaml").read_text(encoding="utf-8"))
@@ -397,18 +398,26 @@ def generate_pogema_dataset(
                 if unknown_maps:
                     raise ValueError(f"{experiment_spec['name']} references unknown maps: {sorted(unknown_maps)}")
                 scenarios = [item for item in scenarios if item["map_name"] in experiment_spec["map_names"]]
+            offset = int(experiment_spec["scenario_offset"])
+            scenario_pool = scenarios[offset:]
+            if len(scenario_pool) < required_scenarios:
+                raise ValueError(
+                    f"not enough {experiment_spec['name']} scenarios for disjoint splits: "
+                    f"requested {required_scenarios} after offset {offset}, found {len(scenario_pool)}"
+                )
+            if bool(base_cfg.shuffle_splits):
+                rng = np.random.default_rng(int(base_cfg.seed) + experiment_index * 1_000_003)
+                permutation = rng.permutation(len(scenario_pool))[:required_scenarios]
+                split_pool = [scenario_pool[int(index)] for index in permutation]
+            else:
+                split_pool = scenario_pool[:required_scenarios]
             for num_agents in experiment_spec["num_agents"]:
-                if any(len(item["agents_xy"]) < num_agents or len(item["targets_xy"]) < num_agents for item in scenarios):
+                if any(len(item["agents_xy"]) < num_agents or len(item["targets_xy"]) < num_agents for item in split_pool):
                     raise ValueError(f"{experiment_spec['name']} has a scenario without {num_agents} agents and target streams")
                 cfg = DataConfig(**{**asdict(base_cfg), "num_agents": num_agents})
-                cursor = experiment_spec["scenario_offset"]
+                cursor = 0
                 for split, count in counts.items():
-                    chosen = scenarios[cursor : cursor + count]
-                    if len(chosen) != count:
-                        raise ValueError(
-                            f"not enough {experiment_spec['name']} scenarios for {split} at {num_agents} agents: "
-                            f"requested {count}, found {len(chosen)}"
-                        )
+                    chosen = split_pool[cursor : cursor + count]
                     for index, scenario in enumerate(chosen):
                         map_name = scenario["map_name"]
                         jobs.append({
@@ -418,7 +427,7 @@ def generate_pogema_dataset(
                             "scenario": scenario,
                             "cfg": cfg,
                             "split": split,
-                            "index": cursor + index,
+                            "index": offset + cursor + index,
                             "experiment_name": experiment_spec["name"],
                             "order": order_by_split[split],
                         })
@@ -505,6 +514,12 @@ def generate_pogema_dataset(
         "map_parser": "pogema.GridConfig.str_map_to_list",
         "algorithm": expert_name,
         "collection": {"workers": workers, "progress": show_progress},
+        "split_strategy": {
+            "kind": "seeded_disjoint_scenarios",
+            "shuffle": bool(base_cfg.shuffle_splits),
+            "seed": int(base_cfg.seed),
+            "episodes_per_density": counts,
+        },
         "experiments": [
             {"name": item["name"], "path": str(item["path"]), "num_agents": item["num_agents"], "map_names": None if item["map_names"] is None else sorted(item["map_names"])}
             for item in experiments

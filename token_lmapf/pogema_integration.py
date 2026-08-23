@@ -65,7 +65,7 @@ if Extra is not None:
         soft_collision: bool = False
         reset_recurrent_on_task: bool = False
         # Phase-2 oracle evaluation. ``code_source``:
-        #   "policy"   — one reparameterized sample from the policy Gaussian
+        #   "policy"   — deterministic latent predicted by the policy
         #   "oracle"   — RHCR is re-invoked from the current real state and
         #                its expert action segment is encoded with the frozen
         #                tokenizer encoder into the code
@@ -582,7 +582,7 @@ class TokenLMAPFInference:
             # Online-dual: one shared-CNN forward, both GRUs advance. The
             # policy GRU state predicts the next latent and token
             # termination; the decoder GRU state conditions the next atom.
-            latent_mean, latent_logstd, policy_termination, state, low_state, spatial = self.system.advance(
+            policy_termination, state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
                 patches, dynamics, distances,
                 self.recurrent_hidden, self.low_recurrent_hidden,
             )
@@ -591,29 +591,33 @@ class TokenLMAPFInference:
             self.low_recurrent_hidden = low_state.detach()
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
-                "latent_mean": latent_mean, "latent_logstd": latent_logstd,
                 "state": state, "low_state": low_state,
-                "spatial": spatial, "policy_termination": policy_termination,
+                "policy_spatial": policy_spatial, "spatial": decoder_spatial,
+                "policy_termination": policy_termination,
             }
             if getattr(self.cfg, "code_source", "policy") == "oracle":
-                oracle_context, _ = self.tokenizer.shared_context(
+                oracle_context, oracle_spatial = self.tokenizer.shared_context(
                     patches, dynamics, distances, self.oracle_recurrent_hidden,
                 )
                 self.oracle_recurrent_hidden = oracle_context.detach()
                 self._dynamic_frame["oracle_context"] = oracle_context
+                self._dynamic_frame["oracle_spatial"] = oracle_spatial
         else:
-            latent_mean, latent_logstd, state, stop = self.policy(
+            latent, state, stop = self.policy(
                 patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
             )
             self.policy_inference_runtime += time.perf_counter() - start
             self.recurrent_hidden = state.detach()
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
-                "latent_mean": latent_mean, "latent_logstd": latent_logstd,
+                "latent": latent,
                 "state": state, "stop": stop,
             }
             if getattr(self.cfg, "code_source", "policy") == "oracle":
                 self._dynamic_frame["oracle_context"] = state
+                self._dynamic_frame["oracle_spatial"] = self.tokenizer.shared_context.backbone(
+                    torch.cat((patches, dynamics, distances), 1)
+                )
         self.policy_batches += 1
 
     @torch.inference_mode()
@@ -622,17 +626,17 @@ class TokenLMAPFInference:
             raise RuntimeError("dynamic recurrent frame was not advanced")
         frame = self._dynamic_frame
         rows = torch.tensor(agents, device=self.device, dtype=torch.long)
-        latent_means = frame["latent_mean"].index_select(0, rows)
-        latent_logstds = frame["latent_logstd"].index_select(0, rows)
-        latents = latent_means
+        if self.system is not None:
+            policy_latents = self.system.issue_latent(
+                frame["state"], frame["policy_spatial"], rows,
+            )
+        else:
+            policy_latents = frame["latent"].index_select(0, rows)
+        latents = policy_latents
         states = frame["state"].index_select(0, rows)
         shuffle_reference = None
         if self.cfg.code_source == "policy":
-            epsilon = torch.randn(
-                latent_means.shape, dtype=latent_means.dtype, device=latent_means.device,
-                generator=self._random_latent_generator,
-            )
-            latents = latent_means + latent_logstds.exp() * epsilon
+            pass
         elif self.cfg.code_source == "shuffled":
             # Continuous-latent semantics ablation. "zero" blanks the latent,
             # "fixed" pins all agents to a deterministic constant, and the
@@ -664,6 +668,8 @@ class TokenLMAPFInference:
                     oracle_remaining_map[agent] = segment_length
                 else:
                     oracle_remaining_map[agent] = None
+        elif self.cfg.code_source not in {"policy", "shuffled", "random"}:
+            raise ValueError(f"unsupported code_source={self.cfg.code_source!r}")
         start = time.perf_counter()
         if self.system is not None:
             decoded = self.system.decode(
@@ -815,14 +821,16 @@ class TokenLMAPFInference:
             lengths_t = torch.tensor([length], device=self.device, dtype=torch.long)
             row = torch.tensor([agent], device=self.device, dtype=torch.long)
             context = frame.get("oracle_context")
-            if context is None:
-                raise RuntimeError("RHCR latent encoding requires frozen tokenizer context")
+            spatial = frame.get("oracle_spatial")
+            if context is None or spatial is None:
+                raise RuntimeError("RHCR latent encoding requires frozen tokenizer context and spatial features")
             # ``context`` already includes the current real frame. Calling
             # tokenizer.encode would advance that frame a second time.
-            mean, _ = self.tokenizer.cvae_encoder(
-                context.index_select(0, row), actions_t, lengths_t,
+            latent = self.tokenizer.intent_encoder(
+                context.index_select(0, row), spatial.index_select(0, row),
+                actions_t, lengths_t,
             )
-            plan[agent] = (mean[0].detach().cpu(), length)
+            plan[agent] = (latent[0].detach().cpu(), length)
         self.oracle_calls += 1
         self.oracle_latents_generated += len(plan)
         self.oracle_runtime += time.perf_counter() - oracle_start
@@ -995,8 +1003,8 @@ class TokenLMAPFInference:
     def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
         source = "wait" if action == WAIT else "pibt"
         latent_dim = (
-            self.policy.config.cvae_latent_dim if self.policy is not None
-            else self.system.policy_config.cvae_latent_dim
+            self.policy.config.latent_dim if self.policy is not None
+            else self.system.policy_config.latent_dim
         )
         candidate = CandidateToken(
             torch.zeros(latent_dim), (action,), source

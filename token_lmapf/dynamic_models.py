@@ -12,22 +12,24 @@ from .constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT
 
 @dataclass(frozen=True)
 class DynamicTokenizerConfig:
-    """Continuous-latent recurrent CVAE tokenizer."""
+    """Deterministic continuous-latent recurrent tokenizer."""
 
-    architecture: str = "dynamic_dual"
-    hidden_dim: int = 256
+    architecture: str = "deterministic_spatial_tokenizer"
+    hidden_dim: int = 96
     max_len: int = 10
     reconstruction_weight: float = 1.0
     token_margin_weight: float = 0.5
     token_margin: float = 0.25
-    kl_weight: float = 0.01
-    decoder_heads: int = 4
-    decoder_layers: int = 2
-    decoder_feedforward_dim: int = 512
-    decoder_dropout: float = 0.1
-    cvae_latent_dim: int = 32
-    cvae_action_embedding_dim: int = 32
-    cvae_encoder_layers: int = 2
+    intent_heads: int = 4
+    intent_layers: int = 2
+    intent_feedforward_dim: int = 384
+    intent_dropout: float = 0.1
+    planner_heads: int = 4
+    planner_layers: int = 2
+    planner_feedforward_dim: int = 384
+    planner_dropout: float = 0.1
+    latent_dim: int = 32
+    action_embedding_dim: int = 32
 
 
 class SharedRecurrentContext(nn.Module):
@@ -58,68 +60,134 @@ class SharedRecurrentContext(nn.Module):
 
     def unroll(
         self, frames: torch.Tensor, hidden: torch.Tensor | None = None, burn_in: int = 0,
-        return_states: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return_states: bool = False, return_spatial: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Unroll [B,T,3,H,W]; burn-in initializes state without a long graph.
 
         With ``return_states`` also returns the per-tick states [B,T,H].
         """
         state = hidden
         states: list[torch.Tensor] = []
+        spatial_features: list[torch.Tensor] = []
         for tick in range(frames.shape[1]):
             frame = frames[:, tick]
             if tick < burn_in:
                 with torch.no_grad():
-                    state, _ = self(frame[:, :1], frame[:, 1:2], frame[:, 2:3], state)
+                    state, spatial = self(frame[:, :1], frame[:, 1:2], frame[:, 2:3], state)
                 state = state.detach()
             else:
-                state, _ = self(frame[:, :1], frame[:, 1:2], frame[:, 2:3], state)
+                state, spatial = self(frame[:, :1], frame[:, 1:2], frame[:, 2:3], state)
             states.append(state)
+            if return_spatial:
+                spatial_features.append(spatial)
         if state is None:
             raise ValueError("context sequence must contain at least one frame")
+        if return_states and return_spatial:
+            return state, torch.stack(states, 1), torch.stack(spatial_features, 1)
         if return_states:
             return state, torch.stack(states, 1)
+        if return_spatial:
+            return state, torch.stack(spatial_features, 1)
         return state
 
 
-class ACTConditionalVAEEncoder(nn.Module):
-    """ACT-style posterior encoder q(z | context, action chunk).
+class SpatialIntentPlanner(nn.Module):
+    """Shared policy/tokenizer spatial planner over exactly 3x3 visual tokens."""
 
-    The posterior conditions on the causal observation state and the expert
-    action chunk. The decoder consumes the sampled continuous latent directly;
-    no vector quantization or codebook lookup remains in the dynamic path.
+    def __init__(
+        self, hidden_dim: int, heads: int, layers: int,
+        feedforward_dim: int, dropout: float,
+    ):
+        super().__init__()
+        self.intent_query = nn.Parameter(torch.randn(1, 1, hidden_dim) * 0.02)
+        self.context_projection = nn.Linear(hidden_dim, hidden_dim)
+        self.memory_projection = nn.Linear(hidden_dim, hidden_dim)
+        self.spatial_position = nn.Parameter(torch.randn(1, 9, hidden_dim) * 0.02)
+        layer = nn.TransformerDecoderLayer(
+            d_model=hidden_dim, nhead=heads, dim_feedforward=feedforward_dim,
+            dropout=dropout, activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.cross_transformer = nn.TransformerDecoder(layer, layers)
+        self.output_projection = nn.Linear(hidden_dim, hidden_dim)
+        self.output_norm = nn.LayerNorm(hidden_dim)
+
+    def forward(
+        self, context: torch.Tensor, spatial: torch.Tensor,
+        query_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        tokens = spatial.flatten(2).transpose(1, 2)
+        if tokens.shape[1] != 9:
+            raise ValueError(f"spatial planner requires exactly 9 visual tokens, got {tokens.shape[1]}")
+        memory = self.memory_projection(tokens) + self.spatial_position
+        query = self.intent_query.expand(context.shape[0], -1, -1)
+        query = query + self.context_projection(context)[:, None]
+        if query_bias is not None:
+            if query_bias.shape != context.shape:
+                raise ValueError("planner query bias must match the context shape")
+            query = query + query_bias[:, None]
+        planned = self.cross_transformer(query, memory)[:, 0]
+        return self.output_norm(context + 0.1 * self.output_projection(planned))
+
+
+class LatentHead(nn.Module):
+    """Common deterministic tokenizer/policy latent projection."""
+
+    def __init__(self, hidden_dim: int, latent_dim: int, dropout: float):
+        super().__init__()
+        self.projection = nn.Sequential(
+            nn.LayerNorm(hidden_dim), nn.Linear(hidden_dim, hidden_dim), nn.GELU(),
+            nn.Dropout(dropout), nn.Linear(hidden_dim, latent_dim),
+            nn.LayerNorm(latent_dim),
+        )
+
+    def forward(self, feature: torch.Tensor) -> torch.Tensor:
+        return self.projection(feature)
+
+
+class ACTIntentEncoder(nn.Module):
+    """Spatial ACT intent encoder z(context, 3x3 vision, action chunk).
+
+    An action-only Transformer summarizes the expert chunk into an intent
+    query bias. The same planner class used by the policy then reads the
+    decision-frame spatial tokens. The decoder consumes the deterministic
+    continuous latent directly; no stochastic or vector-quantized head remains.
     """
 
     def __init__(self, config: DynamicTokenizerConfig):
         super().__init__()
-        self.latent_dim = int(config.cvae_latent_dim)
+        self.latent_dim = int(config.latent_dim)
         h = int(config.hidden_dim)
-        action_dim = int(config.cvae_action_embedding_dim)
+        action_dim = int(config.action_embedding_dim)
         self.action_embedding = nn.Embedding(NUM_ACTIONS, action_dim)
         self.action_projection = nn.Linear(action_dim, h)
-        self.condition_projection = nn.Linear(h, h)
-        self.latent_token = nn.Parameter(torch.zeros(1, 1, h))
+        self.intent_token = nn.Parameter(torch.zeros(1, 1, h))
         self.position_embedding = nn.Parameter(torch.zeros(1, config.max_len + 1, h))
         layer = nn.TransformerEncoderLayer(
-            h, config.decoder_heads, config.decoder_feedforward_dim,
-            config.decoder_dropout, batch_first=True, activation="gelu",
+            h, config.intent_heads, config.intent_feedforward_dim,
+            config.intent_dropout, batch_first=True, activation="gelu",
         )
         self.encoder = nn.TransformerEncoder(
-            layer, int(config.cvae_encoder_layers), enable_nested_tensor=False,
+            layer, int(config.intent_layers), enable_nested_tensor=False,
         )
-        self.norm = nn.LayerNorm(h)
-        self.mean = nn.Linear(h, self.latent_dim)
-        self.logvar = nn.Linear(h, self.latent_dim)
-        nn.init.normal_(self.latent_token, std=0.02)
+        self.action_norm = nn.LayerNorm(h)
+        self.spatial_planner = SpatialIntentPlanner(
+            h, config.planner_heads, config.planner_layers,
+            config.planner_feedforward_dim, config.planner_dropout,
+        )
+        self.latent_head = LatentHead(
+            h, self.latent_dim, config.intent_dropout,
+        )
+        nn.init.normal_(self.intent_token, std=0.02)
         nn.init.normal_(self.position_embedding, std=0.02)
 
     def forward(
-        self, context: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return Gaussian posterior parameters for an expert action chunk.
+        self, context: torch.Tensor, spatial: torch.Tensor,
+        actions: torch.Tensor, lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return one deterministic latent for an expert action chunk.
 
-        ``context`` is the causal observation state [B,H]. ``actions`` is the
-        padded future chunk [B,T], and ``lengths`` masks padding positions.
+        ``context`` and ``spatial`` are the causal decision state and its 3x3
+        visual tokens. Actions are the padded expert future chunk [B,T].
         """
         batch, steps = actions.shape
         if steps + 1 > self.position_embedding.shape[1]:
@@ -127,63 +195,56 @@ class ACTConditionalVAEEncoder(nn.Module):
                 f"action chunk length {steps} exceeds configured max_len "
                 f"{self.position_embedding.shape[1] - 1}"
         )
-        latent = self.latent_token.expand(batch, -1, -1) + self.condition_projection(context)[:, None]
+        intent = self.intent_token.expand(batch, -1, -1)
         action_tokens = self.action_projection(
             self.action_embedding(actions.clamp(0, NUM_ACTIONS - 1))
         )
-        tokens = torch.cat((latent, action_tokens), 1)
+        tokens = torch.cat((intent, action_tokens), 1)
         tokens = tokens + self.position_embedding[:, : steps + 1]
         valid = torch.arange(steps, device=actions.device)[None] < lengths[:, None].clamp_min(0)
         padding = torch.cat((torch.zeros(
             batch, 1, dtype=torch.bool, device=actions.device,
         ), ~valid), 1)
         encoded = self.encoder(tokens, src_key_padding_mask=padding)
-        posterior = self.norm(encoded[:, 0])
-        return self.mean(posterior), self.logvar(posterior)
-
-    @staticmethod
-    def reparameterize(mean: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-        std = torch.exp(0.5 * logvar)
-        return mean + std * torch.randn_like(std)
-
-    @staticmethod
-    def kl_to_standard_normal(mean: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-        return -0.5 * (1 + logvar - mean.square() - logvar.exp()).sum(-1).mean()
+        action_intent = self.action_norm(encoded[:, 0])
+        posterior_feature = self.spatial_planner(context, spatial, action_intent)
+        return self.latent_head(posterior_feature)
 
 
 class LatentActionDecoder(nn.Module):
-    """Frame-wise decoder with spatial/current-state memory and latent query."""
+    """Lightweight single-query spatial reader used on every environment tick."""
 
-    def __init__(self, hidden_dim: int, latent_dim: int, num_heads: int, ffn_dim: int, dropout: float, num_layers: int):
+    def __init__(self, hidden_dim: int, latent_dim: int):
         super().__init__()
-        self.memory_projection = nn.Linear(hidden_dim, hidden_dim)
-        self.spatial_pos_embedding = nn.Parameter(torch.randn(1, 9, hidden_dim) * 0.02)
-        self.spatial_norm = nn.LayerNorm(hidden_dim)
-        self.low_projection = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim), nn.Tanh(), nn.LayerNorm(hidden_dim),
-        )
-        self.latent_projection = nn.Sequential(
-            nn.Linear(latent_dim, hidden_dim), nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim), nn.LayerNorm(hidden_dim),
-        )
-        layer = nn.TransformerDecoderLayer(
-            d_model=hidden_dim, nhead=num_heads, dim_feedforward=ffn_dim,
-            dropout=dropout, activation="gelu", batch_first=True, norm_first=True,
-        )
-        self.decoder = nn.TransformerDecoder(decoder_layer=layer, num_layers=num_layers)
-        self.decoder_norm = nn.LayerNorm(hidden_dim)
+        self.query_projection = nn.Linear(latent_dim, hidden_dim)
+        self.key_projection = nn.Linear(hidden_dim, hidden_dim)
+        self.value_projection = nn.Linear(hidden_dim, hidden_dim)
+        self.low_projection = nn.Linear(hidden_dim, hidden_dim)
+        self.latent_projection = nn.Linear(latent_dim, hidden_dim)
+        self.feature_norm = nn.LayerNorm(hidden_dim)
         self.action_head = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, NUM_ACTIONS),
         )
 
-    def forward(self, spatial: torch.Tensor, low_state: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
+    def spatial_attention(
+        self, spatial: torch.Tensor, latent: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         spatial_tokens = spatial.flatten(2).transpose(1, 2)
-        spatial_tokens = self.memory_projection(spatial_tokens)
-        spatial_tokens = self.spatial_norm(spatial_tokens + self.spatial_pos_embedding[:, : spatial_tokens.shape[1]])
-        low_token = self.low_projection(low_state)[:, None]
-        memory = torch.cat((low_token, spatial_tokens), 1)
-        query = self.latent_projection(latent)[:, None]
-        feature = self.decoder_norm(self.decoder(tgt=query, memory=memory)[:, 0])
+        if spatial_tokens.shape[1] != 9:
+            raise ValueError(f"decoder requires exactly 9 visual tokens, got {spatial_tokens.shape[1]}")
+        query = self.query_projection(latent)
+        keys = self.key_projection(spatial_tokens)
+        values = self.value_projection(spatial_tokens)
+        weights = torch.softmax(
+            torch.einsum("bh,bnh->bn", query, keys) / math.sqrt(keys.shape[-1]), dim=-1,
+        )
+        return torch.einsum("bn,bnh->bh", weights, values), weights
+
+    def forward(self, spatial: torch.Tensor, low_state: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
+        visual, _ = self.spatial_attention(spatial, latent)
+        feature = self.feature_norm(
+            visual + self.low_projection(low_state) + self.latent_projection(latent)
+        )
         return self.action_head(feature)
 
 
@@ -210,10 +271,10 @@ def coordination_labels(actions: torch.Tensor, lengths: torch.Tensor, goal_delta
 
 
 class DynamicDualVQVAE(nn.Module):
-    """Dynamic conditional recurrent CVAE.
+    """Dynamic deterministic recurrent intent tokenizer.
 
     The name is kept as the public checkpoint/API entry for the dynamic
-    tokenizer path, but the implementation is now continuous-latent CVAE only.
+    tokenizer path, but the implementation uses one deterministic latent only.
     """
 
     def __init__(self, config: DynamicTokenizerConfig):
@@ -221,11 +282,9 @@ class DynamicDualVQVAE(nn.Module):
         self.config = config
         h = config.hidden_dim
         self.shared_context = SharedRecurrentContext(h)
-        self.cvae_encoder = ACTConditionalVAEEncoder(config)
+        self.intent_encoder = ACTIntentEncoder(config)
         self.latent_decoder = LatentActionDecoder(
-            hidden_dim=h, latent_dim=config.cvae_latent_dim, num_heads=config.decoder_heads,
-            ffn_dim=config.decoder_feedforward_dim, dropout=config.decoder_dropout,
-            num_layers=config.decoder_layers,
+            hidden_dim=h, latent_dim=config.latent_dim,
         )
         self.low_level_gru = nn.GRUCell(h, h)
         self.low_level_gru.load_state_dict(self.shared_context.gru.state_dict())
@@ -236,28 +295,32 @@ class DynamicDualVQVAE(nn.Module):
         self, patch: torch.Tensor, distance: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor,
         dynamic: torch.Tensor | None = None, recurrent_hidden: torch.Tensor | None = None,
         context_sequence: torch.Tensor | None = None, burn_in: int = 0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.encode_cvae_posterior(
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.encode_latent(
             patch, distance, actions, lengths, dynamic=dynamic,
             recurrent_hidden=recurrent_hidden, context_sequence=context_sequence,
             burn_in=burn_in,
         )
 
-    def encode_cvae_posterior(
+    def encode_latent(
         self, patch: torch.Tensor, distance: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor,
         dynamic: torch.Tensor | None = None, recurrent_hidden: torch.Tensor | None = None,
         context_sequence: torch.Tensor | None = None, burn_in: int = 0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ACT-style posterior ``(mean, logvar, sample, context)``."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return deterministic ``(latent, context)`` for an expert segment."""
         if dynamic is None:
             dynamic = torch.zeros_like(patch)
-        context = (
-            self.shared_context.unroll(context_sequence, recurrent_hidden, burn_in)
-            if context_sequence is not None else self.shared_context(patch, dynamic, distance, recurrent_hidden)[0]
-        )
-        mean, logvar = self.cvae_encoder(context, actions, lengths)
-        latent = self.cvae_encoder.reparameterize(mean, logvar)
-        return mean, logvar, latent, context
+        if context_sequence is not None:
+            context, spatial_sequence = self.shared_context.unroll(
+                context_sequence, recurrent_hidden, burn_in, return_spatial=True,
+            )
+            spatial = spatial_sequence[:, -1]
+        else:
+            context, spatial = self.shared_context(
+                patch, dynamic, distance, recurrent_hidden,
+            )
+        latent = self.intent_encoder(context, spatial, actions, lengths)
+        return latent, context
 
     def decode_step(
         self, patch: torch.Tensor, distance: torch.Tensor, latent: torch.Tensor,
@@ -342,16 +405,15 @@ class DynamicDualVQVAE(nn.Module):
             if context_sequence is None
             else torch.cat((context_sequence, decode_frames[:, 1:]), 1)
         )
-        _, states = self.shared_context.unroll(sequence, recurrent_hidden, burn_in, return_states=True)
+        _, states, spatial_sequence = self.shared_context.unroll(
+            sequence, recurrent_hidden, burn_in,
+            return_states=True, return_spatial=True,
+        )
         offset = 0 if context_sequence is None else context_sequence.shape[1] - 1
         context = states[:, offset]
-        # Encode without re-unrolling the history: one step from the prior state.
-        prior = states[:, offset - 1] if offset > 0 else None
-        mean, logvar, latent, _ = self.encode(
-            patch, distance, actions, lengths, dynamic, prior, None, 0,
-        )
-        if not quantize:
-            latent = mean
+        decision_spatial = spatial_sequence[:, offset]
+        latent = self.intent_encoder(context, decision_spatial, actions, lengths)
+        del quantize
         decode_states = states[:, offset : offset + decode_frames.shape[1]]
         logits = self.decode_steps(decode_frames, decode_states, latent)
         reconstruction, targets = self._reconstruction(logits, actions, lengths)
@@ -362,20 +424,18 @@ class DynamicDualVQVAE(nn.Module):
         negative_logits = self.decode_steps(decode_frames, decode_states, latent[fallback])
         negative = self._reconstruction(negative_logits, actions, lengths)[0]
         margin_loss = F.relu(self.config.token_margin + reconstruction - negative)
-        kl_loss = self.cvae_encoder.kl_to_standard_normal(mean, logvar)
         loss = (
             self.config.reconstruction_weight * reconstruction
-            + self.config.kl_weight * kl_loss
             + self.config.token_margin_weight * margin_loss
         )
         zero = loss.new_zeros(())
         return {
             "loss": loss, "reconstruction_loss": reconstruction,
-            "kl_loss": kl_loss, "token_margin_loss": margin_loss,
+            "token_margin_loss": margin_loss,
             "true_vs_swap_gap": negative - reconstruction,
             "negative_logits": negative_logits,
             "logits": logits, "targets": targets,
-            "latent": latent, "latent_mean": mean, "latent_logvar": logvar,
+            "latent": latent,
             "static_safety_loss": zero, "rollout_static_safety_loss": zero, "unsafe_action_margin_loss": zero,
         }
 
@@ -385,36 +445,23 @@ class DynamicDualVQVAE(nn.Module):
 
 @dataclass(frozen=True)
 class DynamicPolicyConfig:
-    architecture: str = "dynamic_dual_gaussian_policy"
-    cvae_latent_dim: int = 32
-    hidden_dim: int = 256
-    dropout: float = 0.1
+    architecture: str = "deterministic_spatial_policy"
+    latent_dim: int = 32
+    hidden_dim: int = 96
+    planner_heads: int = 4
+    planner_layers: int = 2
+    planner_feedforward_dim: int = 384
+    planner_dropout: float = 0.1
+    latent_dropout: float = 0.1
 
 
-def gaussian_kl_expert_to_policy(
-    expert_mean: torch.Tensor,
-    expert_logvar: torch.Tensor,
-    policy_mean: torch.Tensor,
-    policy_logstd: torch.Tensor,
-) -> torch.Tensor:
-    """Elementwise KL(q_expert || p_policy) for diagonal Gaussians."""
-    policy_logstd = policy_logstd.clamp(-4.0, 2.0)
-    policy_var = (2.0 * policy_logstd).exp()
-    expert_var = expert_logvar.exp()
-    return 0.5 * (
-        2.0 * policy_logstd - expert_logvar
-        + (expert_var + (expert_mean - policy_mean).square()) / policy_var
-        - 1.0
-    )
-
-
-def persistent_sampled_latents(
+def persistent_issued_latents(
     candidate_latents: torch.Tensor,
     termination_logits: torch.Tensor,
     covered: torch.Tensor,
     stop_threshold: float,
 ) -> torch.Tensor:
-    """Hold a sampled token until the current tick requests pre-action renewal."""
+    """Hold an issued deterministic token until pre-action renewal."""
     batch, ticks = covered.shape
     active_rows: list[torch.Tensor] = []
     for batch_index in range(batch):
@@ -442,13 +489,12 @@ class RecurrentDualTokenPolicy(nn.Module):
         super().__init__()
         self.config = config
         self.shared_context = SharedRecurrentContext(config.hidden_dim)
-        self.latent_mean_head = nn.Sequential(
-            nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim), nn.GELU(),
-            nn.Dropout(config.dropout), nn.Linear(config.hidden_dim, config.cvae_latent_dim),
+        self.planner = SpatialIntentPlanner(
+            config.hidden_dim, config.planner_heads, config.planner_layers,
+            config.planner_feedforward_dim, config.planner_dropout,
         )
-        self.latent_logstd_head = nn.Sequential(
-            nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim), nn.GELU(),
-            nn.Dropout(config.dropout), nn.Linear(config.hidden_dim, config.cvae_latent_dim),
+        self.latent_head = LatentHead(
+            config.hidden_dim, config.latent_dim, config.latent_dropout,
         )
         # The stop head decides when the running token naturally ends
         # (label = decision-frame flag), replacing the legacy interrupt head.
@@ -457,15 +503,17 @@ class RecurrentDualTokenPolicy(nn.Module):
 
     def forward(self, patch, goal_delta, dynamic, distance, hidden=None, return_state=False, context_sequence=None, burn_in=0, **_):
         del goal_delta  # goal information arrives through the patch/distance channels
-        state = (
-            self.shared_context.unroll(context_sequence, hidden, burn_in)
-            if context_sequence is not None else self.shared_context(patch, dynamic, distance, hidden)[0]
-        )
-        mean = self.latent_mean_head(state)
-        logstd = self.latent_logstd_head(state).clamp(-4.0, 2.0)
+        if context_sequence is not None:
+            state = self.shared_context.unroll(context_sequence, hidden, burn_in)
+            frame = context_sequence[:, -1]
+            spatial = self.shared_context.backbone(frame)
+        else:
+            state, spatial = self.shared_context(patch, dynamic, distance, hidden)
+        feature = self.planner(state, spatial)
+        latent = self.latent_head(feature)
         if return_state:
-            return mean, logstd, state, self.stop_head(state).squeeze(-1)
-        return mean, logstd
+            return latent, state, self.stop_head(state).squeeze(-1)
+        return latent
 
     def checkpoint(self) -> dict:
         return {"architecture": self.config.architecture, "config": asdict(self.config), "state_dict": self.state_dict()}
@@ -475,13 +523,20 @@ def policy_from_tokenizer(
     tokenizer: DynamicDualVQVAE,
     dropout: float = 0.1,
 ) -> RecurrentDualTokenPolicy:
+    del dropout  # structural dropout is inherited from the tokenizer planner
     config = DynamicPolicyConfig(
-        cvae_latent_dim=tokenizer.config.cvae_latent_dim,
+        latent_dim=tokenizer.config.latent_dim,
         hidden_dim=tokenizer.config.hidden_dim,
-        dropout=dropout,
+        planner_heads=tokenizer.config.planner_heads,
+        planner_layers=tokenizer.config.planner_layers,
+        planner_feedforward_dim=tokenizer.config.planner_feedforward_dim,
+        planner_dropout=tokenizer.config.planner_dropout,
+        latent_dropout=tokenizer.config.intent_dropout,
     )
     policy = RecurrentDualTokenPolicy(config)
     policy.shared_context.load_state_dict(tokenizer.shared_context.state_dict())
+    policy.planner.load_state_dict(tokenizer.intent_encoder.spatial_planner.state_dict())
+    policy.latent_head.load_state_dict(tokenizer.intent_encoder.latent_head.state_dict())
     return policy
 
 
@@ -502,8 +557,8 @@ class OnlineDualToken(nn.Module):
         # policy that trained GRU_H and the latent head.
         self.policy_backbone = _copy_module(policy.shared_context.backbone)
         self.gru_h = _copy_module(policy.shared_context.gru)
-        self.latent_mean_head = _copy_module(policy.latent_mean_head)
-        self.latent_logstd_head = _copy_module(policy.latent_logstd_head)
+        self.policy_planner = _copy_module(policy.planner)
+        self.latent_head = _copy_module(policy.latent_head)
         # Low branch: visual features remain compatible with the tokenizer
         # decoder that executes a latent as primitive actions.
         self.decoder_backbone = _copy_module(tokenizer.shared_context.backbone)
@@ -512,7 +567,7 @@ class OnlineDualToken(nn.Module):
         # Decoder stack copied from the tokenizer.
         self.latent_decoder = _copy_module(tokenizer.latent_decoder)
         self.decoder_value_head = nn.Sequential(
-            nn.Linear(h + tokenizer.config.cvae_latent_dim, h),
+            nn.Linear(h + tokenizer.config.latent_dim, h),
             nn.Tanh(),
             nn.Linear(h, 1),
         )
@@ -520,9 +575,9 @@ class OnlineDualToken(nn.Module):
         # head additionally receives a permutation-invariant summary of all
         # agents at the same environment tick. Keep decoder_value_head above
         # for loading pre-MAPPO checkpoints, but decoder RL no longer trains it.
-        central_dim = 2 * h + tokenizer.config.cvae_latent_dim + 1
+        central_dim = 2 * h + tokenizer.config.latent_dim + 1
         self.centralized_value_head = nn.Sequential(
-            nn.Linear(h + tokenizer.config.cvae_latent_dim + central_dim, h),
+            nn.Linear(h + tokenizer.config.latent_dim + central_dim, h),
             nn.Tanh(),
             nn.Linear(h, 1),
         )
@@ -530,11 +585,11 @@ class OnlineDualToken(nn.Module):
 
     # -- execution ---------------------------------------------------------
 
-    def advance(
+    def advance_context(
         self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
         h: torch.Tensor | None = None, l: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Advance both GRUs; return the low-level decoder spatial feature."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance cheap per-tick state without running the policy planner."""
         visual_input = torch.cat((patch, dynamic, distance), 1)
         policy_spatial = self.policy_backbone(visual_input)
         decoder_spatial = self.decoder_backbone(visual_input)
@@ -546,10 +601,30 @@ class OnlineDualToken(nn.Module):
             l = torch.zeros_like(decoder_pooled)
         h = self.gru_h(policy_pooled, h)
         l = self.gru_l(decoder_pooled, l)
-        latent_mean = self.latent_mean_head(h)
-        latent_logstd = self.latent_logstd_head(h).clamp(-4.0, 2.0)
         termination_logit = self.policy_termination_head(h).squeeze(-1)
-        return latent_mean, latent_logstd, termination_logit, h, l, decoder_spatial
+        return termination_logit, h, l, policy_spatial, decoder_spatial
+
+    def issue_latent(
+        self, h: torch.Tensor, spatial: torch.Tensor,
+        rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run spatial planning only for rows issuing a deterministic token."""
+        if rows is not None:
+            h = h.index_select(0, rows)
+            spatial = spatial.index_select(0, rows)
+        feature = self.policy_planner(h, spatial)
+        return self.latent_head(feature)
+
+    def advance(
+        self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
+        h: torch.Tensor | None = None, l: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compatibility wrapper; new deployment code uses ``advance_context``."""
+        termination, h, l, policy_spatial, decoder_spatial = self.advance_context(
+            patch, dynamic, distance, h, l,
+        )
+        latent = self.issue_latent(h, policy_spatial)
+        return latent, termination, h, l, decoder_spatial
 
     def decode(
         self, spatial: torch.Tensor, latent: torch.Tensor, low_state: torch.Tensor,
@@ -600,7 +675,6 @@ class OnlineDualToken(nn.Module):
         init_h: torch.Tensor | None = None, init_l: torch.Tensor | None = None,
         burn_in: int = 0, action_loss_weight: float = 1.0, termination_weight: float = 1.0,
         decode_latents: str = "labels",
-        kl_policy: torch.nn.Module | None = None, kl_weight: float = 0.0,
         return_action_logits: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Full-sequence unroll for SFT/online imitation.
@@ -611,20 +685,21 @@ class OnlineDualToken(nn.Module):
         inside expert segments; ``segment_starts`` [B,T] bool ticks where a
         segment begins (latent regression is supervised there). Both GRUs advance over
         the whole sequence; the decoder decodes every covered tick
-        (independent single-query steps, one transformer forward over the
-        covered flat batch).
+        (independent lightweight single-query spatial reads over the covered
+        flat batch).
 
         ``decode_latents`` controls decoder conditioning: ``labels`` uses
-        expert posterior means, ``policy`` uses the policy latent, ``zero``
+        expert tokenizer latents, ``policy`` uses the policy latent, ``zero``
         blanks the latent, ``random`` uses N(0,I), ``mixed`` samples among
-        labels/policy/random, and ``robust`` samples 50% posterior, 30%
-        policy prior, and 20% small posterior perturbations.
+        labels/policy/random, and ``robust`` mixes expert, policy, and small
+        expert-latent perturbations.
         """
         batch, ticks = frames.shape[:2]
         flat_frames = frames.reshape(batch * ticks, *frames.shape[2:])
         policy_spatial = self.policy_backbone(flat_frames)
         decoder_spatial = self.decoder_backbone(flat_frames)
         policy_pooled = policy_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
+        policy_spatial = policy_spatial.view(batch, ticks, *policy_spatial.shape[1:])
         decoder_pooled = decoder_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
         decoder_spatial = decoder_spatial.view(
             batch, ticks, *decoder_spatial.shape[1:]
@@ -659,9 +734,10 @@ class OnlineDualToken(nn.Module):
         if len(rows):
             label_source = latents.reshape(batch * ticks, -1)
             state = h_states.reshape(batch * ticks, -1)
-            policy_mean = self.latent_mean_head(state)
-            policy_logstd = self.latent_logstd_head(state).clamp(-4.0, 2.0)
-            policy_source = (policy_mean + policy_logstd.exp() * torch.randn_like(policy_mean)).detach()
+            policy_latent = self.issue_latent(
+                state, policy_spatial.reshape(batch * ticks, *policy_spatial.shape[2:]),
+            )
+            policy_source = policy_latent.detach()
             zero_source = torch.zeros_like(label_source)
             random_source = torch.randn_like(label_source)
             decode_source = torch.zeros_like(label_source)
@@ -724,7 +800,10 @@ class OnlineDualToken(nn.Module):
         high_loss = high_accuracy = start_count = 0
         if len(start_rows):
             state = h_states.reshape(batch * ticks, -1).index_select(0, start_rows)
-            predicted_latent = self.latent_mean_head(state)
+            start_spatial = policy_spatial.reshape(
+                batch * ticks, *policy_spatial.shape[2:]
+            ).index_select(0, start_rows)
+            predicted_latent = self.issue_latent(state, start_spatial)
             targets = latents.reshape(batch * ticks, -1).index_select(0, start_rows)
             high_loss = F.mse_loss(predicted_latent, targets)
             high_accuracy = F.cosine_similarity(predicted_latent, targets, dim=-1).mean()
@@ -758,7 +837,6 @@ class OnlineDualToken(nn.Module):
         behavior_action_weight: float = 1.0,
         termination_duration_weight: float = 0.1,
         stop_threshold: float = 0.5,
-        epsilon: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Jointly train persistent latents and termination from RHCR actions."""
         batch, ticks = frames.shape[:2]
@@ -766,6 +844,7 @@ class OnlineDualToken(nn.Module):
         policy_spatial = self.policy_backbone(flat_frames)
         decoder_spatial = self.decoder_backbone(flat_frames)
         policy_pooled = policy_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
+        policy_spatial = policy_spatial.view(batch, ticks, *policy_spatial.shape[1:])
         decoder_pooled = decoder_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
         decoder_spatial = decoder_spatial.view(
             batch, ticks, *decoder_spatial.shape[1:]
@@ -781,16 +860,14 @@ class OnlineDualToken(nn.Module):
             l_states.append(l)
         h_states_t = torch.stack(h_states, 1)
         l_states_t = torch.stack(l_states, 1)
-        candidate_means = self.latent_mean_head(h_states_t)
-        candidate_logstd = self.latent_logstd_head(h_states_t).clamp(-4.0, 2.0)
-        if epsilon is None:
-            epsilon = torch.randn_like(candidate_means)
-        elif epsilon.shape != candidate_means.shape:
-            raise ValueError("policy IL epsilon must match the candidate latent shape")
-        candidate_latents = candidate_means + candidate_logstd.exp() * epsilon
+        candidate_latents = self.issue_latent(
+            h_states_t.reshape(batch * ticks, -1),
+            policy_spatial.reshape(batch * ticks, *policy_spatial.shape[2:]),
+        )
+        candidate_latents = candidate_latents.view(batch, ticks, -1)
         termination_logits = self.policy_termination_head(h_states_t).squeeze(-1)
 
-        active_latents = persistent_sampled_latents(
+        active_latents = persistent_issued_latents(
             candidate_latents, termination_logits, covered, stop_threshold,
         )
 
@@ -901,7 +978,7 @@ class OnlineDualToken(nn.Module):
 
     def checkpoint(self) -> dict:
         return {
-            "architecture": "online_dual_two_cnn_gaussian", "tokenizer_config": asdict(self.tokenizer_config),
+            "architecture": "deterministic_spatial_online_dual", "tokenizer_config": asdict(self.tokenizer_config),
             "policy_config": asdict(self.policy_config), "state_dict": self.state_dict(),
         }
 
@@ -917,8 +994,8 @@ def load_online_dual(
 ) -> tuple[OnlineDualToken, DynamicDualVQVAE]:
     """Load an online-dual checkpoint plus its frozen tokenizer twin.
 
-    The tokenizer (encoder + codebooks + its own decoder machinery) is
-    rebuilt from the embedded config so oracle encoding can reuse it.
+    The tokenizer (intent encoder plus its lightweight decoder machinery)
+    is rebuilt from the embedded config so oracle encoding can reuse it.
     Checkpoints written after the twin-weight fix carry the twin's own
     state_dict ("twin_state_dict"); older checkpoints fall back to a
     tokenizer_event.pt beside the checkpoint (the SFT source-run tokenizer
@@ -927,20 +1004,19 @@ def load_online_dual(
     gets an explicit warning instead of silent garbage.
     """
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "online_dual_two_cnn_gaussian":
+    if checkpoint.get("architecture") != "deterministic_spatial_online_dual":
         raise ValueError(
-            "expected an online_dual_two_cnn_gaussian checkpoint; mean-only "
-            "online checkpoints must be reinitialized from freshly trained "
-            "Gaussian policy weights"
+            "expected a deterministic_spatial_online_dual checkpoint; incompatible online "
+            "architectures are incompatible, retrain from the tokenizer"
         )
     if not any(key.startswith("policy_termination_head.") for key in checkpoint["state_dict"]):
         raise ValueError("online_dual checkpoint predates policy-side termination; rerun SFT")
-    if not any(key.startswith("latent_logstd_head.") for key in checkpoint["state_dict"]):
-        raise ValueError("online_dual checkpoint has no policy distribution head; rerun train-policy")
+    if not any(key.startswith("latent_head.projection.") for key in checkpoint["state_dict"]):
+        raise ValueError("online_dual checkpoint has no deterministic latent head; rerun train-policy")
     tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
     policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
     system = OnlineDualToken(tokenizer, policy)
-    system.load_state_dict(checkpoint["state_dict"], strict=False)
+    system.load_state_dict(checkpoint["state_dict"], strict=True)
     _restore_twin_weights(tokenizer, checkpoint, path)
     return system.to(device).eval(), tokenizer.to(device).eval()
 
@@ -957,52 +1033,40 @@ def _restore_twin_weights(
     warning that the twin stays random.
     """
     weights = checkpoint.get("twin_state_dict")
-    if weights is not None:
-        source = "checkpoint"
-    else:
+    if weights is None:
         import os
         external = os.path.join(os.path.dirname(str(path)), "tokenizer_event.pt")
         if not os.path.exists(external):
             raise ValueError(f"no twin_state_dict in {path} and no tokenizer_event.pt beside it")
         external_checkpoint = torch.load(external, map_location=device, weights_only=True)
-        if external_checkpoint.get("architecture") != "dynamic_dual":
-            raise ValueError(f"expected a dynamic_dual tokenizer: {external}")
+        if external_checkpoint.get("architecture") != "deterministic_spatial_tokenizer":
+            raise ValueError(f"expected a freshly trained deterministic tokenizer: {external}")
         weights = external_checkpoint["state_dict"]
-        source = external
-    missing, unexpected = tokenizer.load_state_dict(weights, strict=False)
-    if any("low_level_gru" in name for name in missing):
-        # Same backfill as load_dynamic_tokenizer: pre-online-learning
-        # tokenizers predate the low GRU; copy the shared GRU weights.
-        tokenizer.low_level_gru.load_state_dict(tokenizer.shared_context.gru.state_dict())
+    tokenizer.load_state_dict(weights, strict=True)
 
 
 def load_dynamic_tokenizer(path: str, device: torch.device | str = "cpu") -> DynamicDualVQVAE:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "dynamic_dual":
-        raise ValueError("expected a dynamic_dual tokenizer checkpoint")
+    if checkpoint.get("architecture") != "deterministic_spatial_tokenizer":
+        raise ValueError(
+            "expected a deterministic_spatial_tokenizer checkpoint; incompatible tokenizer "
+            "decoders are incompatible and must be retrained"
+        )
     model = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["config"]))
-    # Pre-online-learning checkpoints predate the low-level GRU and legacy
-    # tokenizer termination head; initialize those from the shared GRU and a
-    # fresh head respectively.
-    missing, unexpected = model.load_state_dict(checkpoint["state_dict"], strict=False)
-    if any("low_level_gru" in name for name in missing):
-        # Constructor copied the then-random shared GRU; re-copy after the
-        # checkpoint overwrote it. The termination head keeps its fresh init
-        # (bias -1.0), which SFT then tunes.
-        model.low_level_gru.load_state_dict(model.shared_context.gru.state_dict())
+    model.load_state_dict(checkpoint["state_dict"], strict=True)
     return model.to(device).eval()
 
 
 def load_dynamic_policy(path: str, device: torch.device | str = "cpu") -> RecurrentDualTokenPolicy:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "dynamic_dual_gaussian_policy":
+    if checkpoint.get("architecture") != "deterministic_spatial_policy":
         raise ValueError(
-            "expected a dynamic_dual_gaussian_policy checkpoint; mean-only policy "
-            "checkpoints cannot be resumed or evaluated, rerun train-policy"
+            "expected a deterministic_spatial_policy checkpoint; incompatible "
+            "policies have no issuance planner, rerun train-policy"
         )
     state_dict = checkpoint.get("state_dict", {})
-    if not any(key.startswith("latent_logstd_head.") for key in state_dict):
-        raise ValueError("policy checkpoint has no latent distribution head; rerun train-policy")
+    if not any(key.startswith("latent_head.projection.") for key in state_dict):
+        raise ValueError("policy checkpoint has no deterministic latent head; rerun train-policy")
     model = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["config"]))
     model.load_state_dict(state_dict)
     return model.to(device).eval()

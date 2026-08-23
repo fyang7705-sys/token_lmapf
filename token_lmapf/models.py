@@ -654,11 +654,13 @@ class TokenPolicy(nn.Module):
 
 def load_tokenizer(path: str, device: torch.device | str = "cpu") -> ConditionalVQVAE:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") == "dynamic_dual" or checkpoint.get("config", {}).get("architecture") == "dynamic_dual":
-        from .dynamic_models import DynamicDualVQVAE, DynamicTokenizerConfig
-        model = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["config"]))
-        model.load_state_dict(checkpoint["state_dict"])
-        return model.to(device).eval()
+    if checkpoint.get("architecture") == "deterministic_spatial_tokenizer":
+        from .dynamic_models import load_dynamic_tokenizer
+        return load_dynamic_tokenizer(path, device)
+    if checkpoint.get("architecture") in {
+        "dynamic_dual", "asymmetric_intent_tokenizer_v1", "asymmetric_spatial_tokenizer_v2",
+    }:
+        raise ValueError("legacy dynamic tokenizer is incompatible; retrain the tokenizer")
     model = ConditionalVQVAE(TokenizerConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()
@@ -666,11 +668,14 @@ def load_tokenizer(path: str, device: torch.device | str = "cpu") -> Conditional
 
 def load_policy(path: str, device: torch.device | str = "cpu") -> TokenPolicy:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") == "dynamic_dual" or checkpoint.get("config", {}).get("architecture") == "dynamic_dual":
-        from .dynamic_models import DynamicPolicyConfig, RecurrentDualTokenPolicy
-        model = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["config"]))
-        model.load_state_dict(checkpoint["state_dict"])
-        return model.to(device).eval()
+    if checkpoint.get("architecture") == "deterministic_spatial_policy":
+        from .dynamic_models import load_dynamic_policy
+        return load_dynamic_policy(path, device)
+    if checkpoint.get("architecture") in {
+        "dynamic_dual_gaussian_policy", "decision_spatial_gaussian_policy_v1",
+        "decision_spatial_gaussian_policy_v2",
+    } or str(checkpoint.get("architecture", "")).startswith("dynamic_dual"):
+        raise ValueError("legacy dynamic policy is incompatible; rerun train-policy")
     model = TokenPolicy(PolicyConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()
