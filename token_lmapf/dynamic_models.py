@@ -385,10 +385,56 @@ class DynamicDualVQVAE(nn.Module):
 
 @dataclass(frozen=True)
 class DynamicPolicyConfig:
-    architecture: str = "dynamic_dual"
+    architecture: str = "dynamic_dual_gaussian_policy"
     cvae_latent_dim: int = 32
     hidden_dim: int = 256
     dropout: float = 0.1
+
+
+def gaussian_kl_expert_to_policy(
+    expert_mean: torch.Tensor,
+    expert_logvar: torch.Tensor,
+    policy_mean: torch.Tensor,
+    policy_logstd: torch.Tensor,
+) -> torch.Tensor:
+    """Elementwise KL(q_expert || p_policy) for diagonal Gaussians."""
+    policy_logstd = policy_logstd.clamp(-4.0, 2.0)
+    policy_var = (2.0 * policy_logstd).exp()
+    expert_var = expert_logvar.exp()
+    return 0.5 * (
+        2.0 * policy_logstd - expert_logvar
+        + (expert_var + (expert_mean - policy_mean).square()) / policy_var
+        - 1.0
+    )
+
+
+def persistent_sampled_latents(
+    candidate_latents: torch.Tensor,
+    termination_logits: torch.Tensor,
+    covered: torch.Tensor,
+    stop_threshold: float,
+) -> torch.Tensor:
+    """Hold a sampled token until the current tick requests pre-action renewal."""
+    batch, ticks = covered.shape
+    active_rows: list[torch.Tensor] = []
+    for batch_index in range(batch):
+        active = None
+        row: list[torch.Tensor] = []
+        for tick in range(ticks):
+            candidate = candidate_latents[batch_index, tick]
+            if not bool(covered[batch_index, tick]):
+                row.append(candidate * 0.0)
+                continue
+            if active is None:
+                active = candidate
+            else:
+                probability = torch.sigmoid(termination_logits[batch_index, tick])
+                hard = (probability >= float(stop_threshold)).to(probability.dtype)
+                gate = hard + probability - probability.detach()
+                active = gate * candidate + (1.0 - gate) * active
+            row.append(active)
+        active_rows.append(torch.stack(row, 0))
+    return torch.stack(active_rows, 0)
 
 
 class RecurrentDualTokenPolicy(nn.Module):
@@ -396,7 +442,11 @@ class RecurrentDualTokenPolicy(nn.Module):
         super().__init__()
         self.config = config
         self.shared_context = SharedRecurrentContext(config.hidden_dim)
-        self.latent_head = nn.Sequential(
+        self.latent_mean_head = nn.Sequential(
+            nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim), nn.GELU(),
+            nn.Dropout(config.dropout), nn.Linear(config.hidden_dim, config.cvae_latent_dim),
+        )
+        self.latent_logstd_head = nn.Sequential(
             nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim), nn.GELU(),
             nn.Dropout(config.dropout), nn.Linear(config.hidden_dim, config.cvae_latent_dim),
         )
@@ -411,16 +461,20 @@ class RecurrentDualTokenPolicy(nn.Module):
             self.shared_context.unroll(context_sequence, hidden, burn_in)
             if context_sequence is not None else self.shared_context(patch, dynamic, distance, hidden)[0]
         )
-        latent = self.latent_head(state)
+        mean = self.latent_mean_head(state)
+        logstd = self.latent_logstd_head(state).clamp(-4.0, 2.0)
         if return_state:
-            return latent, state, self.stop_head(state).squeeze(-1)
-        return latent
+            return mean, logstd, state, self.stop_head(state).squeeze(-1)
+        return mean, logstd
 
     def checkpoint(self) -> dict:
         return {"architecture": self.config.architecture, "config": asdict(self.config), "state_dict": self.state_dict()}
 
 
-def policy_from_tokenizer(tokenizer: DynamicDualVQVAE, dropout: float = 0.1) -> RecurrentDualTokenPolicy:
+def policy_from_tokenizer(
+    tokenizer: DynamicDualVQVAE,
+    dropout: float = 0.1,
+) -> RecurrentDualTokenPolicy:
     config = DynamicPolicyConfig(
         cvae_latent_dim=tokenizer.config.cvae_latent_dim,
         hidden_dim=tokenizer.config.hidden_dim,
@@ -448,7 +502,8 @@ class OnlineDualToken(nn.Module):
         # policy that trained GRU_H and the latent head.
         self.policy_backbone = _copy_module(policy.shared_context.backbone)
         self.gru_h = _copy_module(policy.shared_context.gru)
-        self.latent_head = _copy_module(policy.latent_head)
+        self.latent_mean_head = _copy_module(policy.latent_mean_head)
+        self.latent_logstd_head = _copy_module(policy.latent_logstd_head)
         # Low branch: visual features remain compatible with the tokenizer
         # decoder that executes a latent as primitive actions.
         self.decoder_backbone = _copy_module(tokenizer.shared_context.backbone)
@@ -478,7 +533,7 @@ class OnlineDualToken(nn.Module):
     def advance(
         self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
         h: torch.Tensor | None = None, l: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Advance both GRUs; return the low-level decoder spatial feature."""
         visual_input = torch.cat((patch, dynamic, distance), 1)
         policy_spatial = self.policy_backbone(visual_input)
@@ -491,9 +546,10 @@ class OnlineDualToken(nn.Module):
             l = torch.zeros_like(decoder_pooled)
         h = self.gru_h(policy_pooled, h)
         l = self.gru_l(decoder_pooled, l)
-        latent = self.latent_head(h)
+        latent_mean = self.latent_mean_head(h)
+        latent_logstd = self.latent_logstd_head(h).clamp(-4.0, 2.0)
         termination_logit = self.policy_termination_head(h).squeeze(-1)
-        return latent, termination_logit, h, l, decoder_spatial
+        return latent_mean, latent_logstd, termination_logit, h, l, decoder_spatial
 
     def decode(
         self, spatial: torch.Tensor, latent: torch.Tensor, low_state: torch.Tensor,
@@ -603,8 +659,9 @@ class OnlineDualToken(nn.Module):
         if len(rows):
             label_source = latents.reshape(batch * ticks, -1)
             state = h_states.reshape(batch * ticks, -1)
-            # policy_source = self.latent_head(state)
-            policy_source = self.latent_head(state).detach()
+            policy_mean = self.latent_mean_head(state)
+            policy_logstd = self.latent_logstd_head(state).clamp(-4.0, 2.0)
+            policy_source = (policy_mean + policy_logstd.exp() * torch.randn_like(policy_mean)).detach()
             zero_source = torch.zeros_like(label_source)
             random_source = torch.randn_like(label_source)
             decode_source = torch.zeros_like(label_source)
@@ -667,7 +724,7 @@ class OnlineDualToken(nn.Module):
         high_loss = high_accuracy = start_count = 0
         if len(start_rows):
             state = h_states.reshape(batch * ticks, -1).index_select(0, start_rows)
-            predicted_latent = self.latent_head(state)
+            predicted_latent = self.latent_mean_head(state)
             targets = latents.reshape(batch * ticks, -1).index_select(0, start_rows)
             high_loss = F.mse_loss(predicted_latent, targets)
             high_accuracy = F.cosine_similarity(predicted_latent, targets, dim=-1).mean()
@@ -701,6 +758,7 @@ class OnlineDualToken(nn.Module):
         behavior_action_weight: float = 1.0,
         termination_duration_weight: float = 0.1,
         stop_threshold: float = 0.5,
+        epsilon: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Jointly train persistent latents and termination from RHCR actions."""
         batch, ticks = frames.shape[:2]
@@ -723,33 +781,18 @@ class OnlineDualToken(nn.Module):
             l_states.append(l)
         h_states_t = torch.stack(h_states, 1)
         l_states_t = torch.stack(l_states, 1)
-        candidate_latents = self.latent_head(h_states_t)
+        candidate_means = self.latent_mean_head(h_states_t)
+        candidate_logstd = self.latent_logstd_head(h_states_t).clamp(-4.0, 2.0)
+        if epsilon is None:
+            epsilon = torch.randn_like(candidate_means)
+        elif epsilon.shape != candidate_means.shape:
+            raise ValueError("policy IL epsilon must match the candidate latent shape")
+        candidate_latents = candidate_means + candidate_logstd.exp() * epsilon
         termination_logits = self.policy_termination_head(h_states_t).squeeze(-1)
 
-        active_rows: list[torch.Tensor] = []
-        for batch_index in range(batch):
-            active = None
-            previous_tick = None
-            row: list[torch.Tensor] = []
-            for tick in range(ticks):
-                candidate = candidate_latents[batch_index, tick]
-                if not bool(covered[batch_index, tick]):
-                    row.append(candidate * 0.0)
-                    continue
-                if active is None:
-                    active = candidate
-                else:
-                    assert previous_tick is not None
-                    probability = torch.sigmoid(
-                        termination_logits[batch_index, previous_tick]
-                    )
-                    hard = (probability >= float(stop_threshold)).to(probability.dtype)
-                    gate = hard + probability - probability.detach()
-                    active = gate * candidate + (1.0 - gate) * active
-                row.append(active)
-                previous_tick = tick
-            active_rows.append(torch.stack(row, 0))
-        active_latents = torch.stack(active_rows, 0)
+        active_latents = persistent_sampled_latents(
+            candidate_latents, termination_logits, covered, stop_threshold,
+        )
 
         covered_rows = torch.nonzero(covered.reshape(-1)).squeeze(-1)
         logits = self.decode(
@@ -765,6 +808,8 @@ class OnlineDualToken(nn.Module):
 
         segment_action_losses = []
         duration_losses = []
+        duration_logits_all = []
+        duration_targets_all = []
         first_matches = []
         exact_matches = []
         endpoint_matches = []
@@ -792,17 +837,18 @@ class OnlineDualToken(nn.Module):
             expert_endpoint = deltas.index_select(0, segment_actions).sum(0)
             endpoint_matches.append((predicted_endpoint == expert_endpoint).all())
 
-            segment_termination = termination_logits[batch_index, start:end]
-            stop_loss = F.binary_cross_entropy_with_logits(
-                segment_termination[-1:], torch.ones_like(segment_termination[-1:]),
-            )
-            if length > 1:
-                continue_loss = F.binary_cross_entropy_with_logits(
-                    segment_termination[:-1], torch.zeros_like(segment_termination[:-1]),
-                )
-                duration_losses.append(continue_loss + stop_loss)
-            else:
-                duration_losses.append(stop_loss)
+            # Pre-action renewal convention: the issuance tick has no prior
+            # token to terminate. Continue on the next length-1 action ticks,
+            # then renew on the frame immediately after the segment.
+            segment_termination = termination_logits[batch_index, start + 1 : end + 1]
+            segment_targets = termination[batch_index, start + 1 : end + 1]
+            if int(segment_termination.numel()) != length:
+                raise ValueError("policy IL branch lacks its post-segment boundary frame")
+            duration_losses.append(F.binary_cross_entropy_with_logits(
+                segment_termination, segment_targets,
+            ))
+            duration_logits_all.append(segment_termination)
+            duration_targets_all.append(segment_targets)
 
         behavior_action_loss = torch.stack(segment_action_losses).mean()
         termination_duration_loss = torch.stack(duration_losses).mean()
@@ -812,18 +858,22 @@ class OnlineDualToken(nn.Module):
         )
         action_targets = actions.reshape(-1).index_select(0, covered_rows)
         predicted_actions_all = logits.argmax(-1)
-        termination_rows = termination_logits.reshape(-1).index_select(0, covered_rows)
-        termination_targets = termination.reshape(-1).index_select(0, covered_rows) > 0.5
+        termination_rows = torch.cat(duration_logits_all)
+        termination_targets = torch.cat(duration_targets_all) > 0.5
         termination_hard = torch.sigmoid(termination_rows) >= float(stop_threshold)
 
         predicted_durations: list[int] = []
-        for batch_index in range(batch):
-            duration = 0
-            for tick in torch.nonzero(covered[batch_index]).squeeze(-1).tolist():
-                duration += 1
+        for pair in start_pairs:
+            batch_index, start = int(pair[0]), int(pair[1])
+            length = int(segment_lengths[batch_index, start])
+            end = start + length
+            duration = 1  # the issuance tick's action
+            for tick in range(start + 1, end + 1):
                 if bool(torch.sigmoid(termination_logits[batch_index, tick]) >= float(stop_threshold)):
                     predicted_durations.append(duration)
                     duration = 0
+                if tick < end:
+                    duration += 1
             if duration:
                 predicted_durations.append(duration)
         predicted_mean_duration = termination_logits.new_tensor(
@@ -851,7 +901,7 @@ class OnlineDualToken(nn.Module):
 
     def checkpoint(self) -> dict:
         return {
-            "architecture": "online_dual_two_cnn", "tokenizer_config": asdict(self.tokenizer_config),
+            "architecture": "online_dual_two_cnn_gaussian", "tokenizer_config": asdict(self.tokenizer_config),
             "policy_config": asdict(self.policy_config), "state_dict": self.state_dict(),
         }
 
@@ -877,14 +927,16 @@ def load_online_dual(
     gets an explicit warning instead of silent garbage.
     """
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "online_dual_two_cnn":
+    if checkpoint.get("architecture") != "online_dual_two_cnn_gaussian":
         raise ValueError(
-            "expected an online_dual_two_cnn checkpoint; legacy single-CNN "
-            "online checkpoints must be reinitialized from tokenizer_event.pt "
-            "and policy_event.pt"
+            "expected an online_dual_two_cnn_gaussian checkpoint; mean-only "
+            "online checkpoints must be reinitialized from freshly trained "
+            "Gaussian policy weights"
         )
     if not any(key.startswith("policy_termination_head.") for key in checkpoint["state_dict"]):
         raise ValueError("online_dual checkpoint predates policy-side termination; rerun SFT")
+    if not any(key.startswith("latent_logstd_head.") for key in checkpoint["state_dict"]):
+        raise ValueError("online_dual checkpoint has no policy distribution head; rerun train-policy")
     tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
     policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
     system = OnlineDualToken(tokenizer, policy)
@@ -943,8 +995,14 @@ def load_dynamic_tokenizer(path: str, device: torch.device | str = "cpu") -> Dyn
 
 def load_dynamic_policy(path: str, device: torch.device | str = "cpu") -> RecurrentDualTokenPolicy:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "dynamic_dual":
-        raise ValueError("expected a dynamic_dual policy checkpoint")
+    if checkpoint.get("architecture") != "dynamic_dual_gaussian_policy":
+        raise ValueError(
+            "expected a dynamic_dual_gaussian_policy checkpoint; mean-only policy "
+            "checkpoints cannot be resumed or evaluated, rerun train-policy"
+        )
+    state_dict = checkpoint.get("state_dict", {})
+    if not any(key.startswith("latent_logstd_head.") for key in state_dict):
+        raise ValueError("policy checkpoint has no latent distribution head; rerun train-policy")
     model = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["config"]))
-    model.load_state_dict(checkpoint["state_dict"])
+    model.load_state_dict(state_dict)
     return model.to(device).eval()

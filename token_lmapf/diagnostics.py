@@ -86,7 +86,7 @@ def diagnose(run_dir: Path, method: str, device: torch.device, top_k: int = 10) 
         )
         geometry_labels, coordination_labels = encoded[2], encoded[5]
         labels = tokenizer.join_codes(geometry_labels, coordination_labels)
-        logits, _, _ = policy(
+        logits, _, _, _ = policy(
             patch, goal_delta, dynamic, distance, context_sequence=sequence, burn_in=burn_in,
             return_state=True,
         )

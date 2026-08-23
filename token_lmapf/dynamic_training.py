@@ -16,6 +16,7 @@ from .dynamic_models import (
     DynamicDualVQVAE,
     DynamicTokenizerConfig,
     RecurrentDualTokenPolicy,
+    gaussian_kl_expert_to_policy,
     policy_from_tokenizer,
 )
 from .constants import ACTION_TO_DELTA
@@ -272,7 +273,8 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
                 )
             }
             self.samples: list[dict[str, torch.Tensor]] = []
-            self.latents: torch.Tensor | None = None
+            self.posterior_mean: torch.Tensor | None = None
+            self.posterior_logvar: torch.Tensor | None = None
             return
         if persistent_path.exists():
             with np.load(persistent_path, allow_pickle=False) as cached:
@@ -285,7 +287,8 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
                     self._persistent_path = persistent_path
                     self._persistent_chunk_offsets = np.asarray(cached["chunk_offsets"], dtype=np.int64)
                     self.samples = []
-                    self.latents: torch.Tensor | None = None
+                    self.posterior_mean: torch.Tensor | None = None
+                    self.posterior_logvar: torch.Tensor | None = None
                     return
                 frames = cached["frames"]
                 valid_ticks = cached["valid_ticks"]
@@ -305,7 +308,8 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
                 }
                 for index in range(frames.shape[0])
             ]
-            self.latents: torch.Tensor | None = None
+            self.posterior_mean: torch.Tensor | None = None
+            self.posterior_logvar: torch.Tensor | None = None
             return
         by_agent: dict[tuple[str, int], list[int]] = {}
         for index, (episode, agent) in enumerate(zip(segments.episode_ids, segments.agent_ids)):
@@ -363,7 +367,8 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
                 "stop_labels": stop_labels,
                 "stop_valid": stop_valid,
             })
-        self.latents: torch.Tensor | None = None
+        self.posterior_mean: torch.Tensor | None = None
+        self.posterior_logvar: torch.Tensor | None = None
 
     def raw_item(self, index: int) -> dict[str, torch.Tensor]:
         if self._persistent_path is not None:
@@ -421,11 +426,15 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
             "stop_valid": torch.from_numpy(valid & (np.arange(valid.shape[0]) > 0)),
         }
 
-    def set_latents(self, latents: torch.Tensor) -> None:
+    def set_expert_distribution(
+        self, posterior_mean: torch.Tensor, posterior_logvar: torch.Tensor,
+    ) -> None:
         first = self.raw_item(0)
-        if latents.shape[:2] != (len(self), first["frames"].shape[0]):
-            raise ValueError("persistent policy latent tensor has incompatible shape")
-        self.latents = latents.cpu()
+        expected = (len(self), first["frames"].shape[0])
+        if posterior_mean.shape[:2] != expected or posterior_logvar.shape != posterior_mean.shape:
+            raise ValueError("persistent policy posterior tensors have incompatible shapes")
+        self.posterior_mean = posterior_mean.cpu()
+        self.posterior_logvar = posterior_logvar.cpu()
 
     def __len__(self) -> int:
         return (
@@ -438,8 +447,9 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
         item = dict(self.raw_item(index))
         # Worker copies deliberately do not receive the large latent target
         # tensor. The main process gathers it by index after prefetching.
-        if self.latents is not None:
-            item["latent"] = self.latents[index]
+        if self.posterior_mean is not None:
+            item["posterior_mean"] = self.posterior_mean[index]
+            item["posterior_logvar"] = self.posterior_logvar[index]
         item["index"] = torch.tensor(index, dtype=torch.long)
         return item
 
@@ -448,7 +458,14 @@ class PersistentPolicyDataset(torch.utils.data.Dataset):
         state = self.__dict__.copy()
         state["_persistent_archive"] = None
         state["_persistent_chunk_cache"] = {}
-        state["latents"] = None
+        state["posterior_mean"] = None
+        state["posterior_logvar"] = None
+        # All worker reads come from the persistent archive. Keeping the
+        # original SegmentDataset would replicate its dense arrays in every
+        # spawned Windows worker.
+        if state.get("_persistent_path") is not None:
+            state["segments"] = None
+            state["_fields"] = {}
         return state
 
     def training_indices(self, seed: int) -> np.ndarray:
@@ -505,6 +522,42 @@ def _persistent_stop_pos_weight(dataset: PersistentPolicyDataset) -> float:
     return float(total - positives) / max(float(positives), 1.0)
 
 
+def _offline_policy_objective(
+    model: RecurrentDualTokenPolicy,
+    states: torch.Tensor,
+    reference_states: torch.Tensor,
+    segment_starts: torch.Tensor,
+    expert_means: torch.Tensor,
+    expert_logvars: torch.Tensor,
+    stop_labels: torch.Tensor,
+    stop_valid: torch.Tensor,
+    *,
+    stop_pos_weight: float,
+    stop_weight: float = 0.5,
+    context_anchor_weight: float = 0.01,
+) -> dict[str, torch.Tensor]:
+    """Pure offline train-policy loss; intentionally has no action input."""
+    policy_means = model.latent_mean_head(states)
+    policy_logstds = model.latent_logstd_head(states).clamp(-4.0, 2.0)
+    latent_kl = gaussian_kl_expert_to_policy(
+        expert_means[segment_starts], expert_logvars[segment_starts],
+        policy_means[segment_starts], policy_logstds[segment_starts],
+    ).sum(-1).mean()
+    stop_logits = model.stop_head(states).squeeze(-1)
+    stop_loss = F.binary_cross_entropy_with_logits(
+        stop_logits[stop_valid], stop_labels[stop_valid],
+        pos_weight=torch.tensor(float(stop_pos_weight), device=states.device),
+    )
+    context_anchor = F.mse_loss(states, reference_states)
+    return {
+        "loss": latent_kl + float(stop_weight) * stop_loss
+        + float(context_anchor_weight) * context_anchor,
+        "latent_kl": latent_kl,
+        "stop_loss": stop_loss,
+        "context_anchor": context_anchor,
+    }
+
+
 @torch.no_grad()
 def _expert_latents(
     tokenizer: DynamicDualVQVAE, segments: SegmentDataset, cfg: dict,
@@ -525,18 +578,19 @@ def _expert_latents(
 
 
 @torch.no_grad()
-def _persistent_expert_latents(
+def _persistent_expert_distributions(
     tokenizer: DynamicDualVQVAE,
     dataset: PersistentPolicyDataset,
     batch_size: int,
     device: torch.device,
     *,
     desc: str | None = None,
-) -> torch.Tensor:
-    """Encode every expert segment under the same persistent history as deployment."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode each complete expert segment as a posterior diagonal Gaussian."""
     tokenizer.eval()
     steps = dataset.raw_item(0)["frames"].shape[0]
-    output = torch.zeros(len(dataset), steps, tokenizer.config.cvae_latent_dim)
+    means = torch.zeros(len(dataset), steps, tokenizer.config.cvae_latent_dim)
+    logvars = torch.zeros_like(means)
     starts = range(0, len(dataset), int(batch_size))
     if desc is not None:
         starts = tqdm(starts, total=math.ceil(len(dataset) / int(batch_size)), desc=desc, leave=False)
@@ -548,15 +602,72 @@ def _persistent_expert_latents(
         lengths = torch.stack([item["segment_lengths"] for item in items]).to(device)
         _, states = tokenizer.shared_context.unroll(frames, return_states=True)
         starts = torch.nonzero(lengths > 0)
-        targets = torch.zeros(len(indices), steps, tokenizer.config.cvae_latent_dim, device=device)
+        batch_means = torch.zeros(len(indices), steps, tokenizer.config.cvae_latent_dim, device=device)
+        batch_logvars = torch.zeros_like(batch_means)
         if len(starts):
             context = states[starts[:, 0], starts[:, 1]]
             segment_actions = actions[starts[:, 0], starts[:, 1]]
             segment_lengths = lengths[starts[:, 0], starts[:, 1]]
-            mean, _ = tokenizer.cvae_encoder(context, segment_actions, segment_lengths)
-            targets[starts[:, 0], starts[:, 1]] = mean
-        output[lo : lo + len(indices)] = targets.cpu()
-    return output
+            mean, logvar = tokenizer.cvae_encoder(context, segment_actions, segment_lengths)
+            batch_means[starts[:, 0], starts[:, 1]] = mean
+            batch_logvars[starts[:, 0], starts[:, 1]] = logvar
+        means[lo : lo + len(indices)] = batch_means.cpu()
+        logvars[lo : lo + len(indices)] = batch_logvars.cpu()
+    return means, logvars
+
+
+def _frozen_decoder_trajectory(
+    tokenizer: DynamicDualVQVAE,
+    frames: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return deployment-side decoder spatial features and persistent GRU-L states."""
+    batch, ticks = frames.shape[:2]
+    with torch.no_grad():
+        flat_spatial = tokenizer.shared_context.backbone(
+            frames.reshape(batch * ticks, *frames.shape[2:])
+        )
+        spatial = flat_spatial.reshape(batch, ticks, *flat_spatial.shape[1:])
+        pooled = spatial.mean(dim=(3, 4))
+        state = torch.zeros(
+            batch, tokenizer.config.hidden_dim, device=frames.device, dtype=pooled.dtype,
+        )
+        states = []
+        for tick in range(ticks):
+            state = tokenizer.shared_context.gru(pooled[:, tick], state)
+            states.append(state)
+    return spatial, torch.stack(states, 1)
+
+
+def _persistent_behavior_logits(
+    tokenizer: DynamicDualVQVAE,
+    decoder_spatial: torch.Tensor,
+    decoder_states: torch.Tensor,
+    latents: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Decode all expert segments through the exact frozen deployment-side path."""
+    start_rows = torch.nonzero(starts)
+    if not len(start_rows):
+        raise ValueError("persistent policy batch contains no expert segment")
+    segment_lengths = lengths[start_rows[:, 0], start_rows[:, 1]]
+    max_length = int(segment_lengths.max())
+    offsets = torch.arange(max_length, device=latents.device)
+    segment_ticks = (start_rows[:, 1, None] + offsets[None]).clamp_max(
+        decoder_states.shape[1] - 1
+    )
+    batch_rows = start_rows[:, 0, None].expand_as(segment_ticks)
+    selected_spatial = decoder_spatial[batch_rows, segment_ticks]
+    selected_states = decoder_states[batch_rows, segment_ticks]
+    segment_latents = latents[start_rows[:, 0], start_rows[:, 1]]
+    expanded_latents = segment_latents[:, None].expand(-1, max_length, -1)
+    logits = tokenizer.latent_decoder(
+        selected_spatial.flatten(0, 1),
+        selected_states.flatten(0, 1),
+        expanded_latents.flatten(0, 1),
+    ).reshape(len(start_rows), max_length, -1)
+    mask = offsets[None] < segment_lengths[:, None]
+    return logits, start_rows, segment_lengths, mask
 
 
 def _persistent_policy_metrics(
@@ -567,17 +678,20 @@ def _persistent_policy_metrics(
     device: torch.device,
     *,
     stop_pos_weight: float,
-    stop_selection_weight: float,
+    stop_selection_weight: float = 0.1,
+    epsilon_seed: int = 91_337,
     desc: str | None = None,
 ) -> dict[str, float]:
-    """Closed-history offline metrics with the deployed persistent GRU state."""
+    """Evaluate posterior matching and sampled decoding with fixed epsilon."""
     model.eval(); tokenizer.eval()
-    latent_mse_sum = latent_cos_sum = 0.0
+    kl_sum = mean_mse_sum = mean_cos_sum = 0.0
+    expert_std_sum = policy_std_sum = sample_norm_sum = 0.0
     segment_count = action_total = action_correct = first_correct = exact = endpoint_correct = 0
     stop_loss_sum = stop_total = stop_correct = stop_tp = stop_fp = stop_fn = 0
     predicted_durations: list[int] = []
     expert_durations: list[int] = []
     deltas = torch.tensor([ACTION_TO_DELTA[i] for i in range(len(ACTION_TO_DELTA))], device=device)
+    generator = torch.Generator(device=device).manual_seed(int(epsilon_seed))
     with torch.no_grad():
         starts = range(0, len(dataset), int(batch_size))
         if desc is not None:
@@ -591,32 +705,42 @@ def _persistent_policy_metrics(
             starts = torch.stack([item["segment_starts"] for item in items]).to(device)
             stop_labels = torch.stack([item["stop_labels"] for item in items]).to(device)
             stop_valid = torch.stack([item["stop_valid"] for item in items]).to(device)
-            targets = dataset.latents[lo : lo + len(indices)].to(device)
+            if dataset.posterior_mean is None or dataset.posterior_logvar is None:
+                raise ValueError("expert posterior distribution was not prepared")
+            expert_means = dataset.posterior_mean[lo : lo + len(indices)].to(device)
+            expert_logvars = dataset.posterior_logvar[lo : lo + len(indices)].to(device)
             _, states = model.shared_context.unroll(frames, return_states=True)
-            predicted_latents = model.latent_head(states)
+            policy_means = model.latent_mean_head(states)
+            policy_logstds = model.latent_logstd_head(states).clamp(-4.0, 2.0)
+            decoder_spatial, decoder_states = _frozen_decoder_trajectory(tokenizer, frames)
             start_rows = torch.nonzero(starts)
-            predicted_start = predicted_latents[start_rows[:, 0], start_rows[:, 1]]
-            target_start = targets[start_rows[:, 0], start_rows[:, 1]]
-            latent_mse_sum += float(F.mse_loss(predicted_start, target_start, reduction="sum"))
-            latent_cos_sum += float(F.cosine_similarity(predicted_start, target_start, dim=-1).sum())
+            policy_mean = policy_means[start_rows[:, 0], start_rows[:, 1]]
+            policy_logstd = policy_logstds[start_rows[:, 0], start_rows[:, 1]]
+            expert_mean = expert_means[start_rows[:, 0], start_rows[:, 1]]
+            expert_logvar = expert_logvars[start_rows[:, 0], start_rows[:, 1]]
+            kl_sum += float(gaussian_kl_expert_to_policy(
+                expert_mean, expert_logvar, policy_mean, policy_logstd,
+            ).sum(-1).sum())
+            mean_mse_sum += float((policy_mean - expert_mean).square().mean(-1).sum())
+            mean_cos_sum += float(F.cosine_similarity(policy_mean, expert_mean, dim=-1).sum())
+            expert_std_sum += float((0.5 * expert_logvar).exp().mean(-1).sum())
+            policy_std_sum += float(policy_logstd.exp().mean(-1).sum())
             segment_count += int(len(start_rows))
-            segment_lengths = lengths[start_rows[:, 0], start_rows[:, 1]]
-            max_length = int(segment_lengths.max())
-            offsets = torch.arange(max_length, device=device)
-            # Padding is gathered before the action mask is applied. Clamp
-            # only those padded positions at the tail of an episode; valid
-            # positions remain unchanged and the mask discards the padding.
-            segment_ticks = (start_rows[:, 1, None] + offsets[None]).clamp_max(
-                frames.shape[1] - 1
+            epsilon = torch.randn(
+                policy_mean.shape, device=device, dtype=policy_mean.dtype, generator=generator,
             )
-            batch_rows = start_rows[:, 0, None].expand_as(segment_ticks)
-            decode_frames = frames[batch_rows, segment_ticks]
-            decode_states = states[batch_rows, segment_ticks]
-            decode_latents = predicted_latents[start_rows[:, 0], start_rows[:, 1]]
-            logits = tokenizer.decode_steps(decode_frames, decode_states, decode_latents)
+            sampled_start = policy_mean + policy_logstd.exp() * epsilon
+            sample_norm_sum += float(sampled_start.norm(dim=-1).sum())
+            sampled_sequence_latents = policy_means.clone()
+            sampled_sequence_latents[start_rows[:, 0], start_rows[:, 1]] = sampled_start
+            logits, start_rows, segment_lengths, mask = _persistent_behavior_logits(
+                tokenizer, decoder_spatial, decoder_states,
+                sampled_sequence_latents, starts, lengths,
+            )
+            max_length = logits.shape[1]
+            offsets = torch.arange(max_length, device=device)
             predicted_actions = logits.argmax(-1)
             expert_actions = actions[start_rows[:, 0], start_rows[:, 1], :max_length]
-            mask = offsets[None] < segment_lengths[:, None]
             matches = predicted_actions == expert_actions
             first_correct += int(matches[:, 0].sum())
             action_correct += int((matches & mask).sum())
@@ -643,13 +767,14 @@ def _persistent_policy_metrics(
             for batch_index in range(frames.shape[0]):
                 duration = 0
                 for tick in range(frames.shape[1]):
-                    duration += 1
                     if tick > 0 and bool(stop_logits[batch_index, tick] > 0):
-                        predicted_durations.append(duration)
+                        if duration:
+                            predicted_durations.append(duration)
                         duration = 0
+                    duration += 1
                 if duration:
                     predicted_durations.append(duration)
-    latent_mse = latent_mse_sum / max(segment_count * tokenizer.config.cvae_latent_dim, 1)
+    distribution_kl = kl_sum / max(segment_count, 1)
     precision = stop_tp / max(stop_tp + stop_fp, 1)
     recall = stop_tp / max(stop_tp + stop_fn, 1)
     f1 = 2.0 * precision * recall / max(precision + recall, 1e-12)
@@ -657,11 +782,15 @@ def _persistent_policy_metrics(
     specificity = true_negative / max(true_negative + stop_fp, 1)
     stop_bce = stop_loss_sum / max(stop_total, 1)
     return {
-        "latent_mse": latent_mse,
-        "latent_cosine": latent_cos_sum / max(segment_count, 1),
+        "distribution_kl": distribution_kl,
+        "mean_mse": mean_mse_sum / max(segment_count, 1),
+        "mean_cosine": mean_cos_sum / max(segment_count, 1),
+        "teacher_std": expert_std_sum / max(segment_count, 1),
+        "policy_std": policy_std_sum / max(segment_count, 1),
+        "sample_norm": sample_norm_sum / max(segment_count, 1),
+        "sampled_action_accuracy": action_correct / max(action_total, 1),
+        "sampled_exact_segment_accuracy": exact / max(segment_count, 1),
         "first_action_accuracy": first_correct / max(segment_count, 1),
-        "action_accuracy": action_correct / max(action_total, 1),
-        "exact_action_sequence": exact / max(segment_count, 1),
         "endpoint_accuracy": endpoint_correct / max(segment_count, 1),
         "stop_bce": stop_bce,
         "stop_accuracy": stop_correct / max(stop_total, 1),
@@ -673,7 +802,7 @@ def _persistent_policy_metrics(
         "stop_target_positive_rate": (stop_tp + stop_fn) / max(stop_total, 1),
         "predicted_mean_duration": sum(predicted_durations) / max(len(predicted_durations), 1),
         "expert_mean_duration": sum(expert_durations) / max(len(expert_durations), 1),
-        "selection_loss": latent_mse + float(stop_selection_weight) * stop_bce,
+        "selection_loss": distribution_kl + float(stop_selection_weight) * stop_bce,
     }
 
 
@@ -696,7 +825,7 @@ def dynamic_policy_metrics(
         )
         sequence = batch["context_sequence"].to(device, non_blocking=device.type == "cuda")
         burn_in = int(batch["burn_in"][0])
-        predicted_latent, _, _ = model(
+        predicted_latent, _, _, _ = model(
             patch, goal, dynamic, distance, context_sequence=sequence, burn_in=burn_in, return_state=True,
         )
         size = len(target)
@@ -751,6 +880,21 @@ def train_dynamic_policy(
 ):
     """Train policy on full expert episodes with deployment-matched hidden state."""
     seed_everything(seed + 1)
+    checkpoint = run_dir / "models" / f"policy_{method}.pt"
+    training_checkpoint = run_dir / "models" / f"policy_{method}_training.pt"
+    if bool(cfg.get("resume", True)) and training_checkpoint.exists():
+        header = torch.load(training_checkpoint, map_location="cpu", weights_only=True)
+        if header.get("training_mode") != "persistent_gaussian_v1":
+            raise ValueError(
+                "existing train-policy state is mean-only or experimental; remove it and "
+                "rerun train-policy from epoch 1"
+            )
+    elif bool(cfg.get("resume", True)) and checkpoint.exists():
+        header = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if header.get("architecture") != "dynamic_dual_gaussian_policy":
+            raise ValueError(
+                "existing policy checkpoint is mean-only; remove it and rerun train-policy"
+            )
     segments = {
         split: SegmentDataset(
             data_dir / f"segments_{source_method}_{split}.jsonl",
@@ -761,10 +905,11 @@ def train_dynamic_policy(
     datasets = {split: PersistentPolicyDataset(data) for split, data in segments.items()}
     persistent_batch_size = int(cfg.get("persistent_batch_size", 16))
     for split, dataset in datasets.items():
-        dataset.set_latents(_persistent_expert_latents(
+        expert_mean, expert_logvar = _persistent_expert_distributions(
             tokenizer, dataset, persistent_batch_size, device,
-            desc=f"prepare policy {split} latents",
-        ))
+            desc=f"prepare policy {split} posteriors",
+        )
+        dataset.set_expert_distribution(expert_mean, expert_logvar)
     worker_count = max(0, int(cfg.get("num_workers", 0)))
     prefetch_factor = max(1, int(cfg.get("persistent_prefetch_factor", 2)))
     train_sampler = PersistentRandomSampler(datasets["train"], seed + 1)
@@ -779,8 +924,6 @@ def train_dynamic_policy(
     if worker_count > 0:
         loader_kwargs["prefetch_factor"] = prefetch_factor
     train_loader = DataLoader(datasets["train"], **loader_kwargs)
-    checkpoint = run_dir / "models" / f"policy_{method}.pt"
-    training_checkpoint = run_dir / "models" / f"policy_{method}_training.pt"
     metrics = run_dir / "metrics" / f"policy_{method}.json"
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     metrics.parent.mkdir(parents=True, exist_ok=True)
@@ -793,14 +936,17 @@ def train_dynamic_policy(
     training_state = None
     if bool(cfg.get("resume", True)) and training_checkpoint.exists():
         candidate = torch.load(training_checkpoint, map_location=device, weights_only=True)
-        if candidate.get("training_mode") == "persistent":
-            training_state = candidate
-            model.load_state_dict(training_state["state_dict"])
-            history = list(training_state.get("history", []))
-            best = float(training_state.get("best_selection_loss", math.inf))
-            stale = int(training_state.get("stale_epochs", 0))
-            start_epoch = int(training_state["epoch"]) + 1
-
+        if candidate.get("training_mode") != "persistent_gaussian_v1":
+            raise ValueError(
+                "existing train-policy state is mean-only or experimental; remove it and "
+                "rerun train-policy from epoch 1"
+            )
+        training_state = candidate
+        model.load_state_dict(training_state["state_dict"])
+        history = list(training_state.get("history", []))
+        best = float(training_state.get("best_selection_loss", math.inf))
+        stale = int(training_state.get("stale_epochs", 0))
+        start_epoch = int(training_state["epoch"]) + 1
     learning_rate = float(cfg.get("learning_rate", 3e-4))
     if start_epoch > 1:
         learning_rate = float(cfg.get("resume_learning_rate", learning_rate))
@@ -815,7 +961,7 @@ def train_dynamic_policy(
     if training_state is not None and "optimizer_state_dict" in training_state:
         optimizer.load_state_dict(training_state["optimizer_state_dict"])
 
-    stop_weight = float(cfg.get("stop_weight", 0.1))
+    stop_weight = float(cfg.get("stop_weight", 0.5))
     configured_stop_pos_weight = cfg.get("stop_pos_weight", "auto")
     stop_pos_weight = (
         _persistent_stop_pos_weight(datasets["train"])
@@ -823,7 +969,8 @@ def train_dynamic_policy(
         else float(configured_stop_pos_weight)
     )
     context_anchor_weight = float(cfg.get("context_anchor_weight", 0.01))
-    stop_selection_weight = float(cfg.get("stop_selection_weight", stop_weight))
+    stop_selection_weight = float(cfg.get("stop_selection_weight", 0.1))
+    validation_epsilon_seed = int(cfg.get("validation_epsilon_seed", seed + 91_337))
     patience = int(cfg.get("early_stopping_patience", 6))
     min_delta = float(cfg.get("early_stopping_min_delta", 0.001))
     max_epochs = int(cfg.get("epochs", 30))
@@ -844,8 +991,12 @@ def train_dynamic_policy(
         for batch in progress:
             frames = batch["frames"].to(device, non_blocking=device.type == "cuda")
             indices = batch["index"]
-            assert datasets["train"].latents is not None
-            targets = datasets["train"].latents[indices].to(
+            assert datasets["train"].posterior_mean is not None
+            assert datasets["train"].posterior_logvar is not None
+            expert_means = datasets["train"].posterior_mean[indices].to(
+                device, non_blocking=device.type == "cuda"
+            )
+            expert_logvars = datasets["train"].posterior_logvar[indices].to(
                 device, non_blocking=device.type == "cuda"
             )
             starts = batch["segment_starts"].to(device, non_blocking=device.type == "cuda")
@@ -853,21 +1004,14 @@ def train_dynamic_policy(
             stop_valid = batch["stop_valid"].to(device, non_blocking=device.type == "cuda")
             optimizer.zero_grad(set_to_none=True)
             _, states = model.shared_context.unroll(frames, return_states=True)
-            predicted_latents = model.latent_head(states)
-            latent_loss = F.mse_loss(predicted_latents[starts], targets[starts])
-            stop_logits = model.stop_head(states).squeeze(-1)
-            stop_loss = F.binary_cross_entropy_with_logits(
-                stop_logits[stop_valid], stop_labels[stop_valid],
-                pos_weight=torch.tensor(stop_pos_weight, device=device),
-            )
             with torch.no_grad():
                 _, reference_states = tokenizer.shared_context.unroll(frames, return_states=True)
-            context_anchor = F.mse_loss(states, reference_states)
-            objective = (
-                latent_loss
-                + stop_weight * stop_loss
-                + context_anchor_weight * context_anchor
+            losses = _offline_policy_objective(
+                model, states, reference_states, starts, expert_means, expert_logvars,
+                stop_labels, stop_valid, stop_pos_weight=stop_pos_weight,
+                stop_weight=stop_weight, context_anchor_weight=context_anchor_weight,
             )
+            objective = losses["loss"]
             objective.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
@@ -879,6 +1023,7 @@ def train_dynamic_policy(
             model, tokenizer, datasets["val"], persistent_batch_size, device,
             stop_pos_weight=stop_pos_weight,
             stop_selection_weight=stop_selection_weight,
+            epsilon_seed=validation_epsilon_seed,
             desc=f"validate policy {epoch}/{max_epochs}",
         )
         row = {
@@ -891,10 +1036,14 @@ def train_dynamic_policy(
             "stage": "train_policy", "epoch": epoch,
             "train_objective": row["train_objective"],
             "val_selection_loss": row["val_selection_loss"],
-            "val_latent_mse": row["val_latent_mse"],
-            "val_latent_cosine": row["val_latent_cosine"],
-            "val_first_action_accuracy": row["val_first_action_accuracy"],
-            "val_exact_action_sequence": row["val_exact_action_sequence"],
+            "val_distribution_kl": row["val_distribution_kl"],
+            "val_mean_mse": row["val_mean_mse"],
+            "val_mean_cosine": row["val_mean_cosine"],
+            "val_teacher_std": row["val_teacher_std"],
+            "val_policy_std": row["val_policy_std"],
+            "val_sample_norm": row["val_sample_norm"],
+            "val_sampled_action_accuracy": row["val_sampled_action_accuracy"],
+            "val_sampled_exact_segment_accuracy": row["val_sampled_exact_segment_accuracy"],
             "val_stop_bce": row["val_stop_bce"],
             "val_stop_f1": row["val_stop_f1"],
             "val_stop_balanced_accuracy": row["val_stop_balanced_accuracy"],
@@ -909,7 +1058,8 @@ def train_dynamic_policy(
         else:
             stale += 1
         torch.save({
-            "training_mode": "persistent",
+            "training_mode": "persistent_gaussian_v1",
+            "architecture": "dynamic_dual_gaussian_policy",
             "state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "epoch": epoch,
@@ -919,7 +1069,7 @@ def train_dynamic_policy(
         }, training_checkpoint)
         partial = {
             "method": method,
-            "architecture": "dynamic_dual_recurrent_persistent",
+            "architecture": "dynamic_dual_gaussian_policy",
             "best_selection_loss": best,
             "completed_epochs": epoch,
             "history": history,
@@ -942,11 +1092,12 @@ def train_dynamic_policy(
         model, tokenizer, datasets["test"], persistent_batch_size, device,
         stop_pos_weight=stop_pos_weight,
         stop_selection_weight=stop_selection_weight,
+        epsilon_seed=validation_epsilon_seed,
         desc="test policy",
     )
     result = {
         "method": method,
-        "architecture": "dynamic_dual_recurrent_persistent",
+        "architecture": "dynamic_dual_gaussian_policy",
         "best_selection_loss": best,
         "stop_pos_weight": stop_pos_weight,
         "completed_epochs": history[-1]["epoch"] if history else 0,

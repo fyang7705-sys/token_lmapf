@@ -250,6 +250,7 @@ def _make_evaluation_token_controller(
         soft_collision=bool(evaluation.get("soft_collision", False)),
         reset_recurrent_on_task=bool(evaluation.get("reset_recurrent_on_task", False)),
         code_source=code_source,
+        random_latent_seed=int(evaluation.get("random_latent_seed", config["seed"])),
         oracle_duration=oracle_duration,
         oracle_test_agents=oracle.get("test_agents"),
         oracle_seed=int(oracle.get("seed", config["seed"])),
@@ -325,7 +326,8 @@ def _run_online_evaluation_task(task: dict) -> dict:
             _EVALUATION_TOKEN_CONTROLLER_CACHE[cache_key] = controller
     oracle = evaluation.get("oracle", {}) or {}
     if (
-        controller_name != "RHCR-Latent-Decoder"
+        controller_spec.get("code_source") != "random"
+        and controller_name != "RHCR-Latent-Decoder"
         and oracle.get("enabled", False)
         and oracle.get("randomize_test_agent", True)
     ):
@@ -334,6 +336,13 @@ def _run_online_evaluation_task(task: dict) -> dict:
         ).randrange(num_agents)
         if hasattr(controller, "set_token_agents"):
             controller.set_token_agents([identity])
+    if hasattr(controller, "set_random_latent_seed"):
+        controller.set_random_latent_seed(
+            int(evaluation.get("random_latent_seed", config["seed"]))
+            + int(scenario.get("seed", config["seed"]))
+            + int(scenario_index) * 1_000_003
+            + int(num_agents) * 97
+        )
     if hasattr(controller, "reset_states"):
         controller.reset_states()
     metrics, execution = run_controller(env, controller, steps)
@@ -408,6 +417,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
             # RHCR runs the rest (mixed environment). shuffle_mode selects
             # the deterministic code derangement for the shuffled rows.
             code_source=code_source,
+            random_latent_seed=int(evaluation.get("random_latent_seed", config["seed"])),
             oracle_duration=oracle_duration,
             oracle_test_agents=oracle.get("test_agents"),
             oracle_seed=int(oracle.get("seed", config["seed"])),
@@ -427,6 +437,11 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     if "RHCR" in requested_baselines:
         controller_factories.append({"name": "RHCR", "kind": "rhcr"})
     controller_factories.append({"name": f"Token-{method}", "kind": "token"})
+    if "Random-Latent-Decoder" in requested_baselines:
+        controller_factories.append({
+            "name": "Random-Latent-Decoder", "kind": "token",
+            "code_source": "random",
+        })
     if "RHCR-Latent-Decoder" in requested_baselines:
         # Diagnostic baseline: replace only policy-net's latent with the
         # posterior mean of a fresh RHCR segment. Token lifetime still comes

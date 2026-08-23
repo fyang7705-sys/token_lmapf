@@ -65,12 +65,15 @@ if Extra is not None:
         soft_collision: bool = False
         reset_recurrent_on_task: bool = False
         # Phase-2 oracle evaluation. ``code_source``:
-        #   "policy"   — the policy's top-1 code (default; unchanged path)
+        #   "policy"   — one reparameterized sample from the policy Gaussian
         #   "oracle"   — RHCR is re-invoked from the current real state and
         #                its expert action segment is encoded with the frozen
         #                tokenizer encoder into the code
         #   "shuffled" — the policy's top-1 codes permuted across the batch
         #                (semantics-ablation control)
+        #   "random"   — an independent N(0,I) code is
+        #                drawn at every token issue; policy termination and
+        #                the complete decoder/executor path are unchanged.
         # ``oracle_duration`` ("segment" = 2A fixed expert-segment length,
         # "stop" = 2B frozen SFT stop head) only applies to code_source
         # "oracle". ``oracle_test_agents``: None = every agent runs the token
@@ -78,6 +81,7 @@ if Extra is not None:
         # chain and every other agent executes the internal RHCR controller's
         # action (mixed environment, phase-2 spec).
         code_source: str = "policy"
+        random_latent_seed: int = 7
         oracle_duration: str = "segment"
         oracle_test_agents: list[int] | None = None
         oracle_seed: int = 7
@@ -158,6 +162,8 @@ class TokenLMAPFInference:
         # constructing a fresh one while skipping the per-decision construction cost.
         self._oracle_rhcr = None
         self._token_agents: set[int] | None = None
+        self._random_latent_generator = torch.Generator(device=self.device)
+        self.set_random_latent_seed(int(self.cfg.random_latent_seed))
         test_agents = self.cfg.oracle_test_agents
         if test_agents is not None:
             self._token_agents = set(int(agent) for agent in test_agents)
@@ -246,6 +252,10 @@ class TokenLMAPFInference:
         # Per-episode identity rotation also restarts RHCR episode state.
         if getattr(self, "_rhcr_controller", None) is not None and hasattr(self._rhcr_controller, "reset"):
             self._rhcr_controller.reset(None)
+
+    def set_random_latent_seed(self, seed: int) -> None:
+        """Seed episode-local policy and random-baseline latent sampling."""
+        self._random_latent_generator.manual_seed(int(seed))
 
     def after_reset(self) -> None:
         pass
@@ -572,7 +582,7 @@ class TokenLMAPFInference:
             # Online-dual: one shared-CNN forward, both GRUs advance. The
             # policy GRU state predicts the next latent and token
             # termination; the decoder GRU state conditions the next atom.
-            latent, policy_termination, state, low_state, spatial = self.system.advance(
+            latent_mean, latent_logstd, policy_termination, state, low_state, spatial = self.system.advance(
                 patches, dynamics, distances,
                 self.recurrent_hidden, self.low_recurrent_hidden,
             )
@@ -581,7 +591,8 @@ class TokenLMAPFInference:
             self.low_recurrent_hidden = low_state.detach()
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
-                "latent": latent, "state": state, "low_state": low_state,
+                "latent_mean": latent_mean, "latent_logstd": latent_logstd,
+                "state": state, "low_state": low_state,
                 "spatial": spatial, "policy_termination": policy_termination,
             }
             if getattr(self.cfg, "code_source", "policy") == "oracle":
@@ -591,14 +602,15 @@ class TokenLMAPFInference:
                 self.oracle_recurrent_hidden = oracle_context.detach()
                 self._dynamic_frame["oracle_context"] = oracle_context
         else:
-            latent, state, stop = self.policy(
+            latent_mean, latent_logstd, state, stop = self.policy(
                 patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
             )
             self.policy_inference_runtime += time.perf_counter() - start
             self.recurrent_hidden = state.detach()
             self._dynamic_frame = {
                 "patches": patches, "dynamics": dynamics, "distances": distances,
-                "latent": latent, "state": state, "stop": stop,
+                "latent_mean": latent_mean, "latent_logstd": latent_logstd,
+                "state": state, "stop": stop,
             }
             if getattr(self.cfg, "code_source", "policy") == "oracle":
                 self._dynamic_frame["oracle_context"] = state
@@ -610,10 +622,18 @@ class TokenLMAPFInference:
             raise RuntimeError("dynamic recurrent frame was not advanced")
         frame = self._dynamic_frame
         rows = torch.tensor(agents, device=self.device, dtype=torch.long)
-        latents = frame["latent"].index_select(0, rows)
+        latent_means = frame["latent_mean"].index_select(0, rows)
+        latent_logstds = frame["latent_logstd"].index_select(0, rows)
+        latents = latent_means
         states = frame["state"].index_select(0, rows)
         shuffle_reference = None
-        if self.cfg.code_source == "shuffled":
+        if self.cfg.code_source == "policy":
+            epsilon = torch.randn(
+                latent_means.shape, dtype=latent_means.dtype, device=latent_means.device,
+                generator=self._random_latent_generator,
+            )
+            latents = latent_means + latent_logstds.exp() * epsilon
+        elif self.cfg.code_source == "shuffled":
             # Continuous-latent semantics ablation. "zero" blanks the latent,
             # "fixed" pins all agents to a deterministic constant, and the
             # remaining modes flip the latent sign.
@@ -624,6 +644,16 @@ class TokenLMAPFInference:
                 latents = torch.zeros_like(latents)
             else:
                 latents = -latents
+        elif self.cfg.code_source == "random":
+            # Draw only for agents that are issuing a new token. The policy
+            # GRU still supplies termination, so this baseline isolates the
+            # decoder's dependence on meaningful latent content.
+            latents = torch.randn(
+                latents.shape,
+                dtype=latents.dtype,
+                device=latents.device,
+                generator=self._random_latent_generator,
+            )
         oracle_remaining_map: dict[int, int | None] = {}
         if self.cfg.code_source == "oracle":
             plan = self._oracle_latents(observations, agents)
@@ -696,10 +726,6 @@ class TokenLMAPFInference:
                 CandidateToken(
                     latents[row].detach().cpu(), (int(first_actions[row]),),
                     oracle_remaining=oracle_remaining_map.get(agent),
-                    terminate_after=bool(
-                        termination is not None
-                        and float(torch.sigmoid(termination[row])) > self.cfg.stop_threshold
-                    ),
                 )
             ]
             for row, agent in enumerate(agents)
@@ -896,15 +922,13 @@ class TokenLMAPFInference:
         start = time.perf_counter()
         if self.system is not None:
             # Online-dual: one decode step under the current frame's spatial
-            # features and the decoder-GRU state. The policy-side
-            # termination logit for the same tick decides whether the token
-            # ends after this atom.
+            # features and the decoder-GRU state. Policy termination is a
+            # pre-action renewal gate handled before this method is called.
             logits = self.system.decode(
                 frame["spatial"].index_select(0, rows),
                 latents,
                 frame["low_state"].index_select(0, rows),
             )
-            termination = frame["policy_termination"].index_select(0, rows)
         else:
             logits = self.tokenizer.decode_step(
                 frame["patches"].index_select(0, rows),
@@ -913,7 +937,6 @@ class TokenLMAPFInference:
                 dynamic=frame["dynamics"].index_select(0, rows),
                 recurrent_context=frame["state"].index_select(0, rows),
             )
-            termination = None
         self.decoder_runtime += time.perf_counter() - start
         for row, (agent, action) in enumerate(zip(
             running, self._decoder_action_logits(logits, observations, running).argmax(-1).tolist()
@@ -931,10 +954,6 @@ class TokenLMAPFInference:
                 continue
             active.actions = active.actions + (action,)
             active.path = active.path + tuple(path[1:])
-            if termination is not None and float(torch.sigmoid(termination[row])) > self.cfg.stop_threshold:
-                # The token ends right after this atom: no further appends;
-                # the sync loop finalizes it once the atom executes.
-                active.terminate_after = True
 
     def _priority(self, agent: int) -> tuple[int, int]:
         return self.clock - self.states[agent].task_start_time, -agent
@@ -1222,25 +1241,25 @@ class TokenLMAPFInference:
         self._advance_dynamic_context(observations)
         assert self._dynamic_frame is not None
         # The stop head decides, from this tick's GRU state, whether each
-        # running policy token ends here (legacy single-GRU mode only). A
+        # running policy token ends before this tick's action. A
         # stop finalizes the token as a completed execution and makes the
         # agent idle for an immediate re-issue — there is no fixed issue
-        # boundary. Online-dual mode has no stop head: token endings come
-        # from the policy termination head (handled in the sync loop and
-        # ``_decode_running_steps``). Oracle 2A tokens (oracle_remaining
-        # set) bypass the stop head entirely.
-        if self.system is None:
-            for agent, state in enumerate(self.states):
-                active = state.active
-                if (active is not None and active.source == "policy"
-                        and state.oracle_remaining is None
-                        and float(torch.sigmoid(self._dynamic_frame["stop"][agent])) > self.cfg.stop_threshold):
-                    self._finalize_active_token(agent, active, status="completed")
-                    self.stop_reissues += 1
-                    self.policy_token_lengths.append(int(active.cursor))
-                    fallback.discard(agent)
-                    if agent not in idle:
-                        idle.append(agent)
+        # boundary. Oracle 2A tokens (oracle_remaining set) bypass learned
+        # termination entirely.
+        termination_key = "policy_termination" if self.system is not None else "stop"
+        for agent, state in enumerate(self.states):
+            active = state.active
+            if (active is not None and active.source == "policy"
+                    and state.oracle_remaining is None
+                    and float(torch.sigmoid(
+                        self._dynamic_frame[termination_key][agent]
+                    )) > self.cfg.stop_threshold):
+                self._finalize_active_token(agent, active, status="completed")
+                self.stop_reissues += 1
+                self.policy_token_lengths.append(int(active.cursor))
+                fallback.discard(agent)
+                if agent not in idle:
+                    idle.append(agent)
         # Phase-2 oracle 2A: fixed-duration tokens consume one atom per tick
         # and finalize once the expert segment is exhausted — without the
         # stop head. The last atom executed this tick, so the agent is idle

@@ -82,6 +82,7 @@ def train_policy(config: dict, run_dir: Path, device: torch.device) -> dict:
     policy = load_dynamic_policy(str(policy_checkpoint), device)
     system = OnlineDualToken(tokenizer, policy).to(device).eval()
     _save_system(system, tokenizer, run_dir / "models" / "online_dual_init.pt")
+    _save_system(system, tokenizer, run_dir / "models" / "online_dual_online.pt")
     return {TOKENIZER_METHOD: result}
 
 
@@ -90,9 +91,11 @@ def _compact_training_summary(result: dict) -> dict:
     return {
         key: test[key]
         for key in (
-            "selection_loss", "latent_mse", "latent_cosine",
-            "first_action_accuracy", "action_accuracy", "exact_action_sequence",
-            "endpoint_accuracy", "stop_bce", "stop_f1", "stop_balanced_accuracy",
+            "selection_loss", "distribution_kl", "mean_mse", "mean_cosine",
+            "teacher_std", "policy_std", "sample_norm",
+            "sampled_action_accuracy", "sampled_exact_segment_accuracy",
+            "first_action_accuracy", "endpoint_accuracy",
+            "stop_bce", "stop_f1", "stop_balanced_accuracy",
             "predicted_mean_duration", "expert_mean_duration",
         )
         if key in test
@@ -108,7 +111,7 @@ def _compact_online_summary(result: dict) -> dict:
         "iteration", "decoder_loss", "decoder_reward_score",
         "decoder_goal_completion_rate", "decoder_progress_reward",
         "decoder_invalid_static_rate", "decoder_dynamic_block_rate",
-        "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
+        "decoder_tick_progress_reward", "decoder_latent_consistency_kl",
         "decoder_segments", "decoder_ppo_approx_kl",
         "decoder_ppo_clip_fraction", "decoder_ppo_updates",
         "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
@@ -126,7 +129,7 @@ def _compact_decoder_rl_summary(result: dict) -> dict:
         "decoder_reward_score", "decoder_goal_completion_rate",
         "decoder_progress_reward", "decoder_invalid_static_rate",
         "decoder_dynamic_block_rate", "decoder_epochs",
-        "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
+        "decoder_tick_progress_reward", "decoder_latent_consistency_kl",
         "decoder_segments", "decoder_ppo_approx_kl",
         "decoder_ppo_clip_fraction", "decoder_ppo_updates",
         "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
