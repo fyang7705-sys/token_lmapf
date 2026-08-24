@@ -27,9 +27,10 @@ experiments:
       num_agents: [32, 48, 64, 96, 128, 160, 192]
 
 data:
-  train_episodes: 20
-  val_episodes: 18
-  test_episodes: 18
+  train_episodes: 80
+  val_episodes: 10
+  test_episodes: 10
+  shuffle_splits: true
   episode_steps: 96
   max_segment_len: 10
   event_min_len: 3
@@ -46,20 +47,22 @@ tokenizer:
   warmup_epochs: 2
   learning_rate: 0.0005
   early_stopping_patience: 2
-  early_stopping_min_delta: 0.001
+  early_stopping_min_delta: 0.0001
+  validation_samples: 20000
+  validation_seed: 123
   commitment_beta: 0.25
   diversity_weight: 0.1
   semantic_weight: 0.5
-  decoder_type: parallel_transformer_length
-  length_weight: 0.5
-  code_length_weight: 0.5
-  decoder_heads: 4
-  decoder_layers: 2
-  decoder_feedforward_dim: 384
-  decoder_dropout: 0.0
-  cvae_latent_dim: 32
-  cvae_action_embedding_dim: 32
-  cvae_encoder_layers: 2
+  intent_heads: 4
+  intent_layers: 2
+  intent_feedforward_dim: 384
+  intent_dropout: 0.1
+  planner_heads: 4
+  planner_layers: 2
+  planner_feedforward_dim: 384
+  planner_dropout: 0.1
+  latent_dim: 32
+  action_embedding_dim: 32
   static_safety_weight: 0.5
   rollout_static_safety_weight: 0.15
   unsafe_action_margin_weight: 0.10
@@ -72,40 +75,47 @@ policy:
   history_length: 4
   motion_history_ticks: 4
   warm_start_motion: true
-  num_heads: 4
-  num_layers: 2
-  feedforward_dim: 384
-  dropout: 0.1
   batch_size: 192
   num_workers: 8
-  epochs: 5
+  epochs: 50
   learning_rate: 0.0005
   target_val_loss: null
   early_stopping_patience: 2
   early_stopping_min_delta: 0.001
+  persistent_batch_size: 64
+  persistent_prefetch_factor: 2
+  stop_pos_weight: auto
+  # pos_weight=auto is currently 5.795; evaluate raw stop logits at
+  # p=5.795/(1+5.795)=0.6 instead of the uncalibrated 0.5 threshold.
+  stop_threshold: 0.6
+  stop_weight: 0.2
+  stop_selection_weight: 0.1
+  context_anchor_weight: 0.01
 
 policy_il:
-  # One random, distinct training scenario per rollout job. Agent counts are
-  # sampled independently from rollout_agent_counts (or the experiment grid).
-  rollout_jobs_per_iteration: 8
-  anchors_per_iteration: 512
-  anchor_sampling: early_stop
-  rollout_workers: 8
-  rollout_device: cpu
-  rollout_inference_threads: 1
-  branch_horizon: 24
-  branch_workers: 16
-  batch_size: 16
-  high_epochs: 6
-  high_learning_rate: 0.0002
-  termination_weight: 1.0
-  freeze_termination: true
-  policy_min_epochs: 1
-  policy_max_epochs: 10
-  policy_patience: 2
-  policy_min_delta: 0.0001
-  final_high_epochs: 0
-  progress: true
+  iterations: 100
+  patience: 2
+  min_delta: 0.01
+  rollout_steps: 128
+  rollout_jobs_per_iteration: 16
+  teacher_workers: 8
+  teacher_planning_window: 10
+  teacher_time_limit: 10
+  teacher_retry_time_limit: 30
+  agent_batch_size: 32
+  prefetch_workers: 0
+  prefetch_factor: 2
+  pin_memory: true
+  history_fraction: 0.1
+  history_replay_jobs: 32
+  behavior_action_weight: 1.0
+  latent_consistency_weight: 0.5
+  issuance_cost_weight: 0.01
+  stop_threshold: 0.6
+  rollout_agent_counts: [32, 64, 96]
+  validation_agent_counts: [32, 64, 96]
+  validation_jobs: 32
+  learning_rate: 0.00005
 
 dual:
   iterations: 8
@@ -114,14 +124,17 @@ dual:
 
 decoder_rl:
   enabled: true
-  learning_rate: 0.00001
+  # soft_collision: raw decoder actions; reservation_pibt: evaluation-style safety executor.
+  collision_handling: reservation_pibt
+  learning_rate: 0.00003
+  critic_learning_rate: 0.00003
   trainable: actor_critic
-  rollout_workers: 16
-  rollout_device: cpu
+  rollout_workers: 8
+  rollout_device: cuda
   max_token_len: 10
-  stop_threshold: 0.5
-  distillation_weight: 0.1
-  distillation_temperature: 1.0
+  stop_threshold: 0.6
+  latent_consistency_weight: 0.2
+  tick_progress_weight: 0.01
   gamma: 0.97
   gae_lambda: 0.95
   ppo_epochs: 4
@@ -130,19 +143,20 @@ decoder_rl:
   value_weight: 0.5
   entropy_weight: 0.01
   max_grad_norm: 1.0
-  # Defaults to rollout_workers: one independently sampled job per worker.
-  # Scenarios do not repeat within an epoch; agent counts are sampled per job.
-  rollout_jobs_per_epoch: 8
+  rollout_jobs_per_epoch: 32
   rollout_steps: 128
   rollout_agent_counts: [32, 64, 96]
+  validation_jobs: 8
+  validation_scenario_pool: 10
+  validation_agent_counts: [32, 64, 96]
   min_epochs: 10
   max_epochs: 100
   patience: 5
   min_delta: 0.0001
-  goal_completion_weight: 1.0
-  progress_weight: 0.05
+  goal_completion_weight: 2.0
+  progress_weight: 0.04
   invalid_static_penalty: 1.0
-  dynamic_block_penalty: 0.25
+  dynamic_block_penalty: 0.6
 
 evaluation:
   # Independent (scenario, controller) evaluation tasks run in this pool.
@@ -150,11 +164,14 @@ evaluation:
   worker_device: cuda
   episodes: 6
   steps: 128
-  baselines: [RHCR, Follower]
+  baselines: [RHCR, Follower, Random-Latent-Decoder]
   plan_interval: 5
   inference_threads: 8
   inference_device: cuda
-  stop_threshold: 0.5
+  stop_threshold: 0.6
+  random_latent_seed: 7
+  soft_collision: false
+  reset_recurrent_on_task: false
   goal_visible_override: false
   goal_visible_bias: 5.0
   animation: true

@@ -114,11 +114,12 @@ def _compact_online_summary(result: dict) -> dict:
         "decoder_goal_completion_rate", "decoder_progress_reward",
         "decoder_invalid_static_rate", "decoder_dynamic_block_rate",
         "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
+        "decoder_validation_latent_consistency_mse",
         "decoder_segments", "decoder_ppo_approx_kl",
         "decoder_ppo_clip_fraction", "decoder_ppo_updates",
         "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
         "decoder_mappo_entropy",
-        "policy_behavior_action_loss", "policy_termination_duration_loss",
+        "policy_behavior_action_loss", "policy_termination_boundary_loss",
         "probe_avg_throughput", "probe_token_static_rejections",
         "probe_token_reservation_rejections", "probe_token_full_policy_completion_rate",
     )
@@ -132,6 +133,7 @@ def _compact_decoder_rl_summary(result: dict) -> dict:
         "decoder_progress_reward", "decoder_invalid_static_rate",
         "decoder_dynamic_block_rate", "decoder_epochs",
         "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
+        "decoder_validation_latent_consistency_mse",
         "decoder_segments", "decoder_ppo_approx_kl",
         "decoder_ppo_clip_fraction", "decoder_ppo_updates",
         "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
@@ -143,13 +145,8 @@ def _compact_decoder_rl_summary(result: dict) -> dict:
 
 def _compact_policy_il_summary(result: dict) -> dict:
     keys = (
-        "n_anchors", "n_segments", "behavior_action_loss",
-        "termination_duration_loss", "action_accuracy",
-        "first_action_accuracy", "exact_segment_accuracy", "endpoint_accuracy",
-        "predicted_mean_duration", "expert_mean_duration",
-        "n_anchor_groups", "mean_anchors_per_group", "anchor_density_counts",
-        "mean_anchor_priority", "rhcr_calls",
-        "val_loss", "val_behavior_action_loss", "best_epoch", "epochs",
+        "jobs", "reservoir_jobs", "failed_jobs", "best_iteration",
+        "val_throughput", "iterations",
     )
     return {key: result[key] for key in keys if key in result}
 

@@ -455,33 +455,42 @@ class DynamicPolicyConfig:
     latent_dropout: float = 0.1
 
 
-def persistent_issued_latents(
+def predicted_persistent_latents(
     candidate_latents: torch.Tensor,
     termination_logits: torch.Tensor,
-    covered: torch.Tensor,
+    forced_reissue: torch.Tensor,
+    valid: torch.Tensor,
     stop_threshold: float,
-) -> torch.Tensor:
-    """Hold an issued deterministic token until pre-action renewal."""
-    batch, ticks = covered.shape
-    active_rows: list[torch.Tensor] = []
-    for batch_index in range(batch):
-        active = None
-        row: list[torch.Tensor] = []
-        for tick in range(ticks):
-            candidate = candidate_latents[batch_index, tick]
-            if not bool(covered[batch_index, tick]):
-                row.append(candidate * 0.0)
-                continue
-            if active is None:
-                active = candidate
-            else:
-                probability = torch.sigmoid(termination_logits[batch_index, tick])
-                hard = (probability >= float(stop_threshold)).to(probability.dtype)
-                gate = hard + probability - probability.detach()
-                active = gate * candidate + (1.0 - gate) * active
-            row.append(active)
-        active_rows.append(torch.stack(row, 0))
-    return torch.stack(active_rows, 0)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Replay the deployed latent lifecycle over complete agent trajectories."""
+    batch, ticks, _ = candidate_latents.shape
+    active = torch.zeros_like(candidate_latents[:, 0])
+    initialized = torch.zeros(batch, dtype=torch.bool, device=candidate_latents.device)
+    active_rows = []
+    issuance_probabilities = []
+    hard_issuances = []
+    for tick in range(ticks):
+        candidate = candidate_latents[:, tick]
+        probability = torch.sigmoid(termination_logits[:, tick])
+        ordinary = valid[:, tick] & initialized & ~forced_reissue[:, tick]
+        hard = (probability > float(stop_threshold)) & ordinary
+        issue = (forced_reissue[:, tick] | ~initialized | hard) & valid[:, tick]
+        straight_through = issue.to(candidate.dtype)
+        straight_through = torch.where(
+            ordinary,
+            hard.to(candidate.dtype) + probability - probability.detach(),
+            straight_through,
+        )
+        active = straight_through[:, None] * candidate + (1.0 - straight_through[:, None]) * active
+        initialized = initialized | valid[:, tick]
+        active_rows.append(active)
+        issuance_probabilities.append(probability * ordinary.to(probability.dtype))
+        hard_issuances.append(issue.to(probability.dtype))
+    return (
+        torch.stack(active_rows, 1),
+        torch.stack(issuance_probabilities, 1),
+        torch.stack(hard_issuances, 1),
+    )
 
 
 class RecurrentDualTokenPolicy(nn.Module):
@@ -829,16 +838,16 @@ class OnlineDualToken(nn.Module):
         self,
         frames: torch.Tensor,
         actions: torch.Tensor,
-        termination: torch.Tensor,
-        covered: torch.Tensor,
-        segment_starts: torch.Tensor,
-        segment_lengths: torch.Tensor,
+        posterior_latents: torch.Tensor,
+        forced_reissue: torch.Tensor,
+        valid: torch.Tensor,
         *,
         behavior_action_weight: float = 1.0,
-        termination_duration_weight: float = 0.1,
+        latent_consistency_weight: float = 0.1,
+        issuance_cost_weight: float = 0.01,
         stop_threshold: float = 0.5,
     ) -> dict[str, torch.Tensor]:
-        """Jointly train persistent latents and termination from RHCR actions."""
+        """Online policy IL over complete, actual-state agent trajectories."""
         batch, ticks = frames.shape[:2]
         flat_frames = frames.reshape(batch * ticks, *frames.shape[2:])
         policy_spatial = self.policy_backbone(flat_frames)
@@ -867,11 +876,11 @@ class OnlineDualToken(nn.Module):
         candidate_latents = candidate_latents.view(batch, ticks, -1)
         termination_logits = self.policy_termination_head(h_states_t).squeeze(-1)
 
-        active_latents = persistent_issued_latents(
-            candidate_latents, termination_logits, covered, stop_threshold,
+        active_latents, issuance_probabilities, hard_issuances = predicted_persistent_latents(
+            candidate_latents, termination_logits, forced_reissue, valid, stop_threshold,
         )
 
-        covered_rows = torch.nonzero(covered.reshape(-1)).squeeze(-1)
+        covered_rows = torch.nonzero(valid.reshape(-1)).squeeze(-1)
         logits = self.decode(
             decoder_spatial.reshape(
                 batch * ticks, *decoder_spatial.shape[2:]
@@ -883,97 +892,28 @@ class OnlineDualToken(nn.Module):
         dense_logits.index_copy_(0, covered_rows, logits)
         dense_logits = dense_logits.view(batch, ticks, NUM_ACTIONS)
 
-        segment_action_losses = []
-        duration_losses = []
-        duration_logits_all = []
-        duration_targets_all = []
-        first_matches = []
-        exact_matches = []
-        endpoint_matches = []
-        start_pairs = torch.nonzero(segment_starts)
-        if int(start_pairs.shape[0]) == 0:
-            raise ValueError("action imitation requires one RHCR segment per branch")
-        deltas = frames.new_tensor([
-            ACTION_TO_DELTA[action] for action in range(NUM_ACTIONS)
-        ])
-        for pair in start_pairs:
-            batch_index, start = int(pair[0]), int(pair[1])
-            length = int(segment_lengths[batch_index, start])
-            if length <= 0:
-                raise ValueError("RHCR segment length must be positive")
-            end = start + length
-            segment_logits = dense_logits[batch_index, start:end]
-            segment_actions = actions[batch_index, start:end]
-            segment_action_losses.append(F.cross_entropy(
-                segment_logits, segment_actions,
-            ))
-            predicted_actions = segment_logits.argmax(-1)
-            first_matches.append(predicted_actions[0] == segment_actions[0])
-            exact_matches.append((predicted_actions == segment_actions).all())
-            predicted_endpoint = deltas.index_select(0, predicted_actions).sum(0)
-            expert_endpoint = deltas.index_select(0, segment_actions).sum(0)
-            endpoint_matches.append((predicted_endpoint == expert_endpoint).all())
-
-            # Pre-action renewal convention: the issuance tick has no prior
-            # token to terminate. Continue on the next length-1 action ticks,
-            # then renew on the frame immediately after the segment.
-            segment_termination = termination_logits[batch_index, start + 1 : end + 1]
-            segment_targets = termination[batch_index, start + 1 : end + 1]
-            if int(segment_termination.numel()) != length:
-                raise ValueError("policy IL branch lacks its post-segment boundary frame")
-            duration_losses.append(F.binary_cross_entropy_with_logits(
-                segment_termination, segment_targets,
-            ))
-            duration_logits_all.append(segment_termination)
-            duration_targets_all.append(segment_targets)
-
-        behavior_action_loss = torch.stack(segment_action_losses).mean()
-        termination_duration_loss = torch.stack(duration_losses).mean()
+        action_targets = actions.reshape(-1).index_select(0, covered_rows)
+        behavior_action_loss = F.cross_entropy(logits, action_targets)
+        latent_consistency_loss = F.mse_loss(
+            candidate_latents[valid], posterior_latents[valid],
+        )
+        ordinary = valid & ~forced_reissue
+        ordinary[:, 0] = False
+        issuance_cost = issuance_probabilities.sum() / ordinary.sum().clamp_min(1)
         total_loss = (
             float(behavior_action_weight) * behavior_action_loss
-            + float(termination_duration_weight) * termination_duration_loss
+            + float(latent_consistency_weight) * latent_consistency_loss
+            + float(issuance_cost_weight) * issuance_cost
         )
-        action_targets = actions.reshape(-1).index_select(0, covered_rows)
         predicted_actions_all = logits.argmax(-1)
-        termination_rows = torch.cat(duration_logits_all)
-        termination_targets = torch.cat(duration_targets_all) > 0.5
-        termination_hard = torch.sigmoid(termination_rows) >= float(stop_threshold)
-
-        predicted_durations: list[int] = []
-        for pair in start_pairs:
-            batch_index, start = int(pair[0]), int(pair[1])
-            length = int(segment_lengths[batch_index, start])
-            end = start + length
-            duration = 1  # the issuance tick's action
-            for tick in range(start + 1, end + 1):
-                if bool(torch.sigmoid(termination_logits[batch_index, tick]) >= float(stop_threshold)):
-                    predicted_durations.append(duration)
-                    duration = 0
-                if tick < end:
-                    duration += 1
-            if duration:
-                predicted_durations.append(duration)
-        predicted_mean_duration = termination_logits.new_tensor(
-            float(sum(predicted_durations) / max(len(predicted_durations), 1))
-        )
-        expert_mean_duration = segment_lengths[segment_starts].float().mean()
         return {
             "loss": total_loss,
             "behavior_action_loss": behavior_action_loss,
-            "termination_duration_loss": termination_duration_loss,
+            "latent_consistency_loss": latent_consistency_loss,
+            "issuance_cost": issuance_cost,
             "action_accuracy": (predicted_actions_all == action_targets).float().mean(),
-            "first_action_accuracy": torch.stack(first_matches).float().mean(),
-            "exact_segment_accuracy": torch.stack(exact_matches).float().mean(),
-            "endpoint_accuracy": torch.stack(endpoint_matches).float().mean(),
-            "predicted_termination_rate": termination_hard.float().mean(),
-            "expert_termination_rate": termination_targets.float().mean(),
-            "predicted_mean_duration": predicted_mean_duration,
-            "expert_mean_duration": expert_mean_duration,
-            "early_termination_rate": (termination_hard & ~termination_targets).float().mean(),
-            "late_termination_rate": (
-                ((~termination_hard) & termination_targets).float().sum()
-                / termination_targets.float().sum().clamp_min(1.0)
-            ),
+            "expected_issuance_rate": issuance_cost,
+            "hard_issuance_count": hard_issuances.sum(1).mean(),
         }
 
     def checkpoint(self) -> dict:

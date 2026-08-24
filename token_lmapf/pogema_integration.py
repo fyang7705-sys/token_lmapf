@@ -225,6 +225,8 @@ class TokenLMAPFInference:
         self.pibt_runtime = 0.0
         self.last_policy_agents: list[int] = []
         self.last_policy_metadata: dict[int, dict[str, object]] = {}
+        self.last_forced_reissues: set[int] = set()
+        self._forced_reissue_pending: set[int] = set()
         self.recurrent_hidden: torch.Tensor | None = None
         self.oracle_recurrent_hidden: torch.Tensor | None = None
         self.oracle_calls = 0
@@ -1163,6 +1165,7 @@ class TokenLMAPFInference:
         self.reservations = ReservationTable()
         self.last_policy_agents = []
         self.last_policy_metadata = {}
+        self.last_forced_reissues = set()
         # Per-tick dynamic occupancy for the congestion-aware fill ranking.
         self._occupancy = {}
         for state in self.states:
@@ -1194,6 +1197,7 @@ class TokenLMAPFInference:
                     order_dirty = True
                     recurrent_resets.append(agent)
                 self._finalize_active_token(agent, status="interrupted")
+                self._forced_reissue_pending.add(agent)
                 self.async_fallbacks += 1
                 if soft_collision:
                     # The previous intended action was reverted by POGEMA.
@@ -1234,6 +1238,7 @@ class TokenLMAPFInference:
                     self.interruptions += 1
                     self.async_fallbacks += 1
                     fallback.add(agent)
+                    self._forced_reissue_pending.add(agent)
 
         # Priority order (clock - task_start_time, -agent) is invariant across
         # ticks unless a task_start_time changes, so cache the full ordering
@@ -1247,6 +1252,8 @@ class TokenLMAPFInference:
             self._reset_recurrent_agents(recurrent_resets)
 
         self._advance_dynamic_context(observations)
+        if self.clock == 0:
+            self.last_forced_reissues.update(range(len(self.states)))
         assert self._dynamic_frame is not None
         # The stop head decides, from this tick's GRU state, whether each
         # running policy token ends before this tick's action. A
@@ -1308,6 +1315,7 @@ class TokenLMAPFInference:
                 if candidate is None:
                     fallback.add(agent)
                     self.async_fallbacks += 1
+                    self._forced_reissue_pending.add(agent)
                     continue
                 safe_actions, path = self._safe_prefix_path(
                     observations[agent], self.states[agent].position, candidate.actions
@@ -1316,6 +1324,7 @@ class TokenLMAPFInference:
                     self.static_rejections += 1
                     fallback.add(agent)
                     self.async_fallbacks += 1
+                    self._forced_reissue_pending.add(agent)
                     continue
                 committed = CandidateToken(candidate.code, safe_actions, "policy")
                 self.states[agent].active = self._active_from_candidate(
@@ -1324,6 +1333,9 @@ class TokenLMAPFInference:
                 self.states[agent].active.terminate_after = candidate.terminate_after
                 self.states[agent].oracle_remaining = candidate.oracle_remaining
                 self.policy_token_commits += 1
+                if agent in self._forced_reissue_pending:
+                    self.last_forced_reissues.add(agent)
+                    self._forced_reissue_pending.remove(agent)
 
         # Agents whose token was interrupted (a statically illegal appended
         # atom, a reservation conflict, or a rejected plan) or never decided
@@ -1374,6 +1386,7 @@ class TokenLMAPFInference:
                 self.interruptions += 1
                 self.async_fallbacks += 1
                 fallback.add(agent)
+                self._forced_reissue_pending.add(agent)
 
         transaction = PlanningTransaction(self.reservations)
         for agent in (candidate for candidate in self._priority_order if candidate in fallback):

@@ -112,9 +112,14 @@ def _native_jobs(
     count: int | None = None,
     agent_counts: list[int] | None = None,
     tail: int | None = None,
+    split: str | None = None,
 ):
     from .pogema_data import collection_experiments
 
+    if split not in {None, "train", "val", "test"}:
+        raise ValueError("native job split must be 'train', 'val', or 'test'")
+    if split is not None and (start_offset is not None or tail is not None):
+        raise ValueError("native job split cannot be combined with start_offset or tail")
     agent_grid = (
         [int(value) for value in agent_counts]
         if agent_counts is not None
@@ -128,7 +133,15 @@ def _native_jobs(
             scenarios = [scenario for scenario in scenarios if scenario["map_name"] in experiment["map_names"]]
         splits = _held_out_splits(config["data"], total=len(scenarios))
         test_start, _ = splits["test"]
-        if tail is not None:
+        if split is not None:
+            window_start, split_count = splits[split]
+            window_count = split_count if count is None else int(count)
+            if window_count < 0 or window_count > split_count:
+                raise ValueError(
+                    f"requested {window_count} scenarios from {split} split, "
+                    f"which contains {split_count} for {experiment['name']}"
+                )
+        elif tail is not None:
             # Tail window: the last ``tail`` scenarios of the pool (like the
             # default eval test window). Keeps validation disjoint from any
             # start-offset training window without an explicit offset.
