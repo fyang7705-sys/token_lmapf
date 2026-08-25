@@ -104,27 +104,6 @@ def _compact_training_summary(result: dict) -> dict:
     }
 
 
-def _compact_online_summary(result: dict) -> dict:
-    history = result.get("history", []) if isinstance(result, dict) else []
-    if not history:
-        return {"iterations": 0}
-    last = history[-1]
-    keys = (
-        "iteration", "decoder_loss", "decoder_reward_score",
-        "decoder_goal_completion_rate", "decoder_progress_reward",
-        "decoder_invalid_static_rate", "decoder_dynamic_block_rate",
-        "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
-        "decoder_segments", "decoder_ppo_approx_kl",
-        "decoder_ppo_clip_fraction", "decoder_ppo_updates",
-        "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
-        "decoder_mappo_entropy",
-        "policy_behavior_action_loss", "policy_termination_duration_loss",
-        "probe_avg_throughput", "probe_token_static_rejections",
-        "probe_token_reservation_rejections", "probe_token_full_policy_completion_rate",
-    )
-    return {"iterations": len(history), "last": {key: last[key] for key in keys if key in last}}
-
-
 def _compact_decoder_rl_summary(result: dict) -> dict:
     keys = (
         "decoder_loss",
@@ -141,26 +120,13 @@ def _compact_decoder_rl_summary(result: dict) -> dict:
     return {key: result[key] for key in keys if key in result}
 
 
-def _compact_policy_il_summary(result: dict) -> dict:
-    keys = (
-        "n_anchors", "n_segments", "behavior_action_loss",
-        "termination_duration_loss", "action_accuracy",
-        "first_action_accuracy", "exact_segment_accuracy", "endpoint_accuracy",
-        "predicted_mean_duration", "expert_mean_duration",
-        "n_anchor_groups", "mean_anchors_per_group", "anchor_density_counts",
-        "mean_anchor_priority", "rhcr_calls",
-        "val_loss", "val_behavior_action_loss", "best_epoch", "epochs",
-    )
-    return {key: result[key] for key in keys if key in result}
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Token-LMAPF reproducible pipeline")
     parser.add_argument(
         "command",
         nargs="+",
         help="One or more pipeline steps to run in order, space- or comma-separated: "
-        "generate, train-tokenizer, train-policy, policy-il, decoder-rl, train-online-dual, evaluate",
+        "generate, train-tokenizer, train-policy, decoder-rl, policy-rl, evaluate",
     )
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
@@ -170,7 +136,7 @@ def main(argv: list[str] | None = None) -> None:
     snapshot(args.config, config, run_dir)
     device = resolve_device(config.get("device", "auto"))
 
-    valid_commands = {"generate", "train-tokenizer", "train-policy", "policy-il", "decoder-rl", "train-online-dual", "evaluate"}
+    valid_commands = {"generate", "train-tokenizer", "train-policy", "decoder-rl", "policy-rl", "evaluate"}
     commands: list[str] = []
     for token in args.command:
         for part in token.split(","):
@@ -189,17 +155,6 @@ def main(argv: list[str] | None = None) -> None:
         if command == "train-policy":
             results = train_policy(config, run_dir, device)
             print(json.dumps({"stage": "train-policy", "event": _compact_training_summary(results[TOKENIZER_METHOD])}, indent=2))
-        if command == "policy-il":
-            from .online_learning import run_policy_il_stage
-
-            checkpoint, result = run_policy_il_stage(
-                run_dir / "models" / "online_dual_init.pt",
-                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt",
-                Path(config.get("data_dir", "data")), run_dir, "online",
-                config["data"], config, device, int(config["seed"]),
-            )
-            print(json.dumps({"stage": "policy-il", "checkpoint": str(checkpoint), **_compact_policy_il_summary(result)}, indent=2))
         if command == "decoder-rl":
             from .online_learning import run_decoder_rl_stage
 
@@ -211,17 +166,21 @@ def main(argv: list[str] | None = None) -> None:
                 config["data"], config, device, int(config["seed"]),
             )
             print(json.dumps({"stage": "decoder-rl", "checkpoint": str(checkpoint), **_compact_decoder_rl_summary(result)}, indent=2))
-        if command == "train-online-dual":
-            from .online_learning import train_online_dual_online
+        if command == "policy-rl":
+            from .policy_rl import train_policy_rl
 
-            checkpoint, result = train_online_dual_online(
-                run_dir / "models" / "online_dual_init.pt",
-                run_dir / "models" / f"tokenizer_{TOKENIZER_METHOD}.pt",
-                run_dir / "models" / f"policy_{TOKENIZER_METHOD}.pt",
-                Path(config.get("data_dir", "data")), run_dir, "online",
-                config["data"], config, device, int(config["seed"]),
+            checkpoint, result = train_policy_rl(
+                config, run_dir, device, int(config["seed"]),
             )
-            print(json.dumps({"stage": "train-online-dual", "checkpoint": str(checkpoint), **_compact_online_summary(result)}, indent=2))
+            config["evaluation"]["system_path"] = "models/online_dual_policy_rl_best.pt"
+            config["evaluation"]["policy_rl"] = True
+            print(json.dumps({
+                "stage": "policy-rl", "checkpoint": str(checkpoint),
+                "iterations": result["completed_iterations"],
+                "best_validation_individual_discounted_return": result[
+                    "best_validation_individual_discounted_return"
+                ],
+            }, indent=2))
         if command == "evaluate":
             online = run_online_evaluation(run_dir, config, device)
             print(json.dumps({"stage": "evaluate", "online": online}, indent=2))

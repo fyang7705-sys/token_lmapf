@@ -1,17 +1,11 @@
-﻿"""Online-dual training with decoder RL and policy imitation.
-
-Decoder RL uses policy latents in the real environment, dense progress shaping,
-and frozen-tokenizer re-encoding rewards at token boundaries. Policy IL
-separately collects live controller anchors and labels short RHCR branches.
-"""
+"""Online-dual decoder RL in the real environment."""
 
 from __future__ import annotations
 
 import json
+import hashlib
 import math
-import sys
 import tempfile
-import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -19,20 +13,18 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from .constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT, action_from_positions, apply_action
+from .constants import ACTION_TO_DELTA, WAIT, action_from_positions, apply_action
 from .coordination import ActiveToken, PlanningTransaction
-from .data import _boundary
 from .dynamic_models import (
     OnlineDualToken, load_dynamic_policy,
     load_dynamic_tokenizer, load_online_dual,
 )
-from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
+from .geometry import distance_field
 from .reservation import ReservationTable
+from .ppo import PPOTrainerBase
 from .training import seed_everything
 
-# Parameter prefixes for decoder RL and policy IL. The policy visual encoder
-# belongs to the coordinator; the decoder visual encoder remains part of the
-# frozen low-level execution interface.
+# Decoder RL trains only the low-level execution branch and its critic.
 LOW_LEVEL = (
     "decoder_backbone.", "gru_l.", "latent_decoder.",
 )
@@ -43,19 +35,18 @@ HIGH_LEVEL = (
 )
 
 
-def _two_cnn_checkpoint_path(models_dir: Path, method: str) -> Path:
-    """Checkpoint namespace for direct RHCR action imitation."""
-    return models_dir / f"online_dual_action_il_{method}.pt"
-
-
-def _load_two_cnn_or_none(path: Path, device: torch.device):
-    """Load a two-CNN checkpoint; legacy checkpoints are intentionally skipped."""
+def _configure_rollout_worker(seed: int) -> None:
+    torch.set_num_threads(1)
     try:
-        return load_online_dual(str(path.resolve()), device)
-    except ValueError as exc:
-        if "deterministic_spatial_online_dual checkpoint" in str(exc):
-            return None
-        raise
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    seed_everything(seed)
+
+
+def _decoder_checkpoint_path(models_dir: Path, method: str) -> Path:
+    """Checkpoint namespace for decoder RL."""
+    return models_dir / f"online_dual_decoder_rl_{method}.pt"
 
 
 def _save_system(system, twin, path: Path) -> None:
@@ -68,15 +59,6 @@ def _save_system(system, twin, path: Path) -> None:
     ckpt = system.checkpoint()
     ckpt["twin_state_dict"] = twin.state_dict()
     torch.save(ckpt, path)
-
-
-def _freeze_policy_il(system: torch.nn.Module, freeze_termination: bool = False) -> None:
-    """Train the high-level visual encoder, latent, and termination branch."""
-    for name, param in system.named_parameters():
-        param.requires_grad_(
-            name.startswith(HIGH_LEVEL)
-            and not (freeze_termination and name.startswith("policy_termination_head"))
-        )
 
 
 def _freeze_decoder_rl(system: torch.nn.Module, trainable: str = "decoder") -> list[torch.nn.Parameter]:
@@ -501,21 +483,7 @@ def _ppo_gae(
     gamma: float,
     gae_lambda: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute fixed rollout advantages/returns before PPO optimization."""
-    next_value = torch.zeros_like(old_values[-1])
-    advantage = torch.zeros_like(next_value)
-    advantages = []
-    returns = []
-    for tick in reversed(range(rewards.shape[0])):
-        not_done = (~dones[tick]).float()
-        delta = rewards[tick] + float(gamma) * next_value * not_done - old_values[tick]
-        advantage = delta + float(gamma) * float(gae_lambda) * not_done * advantage
-        advantages.append(advantage)
-        returns.append(advantage + old_values[tick])
-        next_value = old_values[tick]
-    advantages.reverse()
-    returns.reverse()
-    return torch.stack(advantages), torch.stack(returns)
+    return PPOTrainerBase.tick_gae(rewards, dones, old_values, gamma, gae_lambda)
 
 
 def _ppo_clipped_policy_loss(
@@ -524,27 +492,84 @@ def _ppo_clipped_policy_loss(
     advantages: torch.Tensor,
     clip_ratio: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """PPO clipped surrogate plus diagnostic approximate KL and clip fraction."""
-    log_ratio = (new_log_probs - old_log_probs).clamp(-20.0, 20.0)
-    ratio = log_ratio.exp()
-    clipped = ratio.clamp(1.0 - float(clip_ratio), 1.0 + float(clip_ratio))
-    loss = -torch.minimum(ratio * advantages, clipped * advantages).mean()
-    approx_kl = ((ratio - 1.0) - log_ratio).mean()
-    clip_fraction = ((ratio - 1.0).abs() > float(clip_ratio)).float().mean()
-    return loss, approx_kl, clip_fraction
+    return PPOTrainerBase.clipped_policy_loss(
+        new_log_probs, old_log_probs, advantages, clip_ratio,
+    )
 
 
-def _precompute_distance_fields(
-    grid: np.ndarray,
-    target_streams,
-) -> dict[tuple[int, int], np.ndarray]:
-    """Build each full-map guidance field once for one static rollout map."""
-    targets = {
-        tuple(int(value) for value in target)
-        for stream in target_streams
-        for target in stream
+def _rollout_map_key(job: tuple, radius: int) -> str:
+    _, maps, _, scenario, _ = job
+    map_text = maps[scenario["map_name"]]
+    payload = f"radius={int(radius)}\n{map_text}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+
+
+def preprocess_rollout_distance_fields(
+    jobs: list[tuple], cache_root: Path, radius: int,
+) -> dict[str, Path]:
+    """Materialize one memory-mapped distance-field table per static map."""
+    from pogema import GridConfig
+
+    grouped: dict[str, dict] = {}
+    for job in jobs:
+        _, maps, _, scenario, num_agents = job
+        key = _rollout_map_key(job, radius)
+        entry = grouped.setdefault(key, {
+            "map_text": maps[scenario["map_name"]], "targets": set(),
+        })
+        entry["targets"].update(
+            tuple(int(value) for value in target)
+            for stream in scenario["targets_xy"][: int(num_agents)]
+            for target in stream
+        )
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for key, entry in grouped.items():
+        directory = cache_root / key
+        directory.mkdir(parents=True, exist_ok=True)
+        parsed = GridConfig.str_map_to_list(
+            entry["map_text"], free=0, obstacle=1,
+        )
+        entry["targets"].update(
+            tuple(int(value) for value in target)
+            for target_pool in parsed[3:5]
+            for target in (target_pool or ())
+        )
+        shifted_targets = {
+            (target[0] + int(radius), target[1] + int(radius))
+            for target in entry["targets"]
+        }
+        targets = np.asarray(sorted(shifted_targets), dtype=np.int32)
+        targets_path = directory / "targets.npy"
+        fields_path = directory / "fields.npy"
+        cached_targets = np.load(targets_path) if targets_path.exists() else None
+        if (
+            cached_targets is None
+            or not np.array_equal(cached_targets, targets)
+            or not fields_path.exists()
+        ):
+            grid = np.pad(
+                np.asarray(parsed[0], dtype=np.uint8), int(radius),
+                constant_values=1,
+            )
+            fields = np.stack([
+                distance_field(grid, tuple(int(value) for value in target))
+                for target in targets
+            ])
+            np.save(targets_path, targets)
+            np.save(fields_path, fields)
+        paths[key] = directory
+    return paths
+
+
+def load_rollout_distance_fields(directory: Path) -> dict[tuple[int, int], np.ndarray]:
+    targets = np.load(directory / "targets.npy", mmap_mode="r")
+    fields = np.load(directory / "fields.npy", mmap_mode="r")
+    return {
+        tuple(int(value) for value in target): fields[index]
+        for index, target in enumerate(targets)
     }
-    return {target: distance_field(grid, target) for target in sorted(targets)}
 
 
 def _cached_distance_field(
@@ -552,12 +577,8 @@ def _cached_distance_field(
     grid: np.ndarray,
     target: tuple[int, int],
 ) -> np.ndarray:
-    """Read precomputed guidance, with a safe fallback for an unseen target."""
-    field = fields.get(target)
-    if field is None:
-        field = distance_field(grid, target)
-        fields[target] = field
-    return field
+    del grid
+    return fields[target]
 
 
 def _sample_distinct_scenario_jobs(
@@ -593,49 +614,6 @@ def _sample_distinct_scenario_jobs(
     return selected
 
 
-def _sample_balanced_scenario_jobs(
-    candidates: list[tuple], job_count: int, seed: int,
-) -> list[tuple]:
-    """Select distinct scenarios with near-equal agent-density counts."""
-    rng = np.random.default_rng(int(seed))
-    by_density: dict[int, list[tuple]] = {}
-    for job in candidates:
-        by_density.setdefault(int(job[4]), []).append(job)
-    densities = sorted(by_density)
-    if not densities:
-        return []
-    for density in densities:
-        rng.shuffle(by_density[density])
-    base, remainder = divmod(int(job_count), len(densities))
-    targets = {
-        density: base + int(index < remainder)
-        for index, density in enumerate(densities)
-    }
-    selected: list[tuple] = []
-    selected_scenarios: set[tuple[str, int]] = set()
-    for density in densities:
-        for job in by_density[density]:
-            scenario_key = (str(job[0]), int(job[2]))
-            if scenario_key in selected_scenarios:
-                continue
-            selected.append(job)
-            selected_scenarios.add(scenario_key)
-            if sum(int(item[4]) == density for item in selected) >= targets[density]:
-                break
-    if len(selected) < int(job_count):
-        remaining = [
-            job for job in candidates
-            if (str(job[0]), int(job[2])) not in selected_scenarios
-        ]
-        rng.shuffle(remaining)
-        selected.extend(remaining[: int(job_count) - len(selected)])
-    if len(selected) != int(job_count):
-        raise ValueError(
-            f"could not select {job_count} distinct balanced policy-IL jobs; got {len(selected)}"
-        )
-    return selected
-
-
 def _decoder_rl_rollout_job(payload: dict) -> dict:
     """CPU worker: collect one real-environment trajectory from an epoch snapshot."""
     cfg = payload["cfg"]
@@ -643,14 +621,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     device = torch.device(str(payload.get("device", "cpu")))
     # if device.type != "cpu":
     #     raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
-    torch.set_num_threads(1)
-    try:
-        torch.set_num_interop_threads(1)
-    except RuntimeError:
-        # The single-worker path may execute in a parent process where the
-        # inter-op pool was already initialized.
-        pass
-    seed_everything(seed)
+    _configure_rollout_worker(seed)
     system, twin = load_online_dual(str(payload["checkpoint"]), device)
     system.eval(); twin.eval()
 
@@ -695,16 +666,9 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         with_animation=False,
     )))
     observations, _ = env.reset()
-    # Global obstacles are static for the whole job. The reset observation is
-    # also the only frame guaranteed to expose every lifelong target, so build
-    # the expensive full-map distance fields before online sampling begins.
     grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
-    observation_streams = [
-        obs.get("global_lifelong_targets_xy", [obs["global_target_xy"]])
-        for obs in observations
-    ]
-    distance_fields = _precompute_distance_fields(
-        grid, [*scenario_streams, *observation_streams],
+    distance_fields = load_rollout_distance_fields(
+        Path(payload["distance_fields"])
     )
     h = l = twin_hidden = None
     active_latents = torch.zeros(
@@ -961,6 +925,7 @@ def _environment_decoder_rl_update(
     cfg: dict,
     device: torch.device,
     seed_offset: int,
+    distance_cache_root: Path,
 ) -> dict[str, float]:
     decoder_cfg = cfg.get("decoder_rl", {}) or {}
     if not bool(decoder_cfg.get("enabled", False)):
@@ -1081,6 +1046,10 @@ def _environment_decoder_rl_update(
         validation_jobs_count,
         validation_seed,
     )
+    distance_cache = preprocess_rollout_distance_fields(
+        [*candidate_jobs, *validation_jobs_fixed],
+        distance_cache_root, int(cfg["data"].get("patch_radius", 5)),
+    )
     best_reward, stale = -math.inf, 0
     best_trainable_state = None
     best_metrics = None
@@ -1106,6 +1075,9 @@ def _environment_decoder_rl_update(
                     "epoch": epoch, "job_index": job_index,
                     "seed": epoch_seed + job_index,
                     "device": rollout_device,
+                    "distance_fields": str(distance_cache[_rollout_map_key(
+                        job, int(cfg["data"].get("patch_radius", 5)),
+                    )]),
                 }
                 for job_index, job in enumerate(jobs)
             ]
@@ -1191,10 +1163,9 @@ def _environment_decoder_rl_update(
                     ]),
                     "returns": torch.cat([result["returns"].reshape(-1) for result in nonempty]),
                 }
-                if int(flat["advantages"].numel()) > 1:
-                    flat["advantages"] = (
-                        flat["advantages"] - flat["advantages"].mean()
-                    ) / (flat["advantages"].std(unbiased=False) + 1e-6)
+                flat["advantages"] = PPOTrainerBase.normalize_advantages(
+                    flat["advantages"]
+                )
                 sample_count = int(flat["actions"].numel())
                 # Keep the complete sampled PPO batch resident on the learner
                 # device. Reusing it for K PPO epochs avoids CPU gathers and a
@@ -1303,6 +1274,9 @@ def _environment_decoder_rl_update(
                     "epoch": epoch, "job_index": job_index,
                     "seed": validation_seed + job_index,
                     "device": rollout_device,
+                    "distance_fields": str(distance_cache[_rollout_map_key(
+                        job, int(cfg["data"].get("patch_radius", 5)),
+                    )]),
                 }
                 for job_index, job in enumerate(validation_jobs_fixed)
             ]
@@ -1429,995 +1403,6 @@ def _environment_decoder_rl_update(
     return result
 
 
-def _rhcr(observations: list[dict], horizon: int) -> tuple["RHCRInference", list[int]]:
-    algorithms = Path("pogema-benchmark") / "algorithms"
-    if str(algorithms) not in sys.path:
-        sys.path.insert(0, str(algorithms))
-    from rhcr_cpp.rhcr import RHCRConfig, RHCRInference
-
-    rhcr = RHCRInference(RHCRConfig(
-        # time_limit 10s is enough for the eval; branch replay plans from
-        # crowded mid-episode states (up to 96 agents) where PBS can time
-        # out, and the LRAStar fallback plans agents independently �?        # colliding paths �?the C++ exits the process. Give the replay
-        # solver headroom so PBS finishes and the plan stays valid.
-        name="RHCR", simulation_window=5, planning_window=10,
-        time_limit=30, low_level_planner="SIPP", solver="PBS",
-    ))
-    init = [
-        {**obs, "after_reset": True, "max_episode_steps": horizon}
-        for obs in observations
-    ]
-    # The after_reset act() initialises the C++ system AND returns the
-    # step-0->1 actions (it advances the internal plan clock by one).
-    # Return them so the caller can apply the first step �?the SFT
-    # collection applies every action including the first (env.step), so
-    # the branch replay must too, otherwise Python-side positions drift
-    # from the RHCR plan by one step on turns.
-    first_actions = [int(a) for a in rhcr.act(init)]
-    return rhcr, first_actions
-
-
-def _branch_observations(positions, targets, grid, streams):
-    return [
-        {
-            "global_xy": position, "global_target_xy": target,
-            "global_obstacles": grid, "global_lifelong_targets_xy": stream,
-        }
-        for position, target, stream in zip(positions, targets, streams)
-    ]
-
-
-def _raw_distance_patch(field: np.ndarray, position: tuple[int, int], radius: int) -> np.ndarray:
-    return extract_patch(field, position, radius, pad=np.iinfo(np.int32).max).astype(np.float32)
-
-
-def _agent_frame(
-    grid: np.ndarray,
-    positions: list[tuple[int, int]],
-    targets: list[tuple[int, int]],
-    agent: int,
-    radius: int,
-    field: np.ndarray | None = None,
-) -> np.ndarray:
-    side = 2 * radius + 1
-    position = positions[agent]
-    target = targets[agent]
-    patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
-    dynamic = np.zeros((side, side), dtype=np.float32)
-    for other, other_position in enumerate(positions):
-        if other == agent:
-            continue
-        x = int(other_position[0]) - int(position[0]) + radius
-        y = int(other_position[1]) - int(position[1]) + radius
-        if 0 <= x < side and 0 <= y < side:
-            dynamic[x, y] = 1.0
-    guidance = distance_patch_from_field(
-        distance_field(grid, target) if field is None else field, position, radius
-    )
-    return np.stack((patch, dynamic, guidance)).astype(np.float32)
-
-
-def _rhcr_horizon_segments(
-    actions: list[int],
-    positions: list[tuple[int, int]],
-    targets: list[tuple[int, int]],
-    grid: np.ndarray,
-    max_len: int,
-    event_min_len: int,
-) -> list[tuple[int, int]]:
-    """Partition a complete RHCR horizon with the offline event rule."""
-    if not actions:
-        return []
-    start = 0
-    segments: list[tuple[int, int]] = []
-    for tick in range(1, len(actions)):
-        if _boundary(
-            actions, positions, targets, grid, start, tick,
-            int(max_len), int(event_min_len),
-        ) is None:
-            continue
-        segments.append((start, tick - start))
-        start = tick
-    if start < len(actions):
-        segments.append((start, len(actions) - start))
-    return segments
-
-
-def build_expert_branch_replay(
-    anchor: dict,
-    horizon: int,
-    event_min_len: int,
-    radius: int,
-    max_segment_len: int | None = None,
-) -> dict:
-    """CPU-side RHCR replay, frame construction, action extraction, and event slicing."""
-    positions = [tuple(int(v) for v in p) for p in anchor["positions"]]
-    targets = [tuple(int(v) for v in t) for t in anchor["targets"]]
-    streams = [list(stream) for stream in anchor["streams"]]
-    grid = np.asarray(anchor["grid"], dtype=np.uint8)
-    focal = int(anchor["focal"])
-    exec_frames = np.asarray(anchor["exec_frames"], dtype=np.float32)
-    exec_raw_distances = np.asarray(anchor["exec_raw_distances"], dtype=np.float32)
-    history_len = int(exec_frames.shape[0])
-    horizon = int(horizon)
-    radius = int(radius)
-    max_segment_len = horizon if max_segment_len is None else int(max_segment_len)
-
-    pad = horizon + 6
-    init_streams = [
-        list(stream) + [stream[-1]] * pad if len(stream) else list(stream)
-        for stream in streams
-    ]
-    rhcr, first_actions = _rhcr(_branch_observations(positions, targets, grid, init_streams), horizon)
-    trajectories: list[list[tuple[int, int]]] = [list(positions)]
-    target_trajectories: list[list[tuple[int, int]]] = [list(targets)]
-    all_actions: list[list[int]] = [first_actions]
-    positions = [apply_action(p, a) for p, a in zip(positions, first_actions)]
-    for i, position in enumerate(positions):
-        if position == targets[i] and len(streams[i]) > 1:
-            targets[i] = tuple(int(v) for v in streams[i][1])
-            streams[i] = streams[i][1:]
-    trajectories.append(list(positions))
-    target_trajectories.append(list(targets))
-    for _ in range(horizon - 1):
-        actions = [int(a) for a in rhcr.act(_branch_observations(positions, targets, grid, streams))]
-        all_actions.append(actions)
-        positions = [apply_action(p, a) for p, a in zip(positions, actions)]
-        for i, position in enumerate(positions):
-            if position == targets[i] and len(streams[i]) > 1:
-                targets[i] = tuple(int(v) for v in streams[i][1])
-                streams[i] = streams[i][1:]
-        trajectories.append(list(positions))
-        target_trajectories.append(list(targets))
-
-    frames = np.zeros((horizon, 3, 2 * radius + 1, 2 * radius + 1), dtype=np.float32)
-    raw_distances = np.zeros((horizon, 2 * radius + 1, 2 * radius + 1), dtype=np.float32)
-    for tick in range(horizon):
-        tick_targets = target_trajectories[tick + 1]
-        field = distance_field(grid, tick_targets[focal])
-        frames[tick] = _agent_frame(
-            grid, trajectories[tick + 1], tick_targets, focal, radius, field,
-        )
-        raw_distances[tick] = _raw_distance_patch(field, trajectories[tick + 1][focal], radius)
-
-    focal_actions = [tick[focal] for tick in all_actions]
-    focal_positions = [trajectory[focal] for trajectory in trajectories[: horizon + 1]]
-    focal_targets = [target[focal] for target in target_trajectories[: horizon + 1]]
-    segments = _rhcr_horizon_segments(
-        focal_actions, focal_positions, focal_targets, grid,
-        max_segment_len, int(event_min_len),
-    )
-    if not segments or segments[0][0] != 0:
-        raise RuntimeError("RHCR first-segment replay did not start at tick zero")
-    first_length = int(segments[0][1])
-    segments = [(0, first_length)]
-
-    return {
-        "frames": np.concatenate((exec_frames, frames[:first_length]), axis=0),
-        "raw_distances": np.concatenate((exec_raw_distances, raw_distances[:first_length]), axis=0),
-        "focal_actions": np.asarray(focal_actions[:first_length], dtype=np.int64),
-        "segments": segments,
-        "history_len": history_len,
-    }
-
-
-def build_expert_group_replays(
-    anchors: list[dict],
-    horizon: int,
-    event_min_len: int,
-    radius: int,
-    max_segment_len: int,
-) -> list[dict]:
-    """Run RHCR once for a joint state and extract multiple focal segments."""
-    if not anchors:
-        return []
-    reference = anchors[0]
-    positions = [tuple(int(v) for v in point) for point in reference["positions"]]
-    targets = [tuple(int(v) for v in target) for target in reference["targets"]]
-    streams = [list(stream) for stream in reference["streams"]]
-    grid = np.asarray(reference["grid"], dtype=np.uint8)
-    for anchor in anchors[1:]:
-        if anchor.get("group_key") != reference.get("group_key"):
-            raise ValueError("grouped RHCR anchors must share one job/tick key")
-        if anchor["positions"] != reference["positions"] or anchor["targets"] != reference["targets"]:
-            raise ValueError("grouped RHCR anchors do not share the same joint state")
-
-    horizon = int(horizon)
-    pad = horizon + 6
-    init_streams = [
-        list(stream) + [stream[-1]] * pad if len(stream) else list(stream)
-        for stream in streams
-    ]
-    rhcr, first_actions = _rhcr(
-        _branch_observations(positions, targets, grid, init_streams), horizon,
-    )
-    trajectories: list[list[tuple[int, int]]] = [list(positions)]
-    target_trajectories: list[list[tuple[int, int]]] = [list(targets)]
-    all_actions: list[list[int]] = [first_actions]
-    positions = [apply_action(position, action) for position, action in zip(positions, first_actions)]
-    for agent, position in enumerate(positions):
-        if position == targets[agent] and len(streams[agent]) > 1:
-            targets[agent] = tuple(int(v) for v in streams[agent][1])
-            streams[agent] = streams[agent][1:]
-    trajectories.append(list(positions))
-    target_trajectories.append(list(targets))
-    for _ in range(horizon - 1):
-        actions = [
-            int(action) for action in rhcr.act(
-                _branch_observations(positions, targets, grid, streams)
-            )
-        ]
-        all_actions.append(actions)
-        positions = [apply_action(position, action) for position, action in zip(positions, actions)]
-        for agent, position in enumerate(positions):
-            if position == targets[agent] and len(streams[agent]) > 1:
-                targets[agent] = tuple(int(v) for v in streams[agent][1])
-                streams[agent] = streams[agent][1:]
-        trajectories.append(list(positions))
-        target_trajectories.append(list(targets))
-
-    replays: list[dict] = []
-    for anchor in anchors:
-        focal = int(anchor["focal"])
-        focal_actions = [actions[focal] for actions in all_actions]
-        focal_positions = [trajectory[focal] for trajectory in trajectories]
-        focal_targets = [target[focal] for target in target_trajectories]
-        segments = _rhcr_horizon_segments(
-            focal_actions, focal_positions, focal_targets, grid,
-            int(max_segment_len), int(event_min_len),
-        )
-        if not segments or int(segments[0][0]) != 0:
-            raise RuntimeError("grouped RHCR first segment did not start at zero")
-        first_length = int(segments[0][1])
-        frames = np.zeros(
-            (first_length, 3, 2 * int(radius) + 1, 2 * int(radius) + 1), dtype=np.float32,
-        )
-        raw_distances = np.zeros(
-            (first_length, 2 * int(radius) + 1, 2 * int(radius) + 1), dtype=np.float32,
-        )
-        for tick in range(first_length):
-            tick_targets = target_trajectories[tick + 1]
-            field = distance_field(grid, tick_targets[focal])
-            frames[tick] = _agent_frame(
-                grid, trajectories[tick + 1], tick_targets, focal, int(radius), field,
-            )
-            raw_distances[tick] = _raw_distance_patch(
-                field, trajectories[tick + 1][focal], int(radius),
-            )
-        exec_frames = np.asarray(anchor["exec_frames"], dtype=np.float32)
-        exec_raw_distances = np.asarray(anchor["exec_raw_distances"], dtype=np.float32)
-        replays.append({
-            "frames": np.concatenate((exec_frames, frames), axis=0),
-            "raw_distances": np.concatenate(
-                (exec_raw_distances, raw_distances), axis=0,
-            ),
-            "focal_actions": np.asarray(focal_actions[:first_length], dtype=np.int64),
-            "segments": [(0, first_length)],
-            "history_len": int(exec_frames.shape[0]),
-        })
-    return replays
-
-
-def prepare_expert_branch(replay: dict, device: torch.device) -> dict:
-    """Convert one first-segment RHCR replay into aligned IL tensors."""
-    frames_np = np.asarray(replay["frames"], dtype=np.float32)
-    raw_distances_np = np.asarray(replay["raw_distances"], dtype=np.float32)
-    focal_actions = np.asarray(replay["focal_actions"], dtype=np.int64)
-    segments = [(int(start), int(length)) for start, length in replay["segments"]]
-    history_len = int(replay["history_len"])
-    frames_t = torch.from_numpy(frames_np).to(device)
-    total_ticks = int(frames_t.shape[0])
-    actions = torch.zeros(total_ticks, dtype=torch.long)
-    termination = torch.zeros(total_ticks)
-    covered = torch.zeros(total_ticks, dtype=torch.bool)
-    starts = torch.zeros(total_ticks, dtype=torch.bool)
-    segment_lengths = torch.zeros(total_ticks, dtype=torch.long)
-    if len(segments) != 1 or int(segments[0][0]) != 0:
-        raise ValueError("policy IL requires exactly the first RHCR segment")
-    length = int(segments[0][1])
-    tick = history_len - 1
-    if length <= 0 or tick + length > total_ticks:
-        raise ValueError("invalid first RHCR segment alignment")
-    segment_lengths[tick] = length
-    actions[tick : tick + length] = torch.tensor(
-        focal_actions[:length], dtype=torch.long,
-    )
-    # Termination is a pre-action renewal label. The first segment begins at
-    # ``tick`` without a prior token; its positive boundary is the frame just
-    # after all ``length`` expert actions have executed.
-    termination[tick + length] = 1.0
-    covered[tick : tick + length] = True
-    starts[tick] = True
-
-    return {
-        "frames": frames_t,
-        "raw_distances": torch.from_numpy(raw_distances_np).to(device),
-        "actions": actions, "termination": termination,
-        "covered": covered, "segment_starts": starts,
-        "segment_lengths": segment_lengths,
-        "history_len": history_len,
-        "n_segments": len(segments),
-    }
-
-
-def build_expert_branches(
-    anchors: list[dict], horizon: int, event_min_len: int, radius: int,
-    device: torch.device, twin, workers: int = 0, progress: bool = True,
-) -> list[dict]:
-    """Build first segments, sharing one joint RHCR replay per job/tick."""
-    workers = max(int(workers), 0)
-    grouped: dict[str, list[dict]] = {}
-    for index, anchor in enumerate(anchors):
-        grouped.setdefault(str(anchor.get("group_key", f"unique:{index}")), []).append(anchor)
-    anchor_groups = list(grouped.values())
-    if workers <= 1:
-        group_iter = (
-            build_expert_group_replays(
-                group, horizon, event_min_len, radius, int(twin.config.max_len),
-            )
-            for group in anchor_groups
-        )
-        grouped_replays = list(tqdm(
-            group_iter, total=len(anchor_groups), desc="joint branch replay", leave=False,
-        )) if progress else list(group_iter)
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            group_iter = pool.map(
-                build_expert_group_replays,
-                anchor_groups,
-                [horizon] * len(anchor_groups),
-                [event_min_len] * len(anchor_groups),
-                [radius] * len(anchor_groups),
-                [int(twin.config.max_len)] * len(anchor_groups),
-            )
-            grouped_replays = list(tqdm(
-                group_iter, total=len(anchor_groups),
-                desc=f"joint branch replay x{workers}", leave=False,
-            )) if progress else list(group_iter)
-    replays = [replay for group_replays in grouped_replays for replay in group_replays]
-    prepare_iter = (prepare_expert_branch(replay, device) for replay in replays)
-    return list(tqdm(prepare_iter, total=len(replays), desc="branch prepare", leave=False)) if progress else list(prepare_iter)
-
-
-def _stack_branches(branches: list[dict], device: torch.device) -> dict:
-    """Stack branch samples into one training batch."""
-    ticks = [branch["frames"].shape[0] for branch in branches]
-    max_ticks = max(ticks)
-    frames = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[1:])
-    raw_distances = torch.zeros(len(branches), max_ticks, *branches[0]["frames"].shape[2:])
-    actions = torch.zeros(len(branches), max_ticks, dtype=torch.long)
-    termination = torch.zeros(len(branches), max_ticks)
-    covered = torch.zeros(len(branches), max_ticks, dtype=torch.bool)
-    starts = torch.zeros(len(branches), max_ticks, dtype=torch.bool)
-    segment_lengths = torch.zeros(len(branches), max_ticks, dtype=torch.long)
-    for row, branch in enumerate(branches):
-        tick_count = branch["frames"].shape[0]
-        frames[row, :tick_count] = branch["frames"]
-        raw_distances[row, :tick_count] = branch["raw_distances"]
-        actions[row, :tick_count] = branch["actions"]
-        termination[row, :tick_count] = branch["termination"]
-        covered[row, :tick_count] = branch["covered"]
-        starts[row, :tick_count] = branch["segment_starts"]
-        segment_lengths[row, :tick_count] = branch["segment_lengths"]
-    return {
-        "frames": frames.to(device),
-        "raw_distances": raw_distances.to(device),
-        "actions": actions.to(device), "termination": termination.to(device),
-        "covered": covered.to(device), "segment_starts": starts.to(device),
-        "segment_lengths": segment_lengths.to(device),
-    }
-
-
-@torch.no_grad()
-def _evaluate_policy_il_branches(
-    system,
-    branches: list[dict],
-    batch_size: int,
-    device: torch.device,
-    imitation_kwargs: dict,
-) -> dict[str, float]:
-    """Evaluate one immutable branch set without changing model state."""
-    if not branches:
-        raise ValueError("policy IL validation requires at least one branch")
-    system.eval()
-    names = (
-        "loss", "behavior_action_loss", "termination_duration_loss",
-        "action_accuracy", "first_action_accuracy", "exact_segment_accuracy",
-        "endpoint_accuracy", "predicted_termination_rate", "expert_termination_rate",
-        "predicted_mean_duration", "expert_mean_duration",
-        "early_termination_rate", "late_termination_rate",
-    )
-    totals = {name: 0.0 for name in names}
-    steps = 0
-    for lo in range(0, len(branches), int(batch_size)):
-        mini = _stack_branches(branches[lo : lo + int(batch_size)], device)
-        out = system.action_imitation_unroll(
-            mini["frames"], mini["actions"],
-            mini["termination"], mini["covered"], mini["segment_starts"],
-            mini["segment_lengths"], **imitation_kwargs,
-        )
-        for name in names:
-            totals[name] += float(out[name].detach())
-        steps += 1
-    return {name: value / max(steps, 1) for name, value in totals.items()}
-
-
-def _make_controller(
-    config: dict,
-    system_path: Path,
-    device: torch.device,
-    inference_device: str | torch.device | None = None,
-    inference_threads: int | None = None,
-):
-    from .pogema_integration import TokenLMAPFConfig, TokenLMAPFInference
-
-    evaluation = config.get("evaluation", {}) or {}
-    return TokenLMAPFInference(TokenLMAPFConfig(
-        name="TokenLMAPF",
-        tokenizer_path="",
-        policy_path="",
-        system_path=str(system_path),
-        patch_radius=int(config["data"]["patch_radius"]),
-        inference_threads=int(
-            evaluation.get("inference_threads", 1)
-            if inference_threads is None else inference_threads
-        ),
-        device=str(
-            evaluation.get("inference_device", device)
-            if inference_device is None else inference_device
-        ),
-        fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.5)),
-        reset_recurrent_on_task=bool(evaluation.get("reset_recurrent_on_task", False)),
-        random_latent_seed=int(evaluation.get("random_latent_seed", config.get("seed", 0))),
-    ))
-
-
-def _policy_decision_agents(controller, num_agents: int) -> list[int]:
-    return [int(agent) for agent in controller.last_policy_agents[:num_agents]]
-
-
-def _anchor_sampling_metadata(controller, agent: int, frame: np.ndarray) -> dict:
-    metadata = getattr(controller, "last_policy_metadata", {}).get(int(agent), {})
-    latent = np.asarray(metadata.get("latent", ()), dtype=np.float32)
-    termination_probability = float(metadata.get("termination_probability", 0.5))
-    action_entropy = float(metadata.get("action_entropy", math.log(NUM_ACTIONS)))
-    dynamic = np.asarray(frame[1], dtype=np.float32)
-    congestion = float(np.clip(dynamic.sum() / max(dynamic.size, 1), 0.0, 1.0))
-    uncertainty = 1.0 - abs(2.0 * termination_probability - 1.0)
-    normalized_entropy = action_entropy / max(math.log(NUM_ACTIONS), 1e-6)
-    priority = 0.4 * uncertainty + 0.3 * normalized_entropy + 0.3 * congestion
-    return {
-        "candidate_latent": latent,
-        "termination_probability": termination_probability,
-        "action_entropy": action_entropy,
-        "local_congestion": congestion,
-        "priority_score": float(priority),
-    }
-
-
-def _latent_cosine_distance(left: np.ndarray, right: np.ndarray) -> float:
-    if left.size == 0 or right.size == 0 or left.shape != right.shape:
-        return 1.0
-    denominator = float(np.linalg.norm(left) * np.linalg.norm(right))
-    if denominator <= 1e-12:
-        return 1.0
-    return float(1.0 - np.clip(float(np.dot(left, right)) / denominator, -1.0, 1.0))
-
-
-def _select_anchor_mixture(
-    candidates: list[dict], count: int, rng: np.random.Generator,
-    *, prioritized: bool,
-) -> list[dict]:
-    """Select 50% priority, 25% latent diversity, and 25% uniform anchors."""
-    count = min(max(int(count), 0), len(candidates))
-    if count == 0:
-        return []
-    if not prioritized:
-        indices = rng.choice(len(candidates), size=count, replace=False)
-        return [candidates[int(index)] for index in sorted(indices.tolist())]
-
-    priority_count = count // 2
-    diversity_count = count // 4
-    selected: list[dict] = sorted(
-        candidates, key=lambda item: float(item.get("priority_score", 0.0)), reverse=True,
-    )[:priority_count]
-    selected_ids = {id(item) for item in selected}
-    remaining = [item for item in candidates if id(item) not in selected_ids]
-    for _ in range(min(diversity_count, len(remaining))):
-        if not selected:
-            chosen_index = int(rng.integers(len(remaining)))
-        else:
-            chosen_index = max(
-                range(len(remaining)),
-                key=lambda index: min(
-                    _latent_cosine_distance(
-                        np.asarray(remaining[index].get("candidate_latent", ()), dtype=np.float32),
-                        np.asarray(reference.get("candidate_latent", ()), dtype=np.float32),
-                    )
-                    for reference in selected
-                ),
-            )
-        chosen = remaining.pop(chosen_index)
-        selected.append(chosen)
-    uniform_count = count - len(selected)
-    if uniform_count > 0:
-        indices = rng.choice(len(remaining), size=uniform_count, replace=False)
-        selected.extend(remaining[int(index)] for index in indices.tolist())
-    return selected
-
-
-def _balanced_anchor_selection(
-    anchors: list[dict], count: int, seed: int, sampling: str,
-) -> list[dict]:
-    """Balance density and jobs before applying the requested local mixture."""
-    count = min(int(count), len(anchors))
-    if count <= 0:
-        return []
-    rng = np.random.default_rng(int(seed))
-    prioritized = str(sampling) == "stratified_priority"
-    by_density: dict[int, dict[str, list[dict]]] = {}
-    for anchor in anchors:
-        density = int(anchor["num_agents"])
-        job_key = str(anchor["job_key"])
-        by_density.setdefault(density, {}).setdefault(job_key, []).append(anchor)
-    densities = sorted(by_density)
-    selected: list[dict] = []
-    used: set[int] = set()
-    base, remainder = divmod(count, len(densities))
-    for density_index, density in enumerate(densities):
-        density_target = base + int(density_index < remainder)
-        jobs = sorted(by_density[density])
-        job_base, job_remainder = divmod(density_target, len(jobs))
-        for job_index, job_key in enumerate(jobs):
-            target = job_base + int(job_index < job_remainder)
-            chosen = _select_anchor_mixture(
-                by_density[density][job_key], target, rng, prioritized=prioritized,
-            )
-            selected.extend(chosen)
-            used.update(id(item) for item in chosen)
-    if len(selected) < count:
-        remaining = [anchor for anchor in anchors if id(anchor) not in used]
-        selected.extend(_select_anchor_mixture(
-            remaining, count - len(selected), rng, prioritized=prioritized,
-        ))
-    selected.sort(key=lambda item: int(item["candidate_order"]))
-    return selected[:count]
-
-
-def collect_online_anchors(
-    config: dict, controller, episodes: int,
-    max_anchors: int | None = None, seed_offset: int = 0,
-    agent_counts: list[int] | None = None, sampling: str | None = None,
-    scenario_start_offset: int = 0, scenario_count: int | None = None,
-) -> list[dict]:
-    """Roll out the frozen controller on train-window scenarios and snapshot
-    anchor states at real policy-decision ticks.
-
-    ``agent_counts`` restricts the rollout to a subset of densities (e.g.
-    [32, 48, 64] for the generalization experiment); None keeps the full
-    grid from the experiment config."""
-    from .evaluation import _native_jobs
-    from .pogema_benchmark import _load_benchmark, _map_size, wrap_global_guidance
-    from .pogema_data import _register_maps_once
-
-    benchmark_root = Path(config["pogema"]["benchmark_root"])
-    create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    steps = int((config.get("policy_il", {}) or {}).get(
-        "steps", config["evaluation"]["steps"],
-    ))
-    train_scenarios = int(
-        (config.get("policy_il", {}) or {}).get(
-            "scenario_pool", config["data"].get("train_episodes", episodes),
-        )
-        if scenario_count is None else scenario_count
-    )
-    candidates = list(_native_jobs(
-        config, start_offset=int(scenario_start_offset), count=train_scenarios,
-        agent_counts=agent_counts,
-    ))
-    jobs = _sample_balanced_scenario_jobs(
-        candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
-    )
-    policy_il = config.get("policy_il", {}) or {}
-    progress = bool(policy_il.get("progress", True))
-    sampling = str(sampling or policy_il.get("anchor_sampling", "random"))
-    stop_when_full = sampling in {"early_stop", "prefix"}
-    anchor_budget = int(max_anchors) if stop_when_full and max_anchors is not None else None
-    max_anchors_per_tick = max(1, int(policy_il.get("max_anchors_per_tick", 4)))
-    sampling_rng = np.random.default_rng(int(config.get("seed", 0)) + int(seed_offset))
-    anchors: list[dict] = []
-    job_iter = tqdm(jobs, desc="online rollout jobs", leave=False) if progress else jobs
-    for job_index, (experiment, maps, scenario_index, scenario, num_agents) in enumerate(job_iter):
-        _register_maps_once(registry, maps)
-        starts = scenario["agents_xy"][:num_agents]
-        target_streams = scenario["targets_xy"][:num_agents]
-        targets = [stream[0] for stream in target_streams]
-        env = wrap_global_guidance(create_env_base(Environment(
-            name="Environment",
-            size=_map_size(maps[scenario["map_name"]]),
-            map_name=scenario["map_name"],
-            agents_xy=starts,
-            targets_xy=targets,
-            possible_targets_xy=sorted({tuple(p) for stream in target_streams for p in stream}),
-            num_agents=num_agents,
-            max_episode_steps=steps,
-            obs_radius=int(config["data"]["patch_radius"]),
-            observation_type="POMAPF",
-            collision_system="soft",
-            on_target="restart",
-            seed=int(scenario.get("seed", config["seed"])) + seed_offset + job_index,
-            with_animation=False,
-        )))
-        observations, _ = env.reset()
-        if hasattr(controller, "set_random_latent_seed"):
-            controller.set_random_latent_seed(
-                int(config.get("seed", 0)) + int(seed_offset) + int(job_index) * 10_007
-            )
-        controller.reset_states()
-        controller.prepare(observations)
-        streams = [obs["global_lifelong_targets_xy"] for obs in observations]
-        exec_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
-        exec_raw_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
-        rewards = dones = info = None
-        tick_iter = tqdm(
-            range(steps), desc=f"online rollout ticks {job_index + 1}/{len(jobs)}",
-            leave=False,
-        ) if progress else range(steps)
-        for tick in tick_iter:
-            actions = controller.act(observations, rewards, dones, info)
-            actual = [tuple(int(v) for v in p) for p in env.unwrapped.grid.get_agents_xy()]
-            current_targets = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
-            grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
-            for agent in range(num_agents):
-                field = distance_field(grid, current_targets[agent])
-                exec_histories[agent].append(
-                    _agent_frame(grid, actual, current_targets, agent, int(config["data"]["patch_radius"]), field)
-                )
-                exec_raw_histories[agent].append(
-                    _raw_distance_patch(field, actual[agent], int(config["data"]["patch_radius"]))
-                )
-            observations, rewards, terminated, truncated, info = env.step(actions)
-            dones = [bool(a or b) for a, b in zip(terminated, truncated)]
-            anchor_agents = _policy_decision_agents(controller, num_agents)
-            if anchor_agents:
-                tick_candidates = []
-                for agent in anchor_agents:
-                    frame = exec_histories[agent][-1]
-                    tick_candidates.append({
-                        "positions": actual,
-                        "targets": current_targets,
-                        "streams": streams,
-                        "grid": grid,
-                        "focal": agent,
-                        "exec_frames": np.stack(exec_histories[agent], axis=0),
-                        "exec_raw_distances": np.stack(exec_raw_histories[agent], axis=0),
-                        "num_agents": int(num_agents),
-                        "job_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}",
-                        "group_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}:{tick}",
-                        "tick": int(tick),
-                        "candidate_order": int((job_index * steps + tick) * num_agents + agent),
-                        **_anchor_sampling_metadata(controller, agent, frame),
-                    })
-                tick_selected = _select_anchor_mixture(
-                    tick_candidates, max_anchors_per_tick, sampling_rng,
-                    prioritized=sampling == "stratified_priority",
-                )
-                if anchor_budget is not None:
-                    tick_selected = tick_selected[:max(anchor_budget - len(anchors), 0)]
-                anchors.extend(tick_selected)
-                if progress and hasattr(tick_iter, "set_postfix"):
-                    tick_iter.set_postfix(anchors=len(anchors))
-                if anchor_budget is not None and len(anchors) >= anchor_budget:
-                    break
-            if all(dones):
-                break
-        if anchor_budget is not None and len(anchors) >= anchor_budget:
-            break
-    if max_anchors is not None and len(anchors) > int(max_anchors):
-        anchors = _balanced_anchor_selection(
-            anchors, int(max_anchors), int(config.get("seed", 0)) + int(seed_offset), sampling,
-        )
-    return anchors
-
-
-def _collect_online_anchor_job(args) -> list[dict]:
-    (
-        config, system_path, device_name, job_index, total_jobs, job,
-        seed_offset, max_anchors, sampling,
-    ) = args
-    from .pogema_benchmark import _load_benchmark, _map_size, wrap_global_guidance
-    from .pogema_data import _register_maps_once
-
-    device = torch.device(device_name)
-    if device.type == "cpu":
-        torch.set_num_threads(1)
-        try:
-            torch.set_num_interop_threads(1)
-        except RuntimeError:
-            pass
-    benchmark_root = Path(config["pogema"]["benchmark_root"])
-    create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    steps = int((config.get("policy_il", {}) or {}).get(
-        "steps", config["evaluation"]["steps"],
-    ))
-    # Worker processes must not create their own tqdm bars: concurrent writes
-    # make the console unreadable. The parent process owns the parallel
-    # rollout progress bar in collect_online_anchors_parallel().
-    progress = False
-    policy_il = config.get("policy_il", {}) or {}
-    stop_when_full = str(sampling) in {"early_stop", "prefix"}
-    max_anchors_per_tick = max(1, int(policy_il.get("max_anchors_per_tick", 4)))
-    sampling_rng = np.random.default_rng(
-        int(config.get("seed", 0)) + int(seed_offset) + int(job_index) * 10_007
-    )
-    experiment, maps, scenario_index, scenario, num_agents = job
-    _register_maps_once(registry, maps)
-    starts = scenario["agents_xy"][:num_agents]
-    target_streams = scenario["targets_xy"][:num_agents]
-    targets = [stream[0] for stream in target_streams]
-    env = wrap_global_guidance(create_env_base(Environment(
-        name="Environment",
-        size=_map_size(maps[scenario["map_name"]]),
-        map_name=scenario["map_name"],
-        agents_xy=starts,
-        targets_xy=targets,
-        possible_targets_xy=sorted({tuple(p) for stream in target_streams for p in stream}),
-        num_agents=num_agents,
-        max_episode_steps=steps,
-        obs_radius=int(config["data"]["patch_radius"]),
-        observation_type="POMAPF",
-        collision_system="soft",
-        on_target="restart",
-        seed=int(scenario.get("seed", config["seed"])) + seed_offset + job_index,
-        with_animation=False,
-    )))
-    controller = _make_controller(
-        config, Path(system_path), device, inference_device=device,
-        inference_threads=int(policy_il.get("rollout_inference_threads", 1)),
-    )
-    if hasattr(controller, "set_random_latent_seed"):
-        controller.set_random_latent_seed(
-            int(config.get("seed", 0)) + int(seed_offset) + int(job_index) * 10_007
-        )
-    observations, _ = env.reset()
-    controller.reset_states()
-    controller.prepare(observations)
-    streams = [obs["global_lifelong_targets_xy"] for obs in observations]
-    exec_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
-    exec_raw_histories: list[list[np.ndarray]] = [[] for _ in range(num_agents)]
-    anchors: list[dict] = []
-    rewards = dones = info = None
-    tick_iter = tqdm(
-        range(steps), desc=f"online rollout ticks {job_index + 1}/{total_jobs}", leave=False,
-    ) if progress else range(steps)
-    for tick in tick_iter:
-        actions = controller.act(observations, rewards, dones, info)
-        actual = [tuple(int(v) for v in p) for p in env.unwrapped.grid.get_agents_xy()]
-        current_targets = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
-        grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
-        for agent in range(num_agents):
-            field = distance_field(grid, current_targets[agent])
-            exec_histories[agent].append(
-                _agent_frame(grid, actual, current_targets, agent, int(config["data"]["patch_radius"]), field)
-            )
-            exec_raw_histories[agent].append(
-                _raw_distance_patch(field, actual[agent], int(config["data"]["patch_radius"]))
-            )
-        observations, rewards, terminated, truncated, info = env.step(actions)
-        dones = [bool(a or b) for a, b in zip(terminated, truncated)]
-        anchor_agents = _policy_decision_agents(controller, num_agents)
-        if anchor_agents:
-            tick_candidates = []
-            for agent in anchor_agents:
-                frame = exec_histories[agent][-1]
-                tick_candidates.append({
-                    "positions": actual,
-                    "targets": current_targets,
-                    "streams": streams,
-                    "grid": grid,
-                    "focal": agent,
-                    "exec_frames": np.stack(exec_histories[agent], axis=0),
-                    "exec_raw_distances": np.stack(exec_raw_histories[agent], axis=0),
-                    "num_agents": int(num_agents),
-                    "job_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}",
-                    "group_key": f"{experiment}:{scenario_index}:{num_agents}:{job_index}:{tick}",
-                    "tick": int(tick),
-                    "candidate_order": int((job_index * steps + tick) * num_agents + agent),
-                    **_anchor_sampling_metadata(controller, agent, frame),
-                })
-            tick_selected = _select_anchor_mixture(
-                tick_candidates, max_anchors_per_tick, sampling_rng,
-                prioritized=str(sampling) == "stratified_priority",
-            )
-            if stop_when_full and max_anchors is not None:
-                tick_selected = tick_selected[:max(int(max_anchors) - len(anchors), 0)]
-            anchors.extend(tick_selected)
-            if progress and hasattr(tick_iter, "set_postfix"):
-                tick_iter.set_postfix(anchors=len(anchors))
-            if stop_when_full and max_anchors is not None and len(anchors) >= int(max_anchors):
-                break
-        if all(dones):
-            break
-    return anchors
-
-
-def collect_online_anchors_parallel(
-    config: dict, system_path: Path, device: torch.device, episodes: int,
-    max_anchors: int, seed_offset: int = 0,
-    agent_counts: list[int] | None = None, workers: int = 1, sampling: str | None = None,
-    scenario_start_offset: int = 0, scenario_count: int | None = None,
-) -> list[dict]:
-    """Parallel rollout over independent benchmark jobs."""
-    from .evaluation import _native_jobs
-
-    train_scenarios = int(
-        (config.get("policy_il", {}) or {}).get(
-            "scenario_pool", config["data"].get("train_episodes", episodes),
-        )
-        if scenario_count is None else scenario_count
-    )
-    candidates = list(_native_jobs(
-        config, start_offset=int(scenario_start_offset), count=train_scenarios,
-        agent_counts=agent_counts,
-    ))
-    if not candidates:
-        return []
-    jobs = _sample_balanced_scenario_jobs(
-        candidates, int(episodes), int(config.get("seed", 0)) + int(seed_offset),
-    )
-    workers = max(1, min(int(workers), len(jobs)))
-    policy_il = config.get("policy_il", {}) or {}
-    sampling = str(sampling or policy_il.get("anchor_sampling", "random"))
-    stop_when_full = sampling in {"early_stop", "prefix"}
-    per_job_budget = max(1, math.ceil(int(max_anchors) / len(jobs))) if stop_when_full else None
-    rollout_device = torch.device(str(
-        policy_il.get("rollout_device", "cpu")
-    ))
-    if rollout_device.type != "cpu":
-        raise ValueError("policy_il.rollout_device currently supports only 'cpu'")
-    args = [
-        (
-            config, str(Path(system_path).resolve()), str(rollout_device), job_index, len(jobs), job,
-            seed_offset, per_job_budget, sampling,
-        )
-        for job_index, job in enumerate(jobs)
-    ]
-    progress = bool(policy_il.get("progress", True))
-    anchors: list[dict] = []
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        result_iter = pool.map(_collect_online_anchor_job, args)
-        if progress:
-            result_iter = tqdm(result_iter, total=len(args), desc=f"online rollout jobs x{workers}", leave=False)
-        for job_anchors in result_iter:
-            anchors.extend(job_anchors)
-    if len(anchors) > int(max_anchors):
-        anchors = _balanced_anchor_selection(
-            anchors, int(max_anchors),
-            int(config.get("seed", 0)) + int(seed_offset), sampling,
-        )
-    return anchors
-
-
-def _probe_controller(
-    config: dict, controller, device: torch.device, max_steps: int,
-) -> dict[str, float]:
-    """Light per-iteration probe: one 32-agent validation episode."""
-    from .evaluation import _native_jobs
-    from .pogema_benchmark import _load_benchmark, _map_size, run_controller, wrap_global_guidance
-    from .pogema_data import _register_maps_once
-
-    benchmark_root = Path(config["pogema"]["benchmark_root"])
-    create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    jobs = list(_native_jobs(config, count=1, agent_counts=[32]))
-    if not jobs:
-        return {}
-    experiment, maps, scenario_index, scenario, num_agents = jobs[0]
-    _register_maps_once(registry, maps)
-    starts = scenario["agents_xy"][:num_agents]
-    target_streams = scenario["targets_xy"][:num_agents]
-    targets = [stream[0] for stream in target_streams]
-    env = wrap_global_guidance(create_env_base(Environment(
-        name="Environment",
-        size=_map_size(maps[scenario["map_name"]]),
-        map_name=scenario["map_name"],
-        agents_xy=starts,
-        targets_xy=targets,
-        possible_targets_xy=sorted({tuple(p) for stream in target_streams for p in stream}),
-        num_agents=num_agents,
-        max_episode_steps=max_steps,
-        obs_radius=int(config["data"]["patch_radius"]),
-        observation_type="POMAPF",
-        collision_system="soft",
-        on_target="restart",
-        seed=int(scenario.get("seed", config["seed"])),
-        with_animation=False,
-    )))
-    metrics, _ = _run_probe_episode(env, controller, max_steps)
-    return metrics
-
-
-def _run_probe_episode(env, controller, max_steps: int) -> tuple[dict, dict]:
-    from .pogema_benchmark import run_controller
-
-    return run_controller(env, controller, max_steps)
-
-
-def train_online_dual_online(
-    system_path: Path, tokenizer_path: Path, policy_path: Path, data_dir: Path,
-    run_dir: Path, method: str, data_cfg: dict, cfg: dict,
-    device: torch.device, seed: int,
-):
-    """Outer loop that repeatedly calls decoder-rl and policy-il stages."""
-    dual = cfg.get("dual", {}) or {}
-    iterations = int(dual.get("iterations", 8))
-    resume_from = int(dual.get("resume_from", 0))
-    probe_every = int(dual.get("probe_every", 1))
-    models_dir = run_dir / "models"
-    metrics_dir = run_dir / "metrics"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = _two_cnn_checkpoint_path(models_dir, method)
-    history: list[dict] = []
-    for iteration in range(resume_from + 1, iterations + 1):
-        print(json.dumps({"stage": "train_online_dual", "iteration": iteration, "step": "decoder_rl"}))
-        _, decoder_metrics = run_decoder_rl_stage(
-            system_path, tokenizer_path, policy_path, data_dir, run_dir, method,
-            data_cfg, cfg, device, seed + iteration,
-        )
-        print(json.dumps({"stage": "train_online_dual", "iteration": iteration, "step": "policy_il"}))
-        checkpoint_path, policy_metrics = run_policy_il_stage(
-            system_path, tokenizer_path, policy_path, data_dir, run_dir, method,
-            data_cfg, cfg, device, seed + iteration,
-        )
-        row = {
-            "iteration": iteration,
-            **{
-                (k if k.startswith("decoder_") else f"decoder_{k}"): v
-                for k, v in decoder_metrics.items()
-                if k not in {"method", "architecture"}
-            },
-            **{f"policy_{k}": v for k, v in policy_metrics.items() if k not in {"method", "architecture"}},
-        }
-        if probe_every and iteration % probe_every == 0:
-            controller = _make_controller(cfg, checkpoint_path, device)
-            probe = _probe_controller(cfg, controller, device, int(cfg["evaluation"]["steps"]))
-            row.update({f"probe_{k}": v for k, v in probe.items()})
-        history.append(row)
-        _save_system(
-            *load_online_dual(str(checkpoint_path.resolve()), device),
-            models_dir / f"online_dual_action_il_{method}_iter{iteration:02d}.pt",
-        )
-        print(json.dumps({
-            "stage": "train_online_dual", "iteration": iteration,
-            "decoder_loss": row.get("decoder_loss", 0.0),
-            "decoder_reward_score": row.get("decoder_reward_score", 0.0),
-            "decoder_goal_completion": row.get("decoder_goal_completion_rate", 0.0),
-            "decoder_progress": row.get("decoder_progress_reward", 0.0),
-            "decoder_invalid_static": row.get("decoder_invalid_static_rate", 0.0),
-            "decoder_dynamic_blocked": row.get("decoder_dynamic_block_rate", 0.0),
-            "decoder_latent_consistency_mse": row.get("decoder_latent_consistency_mse", 0.0),
-            "decoder_tick_progress_reward": row.get("decoder_tick_progress_reward", 0.0),
-            "policy_behavior_action_loss": row.get(
-                "policy_behavior_action_loss", 0.0,
-            ),
-            "policy_termination_duration_loss": row.get(
-                "policy_termination_duration_loss", 0.0,
-            ),
-            "throughput": row.get("probe_avg_throughput", None),
-            "static_rejections": row.get("probe_token_static_rejections", None),
-            "reservation_rejections": row.get("probe_token_reservation_rejections", None),
-        }))
-    result = {
-        "method": method, "architecture": "deterministic_spatial_online_dual",
-        "frozen": "decoder backbone,decoder branch,tokenizer twin during policy IL",
-        "history": history,
-    }
-    (metrics_dir / f"online_dual_{method}.json").write_text(
-        json.dumps(result, indent=2), encoding="utf-8"
-    )
-    return checkpoint_path, result
-
-
 def run_decoder_rl_stage(
     system_path: Path, tokenizer_path: Path, policy_path: Path,
     data_dir: Path, run_dir: Path, method: str, data_cfg: dict, cfg: dict,
@@ -2431,19 +1416,13 @@ def run_decoder_rl_stage(
     metrics_dir = run_dir / "metrics"
     models_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = _two_cnn_checkpoint_path(models_dir, method)
+    checkpoint_path = _decoder_checkpoint_path(models_dir, method)
 
     system_path = Path(system_path)
     if checkpoint_path.exists():
         system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
     elif system_path.exists():
-        loaded = _load_two_cnn_or_none(system_path, device)
-        if loaded is None:
-            twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
-            policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
-            system = OnlineDualToken(twin, policy).to(device).eval()
-        else:
-            system, twin = loaded
+        system, twin = load_online_dual(str(system_path.resolve()), device)
     else:
         twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
         policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
@@ -2451,7 +1430,9 @@ def run_decoder_rl_stage(
         system_path.parent.mkdir(parents=True, exist_ok=True)
         _save_system(system, twin, system_path)
     _save_system(system, twin, checkpoint_path)
-    metrics = _environment_decoder_rl_update(system, twin, cfg, device, seed)
+    metrics = _environment_decoder_rl_update(
+        system, twin, cfg, device, seed, run_dir / "cache" / "distance_fields",
+    )
     system.to(device).eval()
     _save_system(system, twin, checkpoint_path)
     _save_system(system, twin, models_dir / "online_dual_online.pt")
@@ -2461,303 +1442,4 @@ def run_decoder_rl_stage(
         **metrics,
     }
     (metrics_dir / f"decoder_rl_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return checkpoint_path, result
-
-
-def run_policy_il_stage(
-    system_path: Path, tokenizer_path: Path, policy_path: Path,
-    data_dir: Path, run_dir: Path, method: str, data_cfg: dict, cfg: dict,
-    device: torch.device, seed: int,
-) -> tuple[Path, dict]:
-    """Run only online-dual policy imitation from RHCR branch labels."""
-    seed_everything(seed + 7)
-    policy_il = cfg.get("policy_il", {}) or {}
-    rollout_workers = int(policy_il.get("rollout_workers", 1))
-    rollout_episodes = int(policy_il.get(
-        "rollout_jobs_per_iteration", policy_il.get("rollout_episodes", rollout_workers),
-    ))
-    anchors_per_iteration = int(policy_il.get("anchors_per_iteration", 64))
-    validation_jobs = int(policy_il.get("validation_jobs", min(rollout_episodes, 8)))
-    validation_anchors_count = int(policy_il.get(
-        "validation_anchors", min(anchors_per_iteration, 256),
-    ))
-    validation_scenario_count = int(policy_il.get(
-        "validation_scenario_pool", data_cfg.get("val_episodes", validation_jobs),
-    ))
-    validation_start_offset = int(policy_il.get(
-        "validation_start_offset",
-        policy_il.get("scenario_pool", data_cfg.get("train_episodes", rollout_episodes)),
-    ))
-    if min(validation_jobs, validation_anchors_count, validation_scenario_count) <= 0:
-        raise ValueError(
-            "policy_il validation_jobs, validation_anchors, and validation_scenario_pool "
-            "must be positive"
-        )
-    branch_horizon = int(policy_il.get("branch_horizon", 24))
-    policy_max_epochs = int(policy_il.get("policy_max_epochs",  1))
-    policy_min_epochs = int(policy_il.get("policy_min_epochs", 1))
-    policy_patience = int(policy_il.get("policy_patience", 2))
-    policy_min_delta = float(policy_il.get("policy_min_delta", 1e-4))
-    batch_size = int(policy_il.get("batch_size", 16))
-    branch_workers = int(policy_il.get("branch_workers", 0))
-    anchor_sampling = str(policy_il.get("anchor_sampling", "random"))
-    high_learning_rate = float(policy_il.get("high_learning_rate", policy_il.get("learning_rate", 3e-4)))
-    imitation_kwargs = {
-        "behavior_action_weight": float(policy_il.get("behavior_action_weight", 1.0)),
-        "termination_duration_weight": float(policy_il.get("termination_duration_weight", 0.1)),
-        "stop_threshold": float(policy_il.get("stop_threshold", 0.5)),
-    }
-    for name in ("behavior_action_weight", "termination_duration_weight"):
-        if imitation_kwargs[name] < 0:
-            raise ValueError(f"policy_il.{name} must be non-negative")
-    if not 0.0 < imitation_kwargs["stop_threshold"] < 1.0:
-        raise ValueError("policy_il.stop_threshold must be between 0 and 1")
-    event_min_len = int(data_cfg.get("event_min_len", 3))
-    radius = int(data_cfg.get("patch_radius", 5))
-
-    models_dir = run_dir / "models"
-    metrics_dir = run_dir / "metrics"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = _two_cnn_checkpoint_path(models_dir, method)
-
-    system_path = Path(system_path)
-    if checkpoint_path.exists():
-        system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
-    elif system_path.exists():
-        loaded = _load_two_cnn_or_none(system_path, device)
-        if loaded is None:
-            twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
-            policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
-            system = OnlineDualToken(twin, policy).to(device).eval()
-        else:
-            system, twin = loaded
-    else:
-        twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
-        policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
-        system = OnlineDualToken(twin, policy).to(device).eval()
-        system_path.parent.mkdir(parents=True, exist_ok=True)
-        _save_system(system, twin, system_path)
-    _freeze_policy_il(system, False)
-    twin.to(device).eval()
-    for parameter in twin.parameters():
-        parameter.requires_grad_(False)
-    trainable = [p for p in system.parameters() if p.requires_grad]
-    policy_backbone_parameters = [
-        parameter for name, parameter in system.named_parameters()
-        if parameter.requires_grad and name.startswith("policy_backbone.")
-    ]
-    policy_head_parameters = [
-        parameter for name, parameter in system.named_parameters()
-        if parameter.requires_grad and not name.startswith("policy_backbone.")
-    ]
-    policy_backbone_learning_rate = float(policy_il.get(
-        "policy_backbone_learning_rate", high_learning_rate * 0.1,
-    ))
-    optimizer_groups = []
-    if policy_backbone_parameters:
-        optimizer_groups.append({
-            "params": policy_backbone_parameters,
-            "lr": policy_backbone_learning_rate,
-        })
-    if policy_head_parameters:
-        optimizer_groups.append({"params": policy_head_parameters, "lr": high_learning_rate})
-    optimizer = torch.optim.AdamW(optimizer_groups)
-    metric_names = (
-        "loss", "behavior_action_loss", "termination_duration_loss",
-        "action_accuracy", "first_action_accuracy", "exact_segment_accuracy",
-        "endpoint_accuracy", "predicted_termination_rate", "expert_termination_rate",
-        "predicted_mean_duration", "expert_mean_duration",
-        "early_termination_rate", "late_termination_rate",
-    )
-    last_metrics = {name: 0.0 for name in metric_names}
-    last_metrics.update({f"val_{name}": 0.0 for name in metric_names})
-    last_metrics["epochs"] = 0.0
-    anchors: list[dict] = []
-    branches: list[dict] = []
-
-    # Build validation data exactly once from a disjoint scenario window and
-    # the pre-IL policy snapshot. Every epoch is therefore compared on the
-    # same anchors, RHCR branches, frames, actions, and tokenizer latents.
-    system.to(device).eval()
-    _save_system(system, twin, checkpoint_path)
-    validation_seed = int(seed) + 90_000_000
-    validation_agent_counts = policy_il.get(
-        "validation_agent_counts", policy_il.get("rollout_agent_counts"),
-    )
-    if rollout_workers > 1:
-        validation_anchors = collect_online_anchors_parallel(
-            cfg, checkpoint_path, device, validation_jobs,
-            max_anchors=validation_anchors_count, seed_offset=validation_seed,
-            agent_counts=validation_agent_counts, workers=rollout_workers,
-            sampling="random", scenario_start_offset=validation_start_offset,
-            scenario_count=validation_scenario_count,
-        )
-    else:
-        validation_controller = _make_controller(cfg, checkpoint_path, device)
-        validation_anchors = collect_online_anchors(
-            cfg, validation_controller, validation_jobs,
-            max_anchors=validation_anchors_count, seed_offset=validation_seed,
-            agent_counts=validation_agent_counts, sampling="random",
-            scenario_start_offset=validation_start_offset,
-            scenario_count=validation_scenario_count,
-        )
-    if not validation_anchors:
-        raise RuntimeError("no fixed validation anchors collected for policy IL")
-    validation_branches = build_expert_branches(
-        validation_anchors, branch_horizon, event_min_len, radius, device, twin,
-        workers=branch_workers, progress=bool(policy_il.get("progress", True)),
-    )
-    if not validation_branches:
-        raise RuntimeError("no fixed validation branches generated for policy IL")
-
-    epoch_zero_validation = _evaluate_policy_il_branches(
-        system, validation_branches, batch_size, device, imitation_kwargs,
-    )
-    last_metrics.update({
-        f"val_{name}": value for name, value in epoch_zero_validation.items()
-    })
-    best_loss, stale = epoch_zero_validation["loss"], 0
-    best_trainable_state = {
-        name: parameter.detach().clone()
-        for name, parameter in system.named_parameters()
-        if parameter.requires_grad
-    }
-    best_metrics = dict(last_metrics)
-    print(json.dumps({
-        "stage": "policy_il", "epoch": 0,
-        "val_loss": epoch_zero_validation["loss"],
-        "val_behavior_action_loss": epoch_zero_validation["behavior_action_loss"],
-        "val_termination_duration_loss": epoch_zero_validation["termination_duration_loss"],
-        "val_action_accuracy": epoch_zero_validation["action_accuracy"],
-        "val_predicted_mean_duration": epoch_zero_validation["predicted_mean_duration"],
-    }))
-    max_epochs = policy_max_epochs
-    for epoch in range(1, max_epochs + 1):
-        # Sample from the policy produced by the previous epoch. Parallel
-        # workers load this checkpoint; the single-worker path constructs a
-        # fresh controller from the same snapshot.
-        system.to(device).eval()
-        _save_system(system, twin, checkpoint_path)
-        epoch_seed = int(seed) + epoch * 100_000
-        if rollout_workers > 1:
-            anchors = collect_online_anchors_parallel(
-                cfg, checkpoint_path, device, rollout_episodes,
-                max_anchors=anchors_per_iteration, seed_offset=epoch_seed,
-                agent_counts=policy_il.get("rollout_agent_counts"),
-                workers=rollout_workers, sampling=anchor_sampling,
-            )
-        else:
-            controller = _make_controller(cfg, checkpoint_path, device)
-            anchors = collect_online_anchors(
-                cfg, controller, rollout_episodes,
-                max_anchors=anchors_per_iteration, seed_offset=epoch_seed,
-                agent_counts=policy_il.get("rollout_agent_counts"),
-                sampling=anchor_sampling,
-            )
-        if not anchors:
-            raise RuntimeError(f"no anchors collected for policy IL epoch {epoch}")
-        branches = build_expert_branches(
-            anchors, branch_horizon, event_min_len, radius, device, twin,
-            workers=branch_workers, progress=bool(policy_il.get("progress", True)),
-        )
-        if not branches:
-            raise RuntimeError(f"no expert branches generated for policy IL epoch {epoch}")
-
-        system.train()
-        system.decoder_backbone.eval()
-        system.latent_decoder.eval()
-        twin.eval()
-        totals = {name: 0.0 for name in metric_names}
-        steps = 0
-        indices = torch.randperm(len(branches))
-        for lo in range(0, len(branches), batch_size):
-            mini = _stack_branches([branches[index] for index in indices[lo : lo + batch_size]], device)
-            optimizer.zero_grad(set_to_none=True)
-            out = system.action_imitation_unroll(
-                mini["frames"], mini["actions"],
-                mini["termination"], mini["covered"], mini["segment_starts"],
-                mini["segment_lengths"], **imitation_kwargs,
-            )
-            out["loss"].backward()
-            torch.nn.utils.clip_grad_norm_(trainable, 5.0)
-            optimizer.step()
-            for name in totals:
-                totals[name] += float(out[name].detach())
-            steps += 1
-        last_metrics = {name: value / max(steps, 1) for name, value in totals.items()}
-        validation_metrics = _evaluate_policy_il_branches(
-            system, validation_branches, batch_size, device, imitation_kwargs,
-        )
-        last_metrics.update({f"val_{name}": value for name, value in validation_metrics.items()})
-        last_metrics["epochs"] = float(epoch)
-        print(json.dumps({
-            "stage": "policy_il", "epoch": epoch,
-            "behavior_action_loss": last_metrics["behavior_action_loss"],
-            "termination_duration_loss": last_metrics["termination_duration_loss"],
-            "action_accuracy": last_metrics["action_accuracy"],
-            "predicted_mean_duration": last_metrics["predicted_mean_duration"],
-            "val_loss": last_metrics["val_loss"],
-            "val_behavior_action_loss": last_metrics["val_behavior_action_loss"],
-            "val_termination_duration_loss": last_metrics["val_termination_duration_loss"],
-            "val_action_accuracy": last_metrics["val_action_accuracy"],
-            "val_predicted_mean_duration": last_metrics["val_predicted_mean_duration"],
-        }))
-        if last_metrics["val_loss"] < best_loss - policy_min_delta:
-            best_loss, stale = last_metrics["val_loss"], 0
-            with torch.no_grad():
-                best_trainable_state = {
-                    name: parameter.detach().clone()
-                    for name, parameter in system.named_parameters()
-                    if parameter.requires_grad
-                }
-            best_metrics = dict(last_metrics)
-        else:
-            stale += 1
-        if epoch >= policy_min_epochs and policy_patience > 0 and stale >= policy_patience:
-            break
-
-    system.to(device).eval()
-    if best_trainable_state is not None:
-        with torch.no_grad():
-            for name, parameter in system.named_parameters():
-                if name in best_trainable_state:
-                    parameter.copy_(best_trainable_state[name].to(parameter.device))
-        last_metrics = best_metrics
-    _save_system(system, twin, checkpoint_path)
-    _save_system(system, twin, models_dir / "online_dual_online.pt")
-    anchor_group_counts: dict[str, int] = {}
-    for anchor in anchors:
-        key = str(anchor.get("group_key", "unknown"))
-        anchor_group_counts[key] = anchor_group_counts.get(key, 0) + 1
-    result = {
-        "method": method,
-        "architecture": "deterministic_spatial_online_dual",
-        "n_anchors": len(anchors),
-        "n_segments": sum(branch["n_segments"] for branch in branches),
-        "n_anchor_groups": len(anchor_group_counts),
-        "mean_anchors_per_group": (
-            len(anchors) / max(len(anchor_group_counts), 1)
-        ),
-        "anchor_density_counts": {
-            str(density): sum(int(anchor.get("num_agents", -1)) == density for anchor in anchors)
-            for density in sorted({int(anchor.get("num_agents", -1)) for anchor in anchors})
-        },
-        "mean_anchor_priority": float(np.mean([
-            float(anchor.get("priority_score", 0.0)) for anchor in anchors
-        ])) if anchors else 0.0,
-        "rhcr_calls": len(anchor_group_counts),
-        "n_validation_anchors": len(validation_anchors),
-        "n_validation_segments": sum(
-            branch["n_segments"] for branch in validation_branches
-        ),
-        "completed_epochs": int(epoch),
-        "best_epoch": int(last_metrics["epochs"]),
-        "validation_loss_improvement_vs_epoch0": (
-            float(epoch_zero_validation["loss"])
-            - float(last_metrics["val_loss"])
-        ),
-        **last_metrics,
-    }
-    (metrics_dir / f"policy_il_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return checkpoint_path, result

@@ -1,6 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import copy
 import math
 
 import torch
@@ -455,35 +456,6 @@ class DynamicPolicyConfig:
     latent_dropout: float = 0.1
 
 
-def persistent_issued_latents(
-    candidate_latents: torch.Tensor,
-    termination_logits: torch.Tensor,
-    covered: torch.Tensor,
-    stop_threshold: float,
-) -> torch.Tensor:
-    """Hold an issued deterministic token until pre-action renewal."""
-    batch, ticks = covered.shape
-    active_rows: list[torch.Tensor] = []
-    for batch_index in range(batch):
-        active = None
-        row: list[torch.Tensor] = []
-        for tick in range(ticks):
-            candidate = candidate_latents[batch_index, tick]
-            if not bool(covered[batch_index, tick]):
-                row.append(candidate * 0.0)
-                continue
-            if active is None:
-                active = candidate
-            else:
-                probability = torch.sigmoid(termination_logits[batch_index, tick])
-                hard = (probability >= float(stop_threshold)).to(probability.dtype)
-                gate = hard + probability - probability.detach()
-                active = gate * candidate + (1.0 - gate) * active
-            row.append(active)
-        active_rows.append(torch.stack(row, 0))
-    return torch.stack(active_rows, 0)
-
-
 class RecurrentDualTokenPolicy(nn.Module):
     def __init__(self, config: DynamicPolicyConfig):
         super().__init__()
@@ -669,313 +641,6 @@ class OnlineDualToken(nn.Module):
 
     # -- training ----------------------------------------------------------
 
-    def unroll(
-        self, frames: torch.Tensor, latents: torch.Tensor, actions: torch.Tensor,
-        termination: torch.Tensor, covered: torch.Tensor, segment_starts: torch.Tensor,
-        init_h: torch.Tensor | None = None, init_l: torch.Tensor | None = None,
-        burn_in: int = 0, action_loss_weight: float = 1.0, termination_weight: float = 1.0,
-        decode_latents: str = "labels",
-        return_action_logits: bool = False,
-    ) -> dict[str, torch.Tensor]:
-        """Full-sequence unroll for SFT/online imitation.
-
-        ``frames`` [B,T,3,H,W]; ``latents`` [B,T,Z] teacher-forced segment latents;
-        ``actions`` [B,T] expert actions; ``termination`` [B,T] float labels
-        (1 at the last action of each segment); ``covered`` [B,T] bool ticks
-        inside expert segments; ``segment_starts`` [B,T] bool ticks where a
-        segment begins (latent regression is supervised there). Both GRUs advance over
-        the whole sequence; the decoder decodes every covered tick
-        (independent lightweight single-query spatial reads over the covered
-        flat batch).
-
-        ``decode_latents`` controls decoder conditioning: ``labels`` uses
-        expert tokenizer latents, ``policy`` uses the policy latent, ``zero``
-        blanks the latent, ``random`` uses N(0,I), ``mixed`` samples among
-        labels/policy/random, and ``robust`` mixes expert, policy, and small
-        expert-latent perturbations.
-        """
-        batch, ticks = frames.shape[:2]
-        flat_frames = frames.reshape(batch * ticks, *frames.shape[2:])
-        policy_spatial = self.policy_backbone(flat_frames)
-        decoder_spatial = self.decoder_backbone(flat_frames)
-        policy_pooled = policy_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
-        policy_spatial = policy_spatial.view(batch, ticks, *policy_spatial.shape[1:])
-        decoder_pooled = decoder_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
-        decoder_spatial = decoder_spatial.view(
-            batch, ticks, *decoder_spatial.shape[1:]
-        )
-        if init_h is None:
-            init_h = torch.zeros(batch, self.tokenizer_config.hidden_dim, device=frames.device)
-        if init_l is None:
-            init_l = torch.zeros(batch, self.tokenizer_config.hidden_dim, device=frames.device)
-        h, l = init_h, init_l
-        h_states: list[torch.Tensor] = []
-        l_states: list[torch.Tensor] = []
-        for tick in range(ticks):
-            if tick < burn_in:
-                with torch.no_grad():
-                    h = self.gru_h(policy_pooled[:, tick], h.detach())
-                    l = self.gru_l(decoder_pooled[:, tick], l.detach())
-                h = h.detach(); l = l.detach()
-            else:
-                h = self.gru_h(policy_pooled[:, tick], h)
-                l = self.gru_l(decoder_pooled[:, tick], l)
-            h_states.append(h)
-            l_states.append(l)
-        h_states = torch.stack(h_states, 1)
-        l_states = torch.stack(l_states, 1)
-
-        covered_flat = covered.reshape(-1)
-        rows = torch.nonzero(covered_flat).squeeze(-1)
-        action_loss = termination_loss = termination_accuracy = termination_total = covered_count = 0
-        action_accuracy = 0
-        action_logits = None
-        term_logits = torch.empty(0, device=frames.device)
-        if len(rows):
-            label_source = latents.reshape(batch * ticks, -1)
-            state = h_states.reshape(batch * ticks, -1)
-            policy_latent = self.issue_latent(
-                state, policy_spatial.reshape(batch * ticks, *policy_spatial.shape[2:]),
-            )
-            policy_source = policy_latent.detach()
-            zero_source = torch.zeros_like(label_source)
-            random_source = torch.randn_like(label_source)
-            decode_source = torch.zeros_like(label_source)
-            use_token_frozen = decode_latents.endswith("_token")
-            base_decode_latents = decode_latents[:-6] if use_token_frozen else decode_latents
-            if base_decode_latents == "labels":
-                decode_source = label_source
-            elif base_decode_latents == "policy":
-                decode_source = policy_source
-            elif base_decode_latents == "zero":
-                decode_source = zero_source
-            elif base_decode_latents == "random":
-                decode_source = random_source
-            elif base_decode_latents == "mixed":
-                choice = torch.randint(3, (label_source.shape[0],), device=label_source.device)
-                decode_source = torch.where(choice[:, None] == 0, label_source, torch.where(
-                    choice[:, None] == 1, policy_source, random_source,
-                ))
-            elif base_decode_latents == "robust":
-                draw = torch.rand(label_source.shape[0], device=label_source.device)
-                perturb_scale = float(getattr(self, "robust_latent_noise_std", 0.05))
-                perturbed_source = label_source + perturb_scale * torch.randn_like(label_source)
-                decode_source = torch.where(draw[:, None] < 0.5, label_source, torch.where(
-                    draw[:, None] < 0.8, policy_source, perturbed_source,
-                ))
-            else:
-                raise ValueError(f"unsupported decode_latents={decode_latents!r}")
-            if use_token_frozen:
-                for batch_index in range(batch):
-                    active = None
-                    for tick in range(ticks):
-                        if bool(segment_starts[batch_index, tick]):
-                            flat_index = batch_index * ticks + tick
-                            active = decode_source[flat_index].clone()
-                        if bool(covered[batch_index, tick]) and active is not None:
-                            decode_source[batch_index * ticks + tick] = active
-                        if bool(termination[batch_index, tick]) and bool(covered[batch_index, tick]):
-                            active = None
-            action_logits = self.decode(
-                decoder_spatial.reshape(
-                    batch * ticks, *decoder_spatial.shape[2:]
-                ).index_select(0, rows),
-                decode_source.index_select(0, rows),
-                l_states.reshape(batch * ticks, -1).index_select(0, rows),
-            )
-            action_targets = actions.reshape(-1)[rows]
-            action_loss = F.cross_entropy(action_logits, action_targets)
-            action_accuracy = (action_logits.argmax(-1) == action_targets).float().mean()
-            term_targets = termination.reshape(-1)[rows]
-            term_logits = self.policy_termination_head(
-                h_states.reshape(batch * ticks, -1).index_select(0, rows)
-            ).squeeze(-1)
-            termination_loss = F.binary_cross_entropy_with_logits(term_logits, term_targets)
-            termination_accuracy = ((term_logits > 0) == (term_targets > 0.5)).float().mean()
-            termination_total = len(term_targets)
-            covered_count = len(rows)
-
-        starts_flat = segment_starts.reshape(-1)
-        start_rows = torch.nonzero(starts_flat).squeeze(-1)
-        high_loss = high_accuracy = start_count = 0
-        if len(start_rows):
-            state = h_states.reshape(batch * ticks, -1).index_select(0, start_rows)
-            start_spatial = policy_spatial.reshape(
-                batch * ticks, *policy_spatial.shape[2:]
-            ).index_select(0, start_rows)
-            predicted_latent = self.issue_latent(state, start_spatial)
-            targets = latents.reshape(batch * ticks, -1).index_select(0, start_rows)
-            high_loss = F.mse_loss(predicted_latent, targets)
-            high_accuracy = F.cosine_similarity(predicted_latent, targets, dim=-1).mean()
-            start_count = len(start_rows)
-        result = {
-            "high_loss": high_loss, "action_loss": action_loss, "termination_loss": termination_loss,
-            "loss": high_loss + action_loss_weight * action_loss + termination_weight * termination_loss,
-            "policy_termination_loss": termination_loss,
-            "termination_accuracy": termination_accuracy, "high_accuracy": high_accuracy,
-            "policy_termination_accuracy": termination_accuracy,
-            "action_accuracy": action_accuracy,
-            "termination_total": termination_total, "covered_count": covered_count, "start_count": start_count,
-            "policy_termination_positive_rate": (
-                (torch.sigmoid(term_logits) > 0.5).float().mean() if len(rows) else 0
-            ),
-        }
-        if return_action_logits:
-            result["action_logits"] = action_logits
-            result["action_rows"] = rows
-        return result
-
-    def action_imitation_unroll(
-        self,
-        frames: torch.Tensor,
-        actions: torch.Tensor,
-        termination: torch.Tensor,
-        covered: torch.Tensor,
-        segment_starts: torch.Tensor,
-        segment_lengths: torch.Tensor,
-        *,
-        behavior_action_weight: float = 1.0,
-        termination_duration_weight: float = 0.1,
-        stop_threshold: float = 0.5,
-    ) -> dict[str, torch.Tensor]:
-        """Jointly train persistent latents and termination from RHCR actions."""
-        batch, ticks = frames.shape[:2]
-        flat_frames = frames.reshape(batch * ticks, *frames.shape[2:])
-        policy_spatial = self.policy_backbone(flat_frames)
-        decoder_spatial = self.decoder_backbone(flat_frames)
-        policy_pooled = policy_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
-        policy_spatial = policy_spatial.view(batch, ticks, *policy_spatial.shape[1:])
-        decoder_pooled = decoder_spatial.mean(dim=(2, 3)).view(batch, ticks, -1)
-        decoder_spatial = decoder_spatial.view(
-            batch, ticks, *decoder_spatial.shape[1:]
-        )
-        h = frames.new_zeros(batch, self.tokenizer_config.hidden_dim)
-        l = frames.new_zeros(batch, self.tokenizer_config.hidden_dim)
-        h_states: list[torch.Tensor] = []
-        l_states: list[torch.Tensor] = []
-        for tick in range(ticks):
-            h = self.gru_h(policy_pooled[:, tick], h)
-            l = self.gru_l(decoder_pooled[:, tick], l)
-            h_states.append(h)
-            l_states.append(l)
-        h_states_t = torch.stack(h_states, 1)
-        l_states_t = torch.stack(l_states, 1)
-        candidate_latents = self.issue_latent(
-            h_states_t.reshape(batch * ticks, -1),
-            policy_spatial.reshape(batch * ticks, *policy_spatial.shape[2:]),
-        )
-        candidate_latents = candidate_latents.view(batch, ticks, -1)
-        termination_logits = self.policy_termination_head(h_states_t).squeeze(-1)
-
-        active_latents = persistent_issued_latents(
-            candidate_latents, termination_logits, covered, stop_threshold,
-        )
-
-        covered_rows = torch.nonzero(covered.reshape(-1)).squeeze(-1)
-        logits = self.decode(
-            decoder_spatial.reshape(
-                batch * ticks, *decoder_spatial.shape[2:]
-            ).index_select(0, covered_rows),
-            active_latents.reshape(batch * ticks, -1).index_select(0, covered_rows),
-            l_states_t.reshape(batch * ticks, -1).index_select(0, covered_rows),
-        )
-        dense_logits = logits.new_zeros(batch * ticks, NUM_ACTIONS)
-        dense_logits.index_copy_(0, covered_rows, logits)
-        dense_logits = dense_logits.view(batch, ticks, NUM_ACTIONS)
-
-        segment_action_losses = []
-        duration_losses = []
-        duration_logits_all = []
-        duration_targets_all = []
-        first_matches = []
-        exact_matches = []
-        endpoint_matches = []
-        start_pairs = torch.nonzero(segment_starts)
-        if int(start_pairs.shape[0]) == 0:
-            raise ValueError("action imitation requires one RHCR segment per branch")
-        deltas = frames.new_tensor([
-            ACTION_TO_DELTA[action] for action in range(NUM_ACTIONS)
-        ])
-        for pair in start_pairs:
-            batch_index, start = int(pair[0]), int(pair[1])
-            length = int(segment_lengths[batch_index, start])
-            if length <= 0:
-                raise ValueError("RHCR segment length must be positive")
-            end = start + length
-            segment_logits = dense_logits[batch_index, start:end]
-            segment_actions = actions[batch_index, start:end]
-            segment_action_losses.append(F.cross_entropy(
-                segment_logits, segment_actions,
-            ))
-            predicted_actions = segment_logits.argmax(-1)
-            first_matches.append(predicted_actions[0] == segment_actions[0])
-            exact_matches.append((predicted_actions == segment_actions).all())
-            predicted_endpoint = deltas.index_select(0, predicted_actions).sum(0)
-            expert_endpoint = deltas.index_select(0, segment_actions).sum(0)
-            endpoint_matches.append((predicted_endpoint == expert_endpoint).all())
-
-            # Pre-action renewal convention: the issuance tick has no prior
-            # token to terminate. Continue on the next length-1 action ticks,
-            # then renew on the frame immediately after the segment.
-            segment_termination = termination_logits[batch_index, start + 1 : end + 1]
-            segment_targets = termination[batch_index, start + 1 : end + 1]
-            if int(segment_termination.numel()) != length:
-                raise ValueError("policy IL branch lacks its post-segment boundary frame")
-            duration_losses.append(F.binary_cross_entropy_with_logits(
-                segment_termination, segment_targets,
-            ))
-            duration_logits_all.append(segment_termination)
-            duration_targets_all.append(segment_targets)
-
-        behavior_action_loss = torch.stack(segment_action_losses).mean()
-        termination_duration_loss = torch.stack(duration_losses).mean()
-        total_loss = (
-            float(behavior_action_weight) * behavior_action_loss
-            + float(termination_duration_weight) * termination_duration_loss
-        )
-        action_targets = actions.reshape(-1).index_select(0, covered_rows)
-        predicted_actions_all = logits.argmax(-1)
-        termination_rows = torch.cat(duration_logits_all)
-        termination_targets = torch.cat(duration_targets_all) > 0.5
-        termination_hard = torch.sigmoid(termination_rows) >= float(stop_threshold)
-
-        predicted_durations: list[int] = []
-        for pair in start_pairs:
-            batch_index, start = int(pair[0]), int(pair[1])
-            length = int(segment_lengths[batch_index, start])
-            end = start + length
-            duration = 1  # the issuance tick's action
-            for tick in range(start + 1, end + 1):
-                if bool(torch.sigmoid(termination_logits[batch_index, tick]) >= float(stop_threshold)):
-                    predicted_durations.append(duration)
-                    duration = 0
-                if tick < end:
-                    duration += 1
-            if duration:
-                predicted_durations.append(duration)
-        predicted_mean_duration = termination_logits.new_tensor(
-            float(sum(predicted_durations) / max(len(predicted_durations), 1))
-        )
-        expert_mean_duration = segment_lengths[segment_starts].float().mean()
-        return {
-            "loss": total_loss,
-            "behavior_action_loss": behavior_action_loss,
-            "termination_duration_loss": termination_duration_loss,
-            "action_accuracy": (predicted_actions_all == action_targets).float().mean(),
-            "first_action_accuracy": torch.stack(first_matches).float().mean(),
-            "exact_segment_accuracy": torch.stack(exact_matches).float().mean(),
-            "endpoint_accuracy": torch.stack(endpoint_matches).float().mean(),
-            "predicted_termination_rate": termination_hard.float().mean(),
-            "expert_termination_rate": termination_targets.float().mean(),
-            "predicted_mean_duration": predicted_mean_duration,
-            "expert_mean_duration": expert_mean_duration,
-            "early_termination_rate": (termination_hard & ~termination_targets).float().mean(),
-            "late_termination_rate": (
-                ((~termination_hard) & termination_targets).float().sum()
-                / termination_targets.float().sum().clamp_min(1.0)
-            ),
-        }
-
     def checkpoint(self) -> dict:
         return {
             "architecture": "deterministic_spatial_online_dual", "tokenizer_config": asdict(self.tokenizer_config),
@@ -983,9 +648,156 @@ class OnlineDualToken(nn.Module):
         }
 
 
+@dataclass(frozen=True)
+class PolicyRLConfig:
+    latent_std_min: float = 0.001
+    latent_std_init: float = 0.005
+    latent_std_max: float = 0.02
+    token_cap: int = 10
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.latent_std_min < self.latent_std_init < self.latent_std_max:
+            raise ValueError(
+                "policy_rl latent stds must satisfy 0 < min < init < max"
+            )
+        if self.token_cap <= 0:
+            raise ValueError("policy_rl token_cap must be positive")
+
+
+class PolicyRLToken(nn.Module):
+    """One-shot policy-RL successor of an action-IL online-dual model."""
+
+    def __init__(
+        self, source: OnlineDualToken, config: PolicyRLConfig, with_critic: bool = True,
+    ):
+        super().__init__()
+        self.tokenizer_config = source.tokenizer_config
+        self.policy_config = source.policy_config
+        self.policy_rl_config = config
+        hidden = int(source.tokenizer_config.hidden_dim)
+        latent = int(source.tokenizer_config.latent_dim)
+
+        self.policy_backbone = copy.deepcopy(source.policy_backbone)
+        self.gru_h = copy.deepcopy(source.gru_h)
+        self.policy_planner = copy.deepcopy(source.policy_planner)
+        self.latent_head = copy.deepcopy(source.latent_head)
+        self.decoder_backbone = copy.deepcopy(source.decoder_backbone)
+        self.gru_l = copy.deepcopy(source.gru_l)
+        self.latent_decoder = copy.deepcopy(source.latent_decoder)
+
+        self.latent_std_head = nn.Linear(hidden, latent)
+        nn.init.zeros_(self.latent_std_head.weight)
+        ratio = (
+            (config.latent_std_init - config.latent_std_min)
+            / (config.latent_std_max - config.latent_std_min)
+        )
+        nn.init.constant_(self.latent_std_head.bias, math.log(ratio / (1.0 - ratio)))
+
+        self.policy_termination_head = nn.Linear(hidden + latent + 1, 1)
+        nn.init.zeros_(self.policy_termination_head.weight)
+        with torch.no_grad():
+            self.policy_termination_head.weight[:, :hidden].copy_(
+                source.policy_termination_head.weight
+            )
+            self.policy_termination_head.bias.copy_(source.policy_termination_head.bias)
+
+        if with_critic:
+            tuple_dim = hidden + latent + 1 + 2 + 2 + 3
+            self.policy_critic_tuple = nn.Sequential(
+                nn.Linear(tuple_dim, 128), nn.ReLU(),
+                nn.Linear(128, 96), nn.ReLU(),
+            )
+            self.policy_value_head = nn.Sequential(
+                nn.Linear(hidden + 96 + 96 + 2, 128), nn.ReLU(),
+                nn.Linear(128, 64), nn.ReLU(),
+                nn.Linear(64, 1),
+            )
+
+    def advance_context(
+        self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
+        h: torch.Tensor | None = None, l: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        visual_input = torch.cat((patch, dynamic, distance), 1)
+        policy_spatial = self.policy_backbone(visual_input)
+        decoder_spatial = self.decoder_backbone(visual_input)
+        policy_pooled = policy_spatial.mean(dim=(2, 3))
+        decoder_pooled = decoder_spatial.mean(dim=(2, 3))
+        h = self.gru_h(policy_pooled, torch.zeros_like(policy_pooled) if h is None else h)
+        l = self.gru_l(decoder_pooled, torch.zeros_like(decoder_pooled) if l is None else l)
+        return h, l, policy_spatial, decoder_spatial
+
+    def issue_latent(
+        self, h: torch.Tensor, spatial: torch.Tensor,
+        rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if rows is not None:
+            h = h.index_select(0, rows)
+            spatial = spatial.index_select(0, rows)
+        return self.latent_head(self.policy_planner(h, spatial))
+
+    def issue_latent_stats(
+        self, h: torch.Tensor, spatial: torch.Tensor,
+        rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if rows is not None:
+            h = h.index_select(0, rows)
+            spatial = spatial.index_select(0, rows)
+        mean = self.issue_latent(h, spatial)
+        cfg = self.policy_rl_config
+        std = cfg.latent_std_min + (
+            cfg.latent_std_max - cfg.latent_std_min
+        ) * torch.sigmoid(self.latent_std_head(h))
+        return mean, std
+
+    def termination_logits(
+        self, h: torch.Tensor, active_latent: torch.Tensor, normalized_age: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden = int(self.tokenizer_config.hidden_dim)
+        base = F.linear(
+            h, self.policy_termination_head.weight[:, :hidden],
+            self.policy_termination_head.bias,
+        )
+        lifecycle = torch.cat((active_latent, normalized_age.unsqueeze(-1)), dim=-1)
+        extra = F.linear(
+            lifecycle, self.policy_termination_head.weight[:, hidden:], None,
+        )
+        return (base + extra).squeeze(-1)
+
+    def decode(
+        self, spatial: torch.Tensor, latent: torch.Tensor, low_state: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.latent_decoder(spatial, low_state, latent)
+
+    def policy_value(
+        self,
+        focal_hidden: torch.Tensor,
+        agent_tuples: torch.Tensor,
+        mask: torch.Tensor,
+        remaining_time: torch.Tensor,
+    ) -> torch.Tensor:
+        encoded = self.policy_critic_tuple(agent_tuples)
+        valid = mask.unsqueeze(-1).to(encoded.dtype)
+        pooled_mean = (encoded * valid).sum(-2) / valid.sum(-2).clamp_min(1.0)
+        pooled_max = encoded.masked_fill(~mask.unsqueeze(-1), -torch.inf).max(-2).values
+        agent_count = mask.sum(-1).to(encoded.dtype)
+        density = torch.log(agent_count.clamp_min(1.0)).unsqueeze(-1)
+        value_input = torch.cat(
+            (focal_hidden, pooled_mean, pooled_max, density, remaining_time.unsqueeze(-1)),
+            dim=-1,
+        )
+        return self.policy_value_head(value_input).squeeze(-1)
+
+    def checkpoint(self) -> dict:
+        return {
+            "tokenizer_config": asdict(self.tokenizer_config),
+            "policy_config": asdict(self.policy_config),
+            "policy_rl_config": asdict(self.policy_rl_config),
+            "state_dict": self.state_dict(),
+        }
+
+
 def _copy_module(module: nn.Module) -> nn.Module:
     """Deep copy preserving parameters and buffers (shares nothing)."""
-    import copy
     return copy.deepcopy(module)
 
 
@@ -1019,6 +831,53 @@ def load_online_dual(
     system.load_state_dict(checkpoint["state_dict"], strict=True)
     _restore_twin_weights(tokenizer, checkpoint, path)
     return system.to(device).eval(), tokenizer.to(device).eval()
+
+
+def migrate_policy_rl_source(
+    old_path: str,
+    new_path: str,
+    config: PolicyRLConfig,
+    device: torch.device | str = "cpu",
+) -> tuple[PolicyRLToken, DynamicDualVQVAE]:
+    """Convert exactly one action-IL checkpoint into the new policy-RL model."""
+    checkpoint = torch.load(old_path, map_location=device, weights_only=True)
+    tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
+    tokenizer.load_state_dict(checkpoint["twin_state_dict"], strict=True)
+    policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
+    source = OnlineDualToken(tokenizer, policy)
+    source.load_state_dict(checkpoint["state_dict"], strict=True)
+    model = PolicyRLToken(source, config).to(device).eval()
+    output = model.checkpoint()
+    output["twin_state_dict"] = tokenizer.state_dict()
+    torch.save(output, new_path)
+    return model, tokenizer.to(device).eval()
+
+
+def load_policy_rl_checkpoint(
+    path: str,
+    device: torch.device | str = "cpu",
+    deployment: bool = False,
+    load_twin: bool = True,
+) -> tuple[PolicyRLToken, DynamicDualVQVAE | None]:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
+    if load_twin:
+        tokenizer.load_state_dict(checkpoint["twin_state_dict"], strict=True)
+    policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
+    source = OnlineDualToken(tokenizer, policy)
+    model = PolicyRLToken(
+        source, PolicyRLConfig(**checkpoint["policy_rl_config"]),
+        with_critic=not deployment,
+    )
+    state_dict = checkpoint["state_dict"]
+    if deployment:
+        state_dict = {
+            name: value for name, value in state_dict.items()
+            if not name.startswith(("policy_critic_tuple.", "policy_value_head."))
+        }
+    model.load_state_dict(state_dict, strict=True)
+    twin = tokenizer.to(device).eval() if load_twin else None
+    return model.to(device).eval(), twin
 
 
 def _restore_twin_weights(
@@ -1055,8 +914,6 @@ def load_dynamic_tokenizer(path: str, device: torch.device | str = "cpu") -> Dyn
     model = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"], strict=True)
     return model.to(device).eval()
-
-
 def load_dynamic_policy(path: str, device: torch.device | str = "cpu") -> RecurrentDualTokenPolicy:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     if checkpoint.get("architecture") != "deterministic_spatial_policy":

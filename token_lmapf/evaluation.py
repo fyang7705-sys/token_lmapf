@@ -238,6 +238,7 @@ def _make_evaluation_token_controller(
         tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
         policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
         system_path=system_path,
+        policy_rl=bool(evaluation.get("policy_rl", False)),
         patch_radius=int(config["data"]["patch_radius"]),
         inference_threads=int(evaluation.get("inference_threads", 1)),
         device=device_name,
@@ -316,6 +317,7 @@ def _run_online_evaluation_task(task: dict) -> dict:
             str(run_dir), task["device"], controller_name,
             code_source, oracle_duration, shuffle_mode,
             bool(evaluation.get("soft_collision", False)),
+            bool(evaluation.get("policy_rl", False)),
         )
         controller = _EVALUATION_TOKEN_CONTROLLER_CACHE.get(cache_key)
         if controller is None:
@@ -374,58 +376,6 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     animation = bool(evaluation.get("animation", False))
     if animation:
         (run_dir / "visualizations").mkdir(parents=True, exist_ok=True)
-
-    def make_token_controller(
-        code_source: str = "policy", oracle_duration: str = "segment",
-        shuffle_mode: str = "both",
-    ):
-        sft_policy = bool(evaluation.get("sft_policy", False))
-        policy_path = (
-            run_dir / "models" / f"policy_{method}.pt" if sft_policy
-            else run_dir / "models" / f"policy_{method}.pt"
-        )
-        oracle = evaluation.get("oracle", {}) or {}
-        # Online-dual evaluation (docs/onlineML.md): when system_path is set
-        # the controller loads the dual-GRU system checkpoint instead of the
-        # legacy tokenizer+policy pair. Oracle/shuffled rows work the same —
-        # the oracle codes come from the frozen twin tokenizer, and code
-        # perturbations are applied before the system's decoder.
-        system_path = evaluation.get("system_path", "")
-        if system_path:
-            system_path = str((run_dir / system_path) if not Path(system_path).is_absolute() else Path(system_path))
-        return TokenLMAPFInference(TokenLMAPFConfig(
-            name="TokenLMAPF",
-            tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
-            policy_path=str(policy_path),
-            system_path=system_path,
-            patch_radius=patch_radius,
-            inference_threads=int(evaluation.get("inference_threads", 1)),
-            device=str(evaluation.get("inference_device", device)),
-            # The stop head decides when a running token ends; the decision
-            # happens at the first tick after a stop fires (idle = decision).
-            stop_threshold=float(evaluation.get("stop_threshold", 0.5)),
-            decode_legality_mask=bool(evaluation.get("decode_legality_mask", False)),
-            goal_visible_override=bool(evaluation.get("goal_visible_override", False)),
-            goal_visible_bias=float(evaluation.get("goal_visible_bias", 5.0)),
-            token_commit_cap=evaluation.get("token_commit_cap"),
-            fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
-            soft_collision=bool(evaluation.get("soft_collision", False)),
-            # Oracle evaluation: code_source replaces the policy's
-            # code with RHCR-encoded oracle codes (or a shuffled ablation),
-            # oracle_duration "segment"/"stop" selects 2A/2B, and
-            # oracle_test_agents restricts the token chain to a subset while
-            # RHCR runs the rest (mixed environment). shuffle_mode selects
-            # the deterministic code derangement for the shuffled rows.
-            code_source=code_source,
-            random_latent_seed=int(evaluation.get("random_latent_seed", config["seed"])),
-            oracle_duration=oracle_duration,
-            oracle_test_agents=oracle.get("test_agents"),
-            oracle_seed=int(oracle.get("seed", config["seed"])),
-            oracle_min_len=int(oracle.get("min_len", 3)),
-            shuffle_mode=str(shuffle_mode),
-            shuffle_delta_geo=int(oracle.get("shuffle_delta_geo", 7)),
-            shuffle_delta_coord=int(oracle.get("shuffle_delta_coord", 5)),
-        ))
 
     requested_baselines = evaluation.get("baselines", ["RHCR"])
     if isinstance(requested_baselines, str):

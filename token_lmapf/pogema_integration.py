@@ -10,7 +10,10 @@ import torch
 from .constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT, apply_action
 from .data import _boundary
 from .coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
-from .dynamic_models import load_dynamic_policy, load_dynamic_tokenizer, load_online_dual
+from .dynamic_models import (
+    PolicyRLToken, load_dynamic_policy, load_dynamic_tokenizer,
+    load_online_dual, load_policy_rl_checkpoint,
+)
 from .geometry import distance_field, distance_patch_from_field, mark_target_patch
 from .reservation import Conflict, ReservationTable
 
@@ -32,6 +35,7 @@ if Extra is not None:
         # The system owns both GRUs, the shared CNN and the decoder; token
         # endings come from the policy-side termination head.
         system_path: str = ""
+        policy_rl: bool = False
         patch_radius: int = 5
         inference_threads: int = 1
         device: str = "auto"
@@ -139,9 +143,14 @@ class TokenLMAPFInference:
             # Online-dual system: the twin tokenizer is a frozen encoder-only
             # copy kept for oracle code queries; the system owns both GRUs,
             # the shared CNN and the decoder. There is no separate policy.
-            self.system, self.tokenizer = load_online_dual(
-                str(Path(cfg.system_path).resolve()), self.device
-            )
+            if cfg.policy_rl:
+                self.system, self.tokenizer = load_policy_rl_checkpoint(
+                    str(Path(cfg.system_path).resolve()), self.device, deployment=True,
+                )
+            else:
+                self.system, self.tokenizer = load_online_dual(
+                    str(Path(cfg.system_path).resolve()), self.device,
+                )
             self.policy = None
         else:
             self.system = None
@@ -582,10 +591,43 @@ class TokenLMAPFInference:
             # Online-dual: one shared-CNN forward, both GRUs advance. The
             # policy GRU state predicts the next latent and token
             # termination; the decoder GRU state conditions the next atom.
-            policy_termination, state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
-                patches, dynamics, distances,
-                self.recurrent_hidden, self.low_recurrent_hidden,
-            )
+            if isinstance(self.system, PolicyRLToken):
+                state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
+                    patches, dynamics, distances,
+                    self.recurrent_hidden, self.low_recurrent_hidden,
+                )
+                latent_dim = self.system.tokenizer_config.latent_dim
+                active_latent = torch.zeros(
+                    len(self.states), latent_dim, device=self.device,
+                )
+                age = torch.zeros(len(self.states), device=self.device)
+                active_rows = []
+                for agent, execution in enumerate(self.states):
+                    active = execution.active
+                    if active is None or active.source != "policy":
+                        continue
+                    active_rows.append(agent)
+                    active_latent[agent] = torch.as_tensor(
+                        active.code, device=self.device, dtype=state.dtype,
+                    )
+                    age[agent] = float(active.cursor) / float(
+                        self.system.policy_rl_config.token_cap
+                    )
+                policy_termination = torch.full(
+                    (len(self.states),), -torch.inf, device=self.device,
+                )
+                if active_rows:
+                    rows = torch.tensor(active_rows, device=self.device, dtype=torch.long)
+                    policy_termination.index_copy_(0, rows, self.system.termination_logits(
+                        state.index_select(0, rows),
+                        active_latent.index_select(0, rows),
+                        age.index_select(0, rows),
+                    ))
+            else:
+                policy_termination, state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
+                    patches, dynamics, distances,
+                    self.recurrent_hidden, self.low_recurrent_hidden,
+                )
             self.policy_inference_runtime += time.perf_counter() - start
             self.recurrent_hidden = state.detach()
             self.low_recurrent_hidden = low_state.detach()
@@ -1195,7 +1237,9 @@ class TokenLMAPFInference:
                     recurrent_resets.append(agent)
                 self._finalize_active_token(agent, status="interrupted")
                 self.async_fallbacks += 1
-                if soft_collision:
+                if isinstance(self.system, PolicyRLToken):
+                    idle.append(agent)
+                elif soft_collision:
                     # The previous intended action was reverted by POGEMA.
                     # Re-issue the policy token from the new real state now;
                     # there is no PIBT recovery step in this mode.
@@ -1257,11 +1301,16 @@ class TokenLMAPFInference:
         termination_key = "policy_termination" if self.system is not None else "stop"
         for agent, state in enumerate(self.states):
             active = state.active
+            policy_rl_cap = (
+                isinstance(self.system, PolicyRLToken)
+                and active is not None
+                and active.cursor >= self.system.policy_rl_config.token_cap
+            )
             if (active is not None and active.source == "policy"
                     and state.oracle_remaining is None
-                    and float(torch.sigmoid(
+                    and (policy_rl_cap or float(torch.sigmoid(
                         self._dynamic_frame[termination_key][agent]
-                    )) > self.cfg.stop_threshold):
+                    )) > self.cfg.stop_threshold)):
                 self._finalize_active_token(agent, active, status="completed")
                 self.stop_reissues += 1
                 self.policy_token_lengths.append(int(active.cursor))
