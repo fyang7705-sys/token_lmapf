@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -12,14 +12,8 @@ STAGES = ("tokenizer", "train-policy", "decoder-rl", "policy-rl")
 
 def run_directory(config: dict) -> Path:
     map_name = str(config["experiments"][0]["name"])
-    identity = {
-        key: value
-        for key, value in config.items()
-        if key not in {"source", "run_name", "output_root"}
-    }
-    digest = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()
-    ).hexdigest()[:10]
+    start_time = f"{time.time_ns()}:{time.perf_counter_ns()}"
+    digest = hashlib.sha256(start_time.encode()).hexdigest()[:10]
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", map_name)
     return Path(config.get("output_root", "runs")) / f"{label}_{digest}"
 
