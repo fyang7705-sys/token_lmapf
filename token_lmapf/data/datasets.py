@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .constants import ACTION_TO_DELTA
+from ..core.constants import ACTION_TO_DELTA
 
 
 class _SamplingRecords(Iterable[dict]):

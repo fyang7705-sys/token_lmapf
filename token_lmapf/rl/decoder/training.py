@@ -3,26 +3,35 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import math
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from .constants import ACTION_TO_DELTA, WAIT, action_from_positions, apply_action
-from .coordination import ActiveToken, PlanningTransaction
-from .dynamic_models import (
-    OnlineDualToken, load_dynamic_policy,
-    load_dynamic_tokenizer, load_online_dual,
+from ...core.constants import WAIT, action_from_positions, apply_action
+from ...models.dynamic_models import (
+    load_online_dual,
 )
-from .geometry import distance_field
-from .reservation import ReservationTable
-from .ppo import PPOTrainerBase
-from .training import seed_everything
+from ..share.ppo import PPOTrainerBase
+from ..share.multi_env import (
+    RolloutMultiEnv, group_jobs, sample_categorical_by_env,
+)
+from ..share.runtime import (
+    _cached_distance_field,
+    _configure_rollout_worker,
+    _decoder_rl_agent_frames_vectorized,
+    _decoder_rl_reservation_pibt_actions,
+    _rollout_map_key,
+    _sample_distinct_scenario_jobs,
+    load_rollout_distance_fields,
+    preprocess_rollout_distance_fields,
+)
+from ...training.training import seed_everything
 
 # Decoder RL trains only the low-level execution branch and its critic.
 LOW_LEVEL = (
@@ -33,15 +42,6 @@ HIGH_LEVEL = (
     "latent_head.",
     "policy_termination_head.",
 )
-
-
-def _configure_rollout_worker(seed: int) -> None:
-    torch.set_num_threads(1)
-    try:
-        torch.set_num_interop_threads(1)
-    except RuntimeError:
-        pass
-    seed_everything(seed)
 
 
 def _decoder_checkpoint_path(models_dir: Path, method: str) -> Path:
@@ -146,74 +146,6 @@ def _decoder_rl_execution_reward_terms(
     )
 
 
-def _decoder_rl_agent_frames_vectorized(
-    grid: np.ndarray,
-    positions: list[tuple[int, int]],
-    goals: list[tuple[int, int]],
-    radius: int,
-    distance_fields: dict[tuple[int, int], np.ndarray],
-) -> np.ndarray:
-    """Build every agent's three-channel local frame in one NumPy pass.
-
-    This exactly preserves :func:`_agent_frame`'s boundary padding and target
-    marker semantics, while replacing its agent-by-agent dynamic occupancy
-    loop with a broadcasted relative-position scatter.
-    """
-    positions_array = np.asarray(positions, dtype=np.int64)
-    goals_array = np.asarray(goals, dtype=np.int64)
-    count = int(positions_array.shape[0])
-    side = 2 * int(radius) + 1
-    offsets = np.arange(-int(radius), int(radius) + 1, dtype=np.int64)
-    offset_x, offset_y = np.meshgrid(offsets, offsets, indexing="ij")
-    row = positions_array[:, 0, None, None] + offset_x
-    col = positions_array[:, 1, None, None] + offset_y
-
-    padded_grid = np.pad(grid, int(radius), mode="constant", constant_values=1)
-    static = padded_grid[row + int(radius), col + int(radius)].astype(np.float32)
-    target_relative = goals_array - positions_array + int(radius)
-    target_visible = (
-        (target_relative[:, 0] >= 0) & (target_relative[:, 0] < side)
-        & (target_relative[:, 1] >= 0) & (target_relative[:, 1] < side)
-    )
-    visible_rows = np.nonzero(target_visible)[0]
-    static[visible_rows, target_relative[visible_rows, 0], target_relative[visible_rows, 1]] = -1.0
-
-    dynamic = np.zeros((count, side, side), dtype=np.float32)
-    relative_positions = positions_array[None, :, :] - positions_array[:, None, :] + int(radius)
-    owner, other = np.indices((count, count))
-    in_patch = (
-        (owner != other)
-        & (relative_positions[..., 0] >= 0) & (relative_positions[..., 0] < side)
-        & (relative_positions[..., 1] >= 0) & (relative_positions[..., 1] < side)
-    )
-    owner = owner[in_patch]
-    dynamic[owner, relative_positions[in_patch, 0], relative_positions[in_patch, 1]] = 1.0
-
-    fields = np.stack([
-        _cached_distance_field(distance_fields, grid, tuple(goal))
-        for goal in goals_array
-    ])
-    distance_limit = np.iinfo(np.int32).max
-    padded_fields = np.pad(
-        fields, ((0, 0), (int(radius), int(radius)), (int(radius), int(radius))),
-        mode="constant", constant_values=distance_limit,
-    )
-    agents = np.arange(count)[:, None, None]
-    local_distance = padded_fields[agents, row + int(radius), col + int(radius)]
-    current_distance = fields[np.arange(count), positions_array[:, 0], positions_array[:, 1]]
-    guidance = np.ones((count, side, side), dtype=np.float32)
-    reachable = (current_distance[:, None, None] < distance_limit) & (local_distance < distance_limit)
-    guidance[reachable] = (
-        np.clip(
-            local_distance[reachable].astype(np.int64)
-            - np.broadcast_to(current_distance[:, None, None], local_distance.shape)[reachable],
-            -20,
-            20,
-        ).astype(np.float32) / 20.0
-    )
-    return np.stack((static, dynamic, guidance), axis=1).astype(np.float32, copy=False)
-
-
 def _decoder_rl_new_token_mask(
     initialized: torch.Tensor,
     active_ages: torch.Tensor,
@@ -307,175 +239,6 @@ def _decoder_rl_finish_progress_interval(
     return float(accumulated) + float(entry_distance) - float(end_distance)
 
 
-def _decoder_rl_reservation_pibt_actions(
-    grid: np.ndarray,
-    distance_fields: dict[tuple[int, int], np.ndarray],
-    positions: list[tuple[int, int]],
-    goals: list[tuple[int, int]],
-    proposed_actions: list[int],
-    task_start_ticks: list[int],
-    tick: int,
-) -> tuple[list[int], set[int]]:
-    """Project one joint decoder action through reservation + local PIBT."""
-    count = len(positions)
-    if not (len(goals) == len(proposed_actions) == len(task_start_ticks) == count):
-        raise ValueError("decoder RL reservation/PIBT inputs must have equal agent counts")
-    table = ReservationTable()
-    active: list[ActiveToken | None] = [None] * count
-    fallback: set[int] = set()
-
-    def priority(agent: int) -> tuple[int, int]:
-        return int(tick) - int(task_start_ticks[agent]), -int(agent)
-
-    order = sorted(range(count), key=priority, reverse=True)
-
-    def make_active(agent: int, action: int, source: str = "pibt") -> ActiveToken | None:
-        if action not in ACTION_TO_DELTA:
-            return None
-        start = positions[agent]
-        destination = apply_action(start, int(action))
-        legal = (
-            0 <= destination[0] < grid.shape[0]
-            and 0 <= destination[1] < grid.shape[1]
-            and int(grid[destination]) == 0
-        )
-        if not legal:
-            return None
-        return ActiveToken(
-            code=None, actions=(int(action),), path=(start, destination),
-            source="wait" if int(action) == WAIT else source, progress=0.0,
-        )
-
-    # Preserve every conflict-free decoder proposal first. Rejected roots and
-    # any agents they block are the only agents reassigned by local PIBT.
-    for agent in order:
-        token = make_active(agent, int(proposed_actions[agent]), "policy")
-        if token is None or table.replace_plan(agent, int(tick), list(token.path)):
-            fallback.add(agent)
-            continue
-        active[agent] = token
-
-    transaction = PlanningTransaction(table)
-
-    def candidate_actions(agent: int, preferred: tuple[int, ...] = ()) -> list[int]:
-        ordered = list(dict.fromkeys(
-            int(action) for action in preferred
-            if int(action) in ACTION_TO_DELTA and int(action) != WAIT
-        ))
-        moves = [
-            int(action) for action in ACTION_TO_DELTA
-            if int(action) != WAIT and int(action) not in ordered
-        ]
-        field = _cached_distance_field(distance_fields, grid, goals[agent])
-        start = positions[agent]
-
-        def progress(action: int) -> float:
-            destination = apply_action(start, action)
-            if not (
-                0 <= destination[0] < grid.shape[0]
-                and 0 <= destination[1] < grid.shape[1]
-                and int(grid[destination]) == 0
-            ):
-                return float("-inf")
-            return float(field[start]) - float(field[destination])
-
-        moves.sort(key=lambda action: (-progress(action), action))
-        return ordered + moves + [WAIT]
-
-    def run_pibt(root: int) -> bool:
-        marker = transaction.marker()
-        root_priority = priority(root)
-        participants: set[int] = set()
-        assigned: set[int] = set()
-        visiting: set[int] = set()
-
-        def restore(choice_marker: int, old_participants: set[int], old_assigned: set[int]) -> None:
-            transaction.rollback(choice_marker)
-            participants.clear()
-            participants.update(old_participants)
-            assigned.clear()
-            assigned.update(old_assigned)
-
-        def assign(agent: int, preferred: tuple[int, ...] = ()) -> bool:
-            if agent in assigned:
-                return True
-            if agent in visiting:
-                return False
-            visiting.add(agent)
-            if agent not in participants:
-                participants.add(agent)
-                transaction.stage_unplanned(agent, int(tick), "pibt")
-            for action in candidate_actions(agent, preferred):
-                choice_marker = transaction.marker()
-                old_participants, old_assigned = set(participants), set(assigned)
-                token = make_active(agent, action)
-                if token is None:
-                    continue
-                conflicts = transaction.table.conflicts(agent, int(tick), list(token.path))
-                owners = {conflict.other_agent for conflict in conflicts}
-                if any(owner in visiting or priority(owner) >= root_priority for owner in owners):
-                    continue
-                if all(assign(owner) for owner in sorted(owners, key=priority, reverse=True)):
-                    conflicts = transaction.table.conflicts(agent, int(tick), list(token.path))
-                    if not conflicts and transaction.stage_plan(
-                        agent, int(tick), token, "pibt",
-                    ):
-                        assigned.add(agent)
-                        visiting.remove(agent)
-                        return True
-                restore(choice_marker, old_participants, old_assigned)
-            visiting.remove(agent)
-            return False
-
-        if assign(root, (int(proposed_actions[root]),)):
-            return True
-        transaction.rollback(marker)
-        return False
-
-    def stage_component_wait(root: int) -> bool:
-        marker = transaction.marker()
-        component: set[int] = set()
-        pending = [root]
-        while pending:
-            agent = pending.pop()
-            if agent in component:
-                continue
-            conflicts = transaction.table.hold_conflicts(agent, int(tick), positions[agent])
-            component.add(agent)
-            transaction.stage_unplanned(agent, int(tick), "component_wait")
-            pending.extend(
-                conflict.other_agent for conflict in conflicts
-                if conflict.other_agent not in component
-            )
-        for agent in sorted(component):
-            token = make_active(agent, WAIT)
-            if token is None or not transaction.stage_plan(
-                agent, int(tick), token, "component_wait",
-            ):
-                transaction.rollback(marker)
-                return False
-        return True
-
-    for agent in (candidate for candidate in order if candidate in fallback):
-        if transaction.plans.get(agent) is not None:
-            continue
-        if not run_pibt(agent) and not stage_component_wait(agent):
-            raise RuntimeError("decoder RL PIBT fallback has no collision-free WAIT transaction")
-
-    for agent, token in transaction.plans.items():
-        active[agent] = token
-    transaction.commit()
-    applied = [
-        WAIT if token is None or token.next_action is None else int(token.next_action)
-        for token in active
-    ]
-    interventions = {
-        agent for agent, (proposed, executed) in enumerate(zip(proposed_actions, applied))
-        if int(proposed) != int(executed)
-    }
-    return applied, interventions
-
-
 def _ppo_gae(
     rewards: torch.Tensor,
     dones: torch.Tensor,
@@ -497,136 +260,18 @@ def _ppo_clipped_policy_loss(
     )
 
 
-def _rollout_map_key(job: tuple, radius: int) -> str:
-    _, maps, _, scenario, _ = job
-    map_text = maps[scenario["map_name"]]
-    payload = f"radius={int(radius)}\n{map_text}"
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
-
-
-def preprocess_rollout_distance_fields(
-    jobs: list[tuple], cache_root: Path, radius: int,
-) -> dict[str, Path]:
-    """Materialize one memory-mapped distance-field table per static map."""
-    from pogema import GridConfig
-
-    grouped: dict[str, dict] = {}
-    for job in jobs:
-        _, maps, _, scenario, num_agents = job
-        key = _rollout_map_key(job, radius)
-        entry = grouped.setdefault(key, {
-            "map_text": maps[scenario["map_name"]], "targets": set(),
-        })
-        entry["targets"].update(
-            tuple(int(value) for value in target)
-            for stream in scenario["targets_xy"][: int(num_agents)]
-            for target in stream
-        )
-
-    cache_root.mkdir(parents=True, exist_ok=True)
-    paths: dict[str, Path] = {}
-    for key, entry in grouped.items():
-        directory = cache_root / key
-        directory.mkdir(parents=True, exist_ok=True)
-        parsed = GridConfig.str_map_to_list(
-            entry["map_text"], free=0, obstacle=1,
-        )
-        entry["targets"].update(
-            tuple(int(value) for value in target)
-            for target_pool in parsed[3:5]
-            for target in (target_pool or ())
-        )
-        shifted_targets = {
-            (target[0] + int(radius), target[1] + int(radius))
-            for target in entry["targets"]
-        }
-        targets = np.asarray(sorted(shifted_targets), dtype=np.int32)
-        targets_path = directory / "targets.npy"
-        fields_path = directory / "fields.npy"
-        cached_targets = np.load(targets_path) if targets_path.exists() else None
-        if (
-            cached_targets is None
-            or not np.array_equal(cached_targets, targets)
-            or not fields_path.exists()
-        ):
-            grid = np.pad(
-                np.asarray(parsed[0], dtype=np.uint8), int(radius),
-                constant_values=1,
-            )
-            fields = np.stack([
-                distance_field(grid, tuple(int(value) for value in target))
-                for target in targets
-            ])
-            np.save(targets_path, targets)
-            np.save(fields_path, fields)
-        paths[key] = directory
-    return paths
-
-
-def load_rollout_distance_fields(directory: Path) -> dict[tuple[int, int], np.ndarray]:
-    targets = np.load(directory / "targets.npy", mmap_mode="r")
-    fields = np.load(directory / "fields.npy", mmap_mode="r")
-    return {
-        tuple(int(value) for value in target): fields[index]
-        for index, target in enumerate(targets)
-    }
-
-
-def _cached_distance_field(
-    fields: dict[tuple[int, int], np.ndarray],
-    grid: np.ndarray,
-    target: tuple[int, int],
-) -> np.ndarray:
-    del grid
-    return fields[target]
-
-
-def _sample_distinct_scenario_jobs(
-    candidates: list[tuple],
-    job_count: int,
-    seed: int,
-) -> list[tuple]:
-    """Randomly pair distinct scenarios with configured agent-count variants."""
-    grouped: dict[tuple[str, int], list[tuple]] = {}
-    for job in candidates:
-        experiment, _, scenario_index, _, _ = job
-        grouped.setdefault((str(experiment), int(scenario_index)), []).append(job)
-    scenario_jobs = list(grouped.values())
-    job_count = int(job_count)
-    if job_count <= 0:
-        raise ValueError("rollout job count must be positive")
-    if job_count > len(scenario_jobs):
-        raise ValueError(
-            "requested more distinct rollout scenarios than the training split provides: "
-            f"{job_count} > {len(scenario_jobs)}"
-        )
-    rng = np.random.default_rng(int(seed))
-    scenario_indices = rng.choice(
-        len(scenario_jobs), size=job_count, replace=False,
-    )
-    selected = []
-    for scenario_index in scenario_indices.tolist():
-        variants = scenario_jobs[scenario_index]
-        # Agent density is sampled independently after selecting scenarios.
-        # Both choices depend only on the epoch seed, never worker scheduling.
-        variant_index = int(rng.integers(len(variants)))
-        selected.append(variants[variant_index])
-    return selected
-
-
 def _decoder_rl_rollout_job(payload: dict) -> dict:
     """CPU worker: collect one real-environment trajectory from an epoch snapshot."""
     cfg = payload["cfg"]
-    seed = int(payload["seed"])
+    seeds = [int(seed) for seed in payload["seeds"]]
     device = torch.device(str(payload.get("device", "cpu")))
-    # if device.type != "cpu":
-    #     raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
-    _configure_rollout_worker(seed)
+    _configure_rollout_worker(seeds[0])
     system, twin = load_online_dual(str(payload["checkpoint"]), device)
     system.eval(); twin.eval()
-
-    from .pogema_benchmark import _load_benchmark, _map_size, wrap_global_guidance
-    from .pogema_data import _register_maps_once
+    action_generators = [
+        torch.Generator(device=device).manual_seed(seed)
+        for seed in seeds
+    ]
 
     decoder_cfg = cfg.get("decoder_rl", {}) or {}
     max_token_len = int(decoder_cfg.get("max_token_len", system.tokenizer_config.max_len))
@@ -649,27 +294,12 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     radius = int(cfg["data"].get("patch_radius", 5))
     max_steps = int(decoder_cfg.get("rollout_steps", cfg["evaluation"]["steps"]))
 
-    experiment, maps, scenario_index, scenario, num_agents = payload["job"]
-    benchmark_root = Path(cfg["pogema"]["benchmark_root"])
-    create_env_base, Environment, registry = _load_benchmark(benchmark_root)
-    _register_maps_once(registry, maps)
-    starts = scenario["agents_xy"][:num_agents]
-    scenario_streams = scenario["targets_xy"][:num_agents]
-    targets = [stream[0] for stream in scenario_streams]
-    env = wrap_global_guidance(create_env_base(Environment(
-        name="Environment", size=_map_size(maps[scenario["map_name"]]),
-        map_name=scenario["map_name"], agents_xy=starts, targets_xy=targets,
-        possible_targets_xy=sorted({tuple(p) for stream in scenario_streams for p in stream}),
-        num_agents=num_agents, max_episode_steps=max_steps, obs_radius=radius,
-        observation_type="POMAPF", collision_system="soft", on_target="restart",
-        seed=int(scenario.get("seed", cfg["seed"])) + seed,
-        with_animation=False,
-    )))
-    observations, _ = env.reset()
-    grid = np.asarray(observations[0]["global_obstacles"], dtype=np.uint8)
-    distance_fields = load_rollout_distance_fields(
-        Path(payload["distance_fields"])
-    )
+    multi_env = RolloutMultiEnv(cfg, payload["jobs"], seeds, max_steps, radius)
+    distance_fields = [
+        load_rollout_distance_fields(Path(path))
+        for path in payload["distance_fields"]
+    ]
+    num_agents = multi_env.total_agents
     h = l = twin_hidden = None
     active_latents = torch.zeros(
         num_agents, system.tokenizer_config.latent_dim, device=device,
@@ -707,9 +337,17 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     reward_total = tick_progress_total = 0.0
     progress_total = invalid_total = blocked_total = goals_total = 0.0
     distance_limit = int(np.iinfo(np.int32).max)
+    agent_env_index = np.empty(num_agents, dtype=np.int32)
+    for env_index, item in enumerate(multi_env.items):
+        agent_env_index[item.agent_slice] = env_index
 
-    def distance_at(position: tuple[int, int], goal: tuple[int, int]) -> float | None:
-        value = int(_cached_distance_field(distance_fields, grid, goal)[position])
+    def distance_at(
+        agent: int, position: tuple[int, int], goal: tuple[int, int],
+    ) -> float | None:
+        env_index = int(agent_env_index[agent])
+        value = int(_cached_distance_field(
+            distance_fields[env_index], multi_env.items[env_index].grid, goal,
+        )[position])
         return None if value >= distance_limit else float(value)
 
     def close_segments(rows: list[int], end_positions: list[tuple[int, int]]) -> None:
@@ -732,7 +370,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         for agent in rows:
             delta = float(segment_progress[agent])
             goal = segment_goals[agent]
-            end_distance = distance_at(end_positions[agent], goal) if goal is not None else None
+            end_distance = distance_at(agent, end_positions[agent], goal) if goal is not None else None
             entry_distance = segment_entry_distances[agent]
             delta = _decoder_rl_finish_progress_interval(
                 delta, entry_distance, end_distance,
@@ -772,11 +410,16 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         goals_total += float(goals_t.sum())
 
     for tick in range(max_steps):
-        positions = [tuple(int(v) for v in obs["global_xy"]) for obs in observations]
-        goals = [tuple(int(v) for v in obs["global_target_xy"]) for obs in observations]
-        frames_np = _decoder_rl_agent_frames_vectorized(
-            grid, positions, goals, radius, distance_fields,
-        )
+        positions_by_env, goals_by_env = multi_env.positions_and_goals()
+        positions = multi_env.flatten(positions_by_env)
+        goals = multi_env.flatten(goals_by_env)
+        frames_np = np.concatenate([
+            _decoder_rl_agent_frames_vectorized(
+                item.grid, positions_by_env[env_index], goals_by_env[env_index],
+                radius, distance_fields[env_index],
+            )
+            for env_index, item in enumerate(multi_env.items)
+        ], axis=0)
         frames = torch.from_numpy(frames_np).to(device)
         with torch.no_grad():
             twin_hidden, twin_spatial = twin.shared_context(
@@ -820,47 +463,82 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                 safety_reissue.index_fill_(0, new_rows, False)
                 for agent in row_list:
                     segment_goals[agent] = goals[agent]
-                    segment_entry_distances[agent] = distance_at(positions[agent], goals[agent])
+                    segment_entry_distances[agent] = distance_at(
+                        agent, positions[agent], goals[agent],
+                    )
                 policy_tokens += int(new_rows.numel())
 
             logits = system.decode(decoder_spatial, active_latents, l)
             distribution = torch.distributions.Categorical(logits=logits)
-            actions_t = distribution.sample()
+            actions_t = sample_categorical_by_env(
+                logits,
+                [item.agent_slice for item in multi_env.items],
+                action_generators,
+            )
             old_log_probs = distribution.log_prob(actions_t)
-            centralized_context = system.centralized_decoder_context(active_latents, l)
+            centralized_context = torch.cat([
+                system.centralized_decoder_context(
+                    active_latents[item.agent_slice], l[item.agent_slice],
+                )
+                for item in multi_env.items
+            ])
             old_values = system.centralized_decoder_value(
                 active_latents, l, centralized_context,
             )
 
         proposed_actions = [int(action) for action in actions_t.tolist()]
+        environment_actions = []
+        safety_interventions: set[int] = set()
         if collision_handling == "reservation_pibt":
-            environment_actions, safety_interventions = _decoder_rl_reservation_pibt_actions(
-                grid, distance_fields, positions, goals, proposed_actions,
-                task_start_ticks, tick,
-            )
+            for env_index, item in enumerate(multi_env.items):
+                sl = item.agent_slice
+                applied, local_interventions = _decoder_rl_reservation_pibt_actions(
+                    item.grid, distance_fields[env_index],
+                    positions_by_env[env_index], goals_by_env[env_index],
+                    proposed_actions[sl], task_start_ticks[sl], tick,
+                )
+                environment_actions.extend(applied)
+                safety_interventions.update(
+                    sl.start + agent for agent in local_interventions
+                )
         else:
             environment_actions = proposed_actions
-            safety_interventions = set()
         # PPO stores the sampled proposal and its log-probability. The safety
         # executor only changes the environment transition; segment
         # re-encoding below still uses the realized position delta.
-        next_observations, env_rewards, terminated, truncated, _ = env.step(environment_actions)
+        rewards_by_env, terminated_by_env, truncated_by_env = multi_env.step(
+            environment_actions
+        )
         if safety_interventions:
             safety_reissue.index_fill_(
                 0,
                 torch.tensor(sorted(safety_interventions), device=device, dtype=torch.long),
                 True,
             )
-        next_positions = [
-            tuple(int(v) for v in obs["global_xy"]) for obs in next_observations
-        ]
-        progress, invalid, blocked, completed = _decoder_rl_execution_reward_terms(
-            grid, distance_fields, positions, goals, actions_t, next_positions, env_rewards,
-        )
+        next_positions_by_env, next_goals_by_env = multi_env.positions_and_goals()
+        next_positions = multi_env.flatten(next_positions_by_env)
+        next_goals = multi_env.flatten(next_goals_by_env)
+        progress_rows = []
+        invalid_rows = []
+        blocked_rows = []
+        completed_rows = []
+        for env_index, item in enumerate(multi_env.items):
+            sl = item.agent_slice
+            row = _decoder_rl_execution_reward_terms(
+                item.grid, distance_fields[env_index],
+                positions_by_env[env_index], goals_by_env[env_index],
+                actions_t[sl], next_positions_by_env[env_index],
+                rewards_by_env[env_index],
+            )
+            progress_rows.append(row[0])
+            invalid_rows.append(row[1])
+            blocked_rows.append(row[2])
+            completed_rows.append(row[3])
+        progress = torch.cat(progress_rows)
+        invalid = torch.cat(invalid_rows)
+        blocked = torch.cat(blocked_rows)
+        completed = torch.cat(completed_rows)
         reward = _decoder_rl_tick_progress_reward(progress, tick_progress_weight)
-        next_goals = [
-            tuple(int(v) for v in obs["global_target_xy"]) for obs in next_observations
-        ]
         for agent in range(num_agents):
             segment_actions[agent].append(
                 action_from_positions(positions[agent], next_positions[agent])
@@ -869,7 +547,9 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
             segment_blocked[agent] += float(blocked[agent])
             if bool(completed[agent]):
                 task_start_ticks[agent] = tick + 1
-                old_end_distance = distance_at(next_positions[agent], goals[agent])
+                old_end_distance = distance_at(
+                    agent, next_positions[agent], goals[agent],
+                )
                 entry_distance = segment_entry_distances[agent]
                 segment_progress[agent] = _decoder_rl_finish_progress_interval(
                     segment_progress[agent], entry_distance, old_end_distance,
@@ -877,7 +557,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                 segment_goal_completions[agent] += 1.0
                 segment_goals[agent] = next_goals[agent]
                 segment_entry_distances[agent] = distance_at(
-                    next_positions[agent], next_goals[agent],
+                    agent, next_positions[agent], next_goals[agent],
                 )
 
         trajectory["frames"].append(frames.cpu().to(torch.float16))
@@ -891,15 +571,16 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         tick_reward_sum = float(reward.sum())
         reward_total += tick_reward_sum
         tick_progress_total += tick_reward_sum
-        observations = next_observations
-        dones = torch.tensor([bool(a or b) for a, b in zip(terminated, truncated)], dtype=torch.bool)
+        terminated = multi_env.flatten(terminated_by_env)
+        truncated = multi_env.flatten(truncated_by_env)
+        dones = torch.tensor(
+            [bool(a or b) for a, b in zip(terminated, truncated)],
+            dtype=torch.bool,
+        )
         trajectory["dones"].append(dones)
         active_ages += 1
         h = h.detach(); l = l.detach(); twin_hidden = twin_hidden.detach()
-        if bool(dones.all()):
-            break
-
-    final_positions = [tuple(int(v) for v in obs["global_xy"]) for obs in observations]
+    final_positions = multi_env.flatten(multi_env.positions_and_goals()[0])
     close_segments(torch.nonzero(initialized).squeeze(-1).tolist(), final_positions)
     return {
         **{name: torch.stack(values, 0) for name, values in trajectory.items()},
@@ -915,8 +596,60 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         "goals": goals_total,
         "segments": segment_count,
         "latent_consistency_sum": latent_consistency_total,
-        "steps": len(trajectory["actions"]),
+        "steps": len(trajectory["actions"]) * len(multi_env.items),
+        "rollout_jobs": len(multi_env.items),
     }
+
+
+def _decoder_rollout_payloads(
+    cfg: dict,
+    checkpoint: Path,
+    jobs: list[tuple],
+    seed: int,
+    device: str,
+    distance_cache: dict[str, Path],
+) -> list[dict]:
+    radius = int(cfg["data"].get("patch_radius", 5))
+    groups = group_jobs(
+        jobs, int(cfg["decoder_rl"]["rollout_envs_per_worker"]),
+    )
+    payloads = []
+    offset = 0
+    for group in groups:
+        payloads.append({
+            "cfg": cfg,
+            "checkpoint": str(checkpoint),
+            "jobs": group,
+            "seeds": [int(seed) + offset + index for index in range(len(group))],
+            "device": device,
+            "distance_fields": [
+                str(distance_cache[_rollout_map_key(job, radius)])
+                for job in group
+            ],
+        })
+        offset += len(group)
+    return payloads
+
+
+def _collect_decoder_payloads(
+    payloads: list[dict], pool: ProcessPoolExecutor | None,
+    description: str, show_progress: bool,
+) -> list[dict]:
+    if pool is None:
+        results = map(_decoder_rl_rollout_job, payloads)
+    else:
+        results = pool.map(_decoder_rl_rollout_job, payloads)
+    collected = []
+    progress = tqdm(
+        total=sum(len(payload["jobs"]) for payload in payloads),
+        desc=description, unit="job", disable=not show_progress,
+        leave=True, dynamic_ncols=True,
+    )
+    for result in results:
+        collected.append(result)
+        progress.update(int(result["rollout_jobs"]))
+    progress.close()
+    return collected
 
 
 def _environment_decoder_rl_update(
@@ -951,7 +684,7 @@ def _environment_decoder_rl_update(
             "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
         }
 
-    from .evaluation import _native_jobs
+    from ...pogema.evaluation import _native_jobs
 
     rollout_workers = max(1, int(decoder_cfg.get("rollout_workers", 4)))
     jobs_per_epoch = int(decoder_cfg.get("rollout_jobs_per_epoch", rollout_workers))
@@ -1020,8 +753,6 @@ def _environment_decoder_rl_update(
     actor_max_grad_norm = float(decoder_cfg.get("actor_max_grad_norm", max_grad_norm))
     critic_max_grad_norm = float(decoder_cfg.get("critic_max_grad_norm", max_grad_norm))
     rollout_device = str(decoder_cfg.get("rollout_device", "cpu"))
-    # if torch.device(rollout_device).type != "cpu":
-    #     raise ValueError("decoder_rl.rollout_device currently supports only 'cpu'")
     validation_jobs_count = int(decoder_cfg.get(
         "validation_jobs", min(jobs_per_epoch, 8),
     ))
@@ -1062,37 +793,31 @@ def _environment_decoder_rl_update(
         "actor_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
         "policy_tokens": 0, "policy_duration_sum": 0.0, "policy_duration_count": 0,
     }
-    with tempfile.TemporaryDirectory(prefix="token_lmapf_decoder_rl_") as temp_dir:
+    envs_per_worker = int(decoder_cfg["rollout_envs_per_worker"])
+    worker_tasks = max(
+        math.ceil(jobs_per_epoch / envs_per_worker),
+        math.ceil(validation_jobs_count / envs_per_worker),
+    )
+    worker_count = min(rollout_workers, worker_tasks)
+    pool_context = (
+        ProcessPoolExecutor(max_workers=worker_count)
+        if worker_count > 1 else nullcontext(None)
+    )
+    with tempfile.TemporaryDirectory(prefix="token_lmapf_decoder_rl_") as temp_dir, pool_context as pool:
         snapshot_path = Path(temp_dir) / "sampling.pt"
         for epoch in range(1, max_epochs + 1):
             epoch_seed = int(seed_offset) + epoch * 100_000
             jobs = _sample_distinct_scenario_jobs(candidate_jobs, jobs_per_epoch, epoch_seed)
             system.to(device).eval()
             _save_system(system, twin, snapshot_path)
-            payloads = [
-                {
-                    "cfg": cfg, "checkpoint": str(snapshot_path), "job": job,
-                    "epoch": epoch, "job_index": job_index,
-                    "seed": epoch_seed + job_index,
-                    "device": rollout_device,
-                    "distance_fields": str(distance_cache[_rollout_map_key(
-                        job, int(cfg["data"].get("patch_radius", 5)),
-                    )]),
-                }
-                for job_index, job in enumerate(jobs)
-            ]
-            worker_count = min(rollout_workers, len(payloads))
-            if worker_count <= 1:
-                results = [_decoder_rl_rollout_job(payload) for payload in payloads]
-            else:
-                with ProcessPoolExecutor(max_workers=worker_count) as pool:
-                    result_iter = pool.map(_decoder_rl_rollout_job, payloads)
-                    if bool(decoder_cfg.get("progress", True)):
-                        result_iter = tqdm(
-                            result_iter, total=len(payloads),
-                            desc=f"decoder env rl {epoch} x{worker_count}", leave=False,
-                        )
-                    results = list(result_iter)
+            payloads = _decoder_rollout_payloads(
+                cfg, snapshot_path, jobs, epoch_seed,
+                rollout_device, distance_cache,
+            )
+            results = _collect_decoder_payloads(
+                payloads, pool, f"decoder env rl {epoch}",
+                bool(decoder_cfg.get("progress", True)),
+            )
 
             # Freeze GAE from the sampling snapshot, then reuse this same
             # rollout batch for K PPO epochs.
@@ -1268,33 +993,14 @@ def _environment_decoder_rl_update(
             # the best checkpoint and drives early stopping.
             validation_snapshot_path = Path(temp_dir) / "validation.pt"
             _save_system(system, twin, validation_snapshot_path)
-            validation_payloads = [
-                {
-                    "cfg": cfg, "checkpoint": str(validation_snapshot_path), "job": job,
-                    "epoch": epoch, "job_index": job_index,
-                    "seed": validation_seed + job_index,
-                    "device": rollout_device,
-                    "distance_fields": str(distance_cache[_rollout_map_key(
-                        job, int(cfg["data"].get("patch_radius", 5)),
-                    )]),
-                }
-                for job_index, job in enumerate(validation_jobs_fixed)
-            ]
-            validation_worker_count = min(rollout_workers, len(validation_payloads))
-            if validation_worker_count <= 1:
-                validation_results = [
-                    _decoder_rl_rollout_job(payload) for payload in validation_payloads
-                ]
-            else:
-                with ProcessPoolExecutor(max_workers=validation_worker_count) as pool:
-                    result_iter = pool.map(_decoder_rl_rollout_job, validation_payloads)
-                    if bool(decoder_cfg.get("progress", True)):
-                        result_iter = tqdm(
-                            result_iter, total=len(validation_payloads),
-                            desc=f"decoder val {epoch} x{validation_worker_count}",
-                            leave=False,
-                        )
-                    validation_results = list(result_iter)
+            validation_payloads = _decoder_rollout_payloads(
+                cfg, validation_snapshot_path, validation_jobs_fixed,
+                validation_seed, rollout_device, distance_cache,
+            )
+            validation_results = _collect_decoder_payloads(
+                validation_payloads, pool, f"decoder val {epoch}",
+                bool(decoder_cfg.get("progress", True)),
+            )
             validation_segments = max(
                 sum(int(result["segments"]) for result in validation_results), 1,
             )
@@ -1404,42 +1110,23 @@ def _environment_decoder_rl_update(
 
 
 def run_decoder_rl_stage(
-    system_path: Path, tokenizer_path: Path, policy_path: Path,
-    data_dir: Path, run_dir: Path, method: str, data_cfg: dict, cfg: dict,
-    device: torch.device, seed: int,
+    source_path: Path, output_path: Path, run_dir: Path,
+    cfg: dict, device: torch.device, seed: int,
 ) -> tuple[Path, dict]:
     """Run only the real-environment decoder actor-critic stage."""
     seed_everything(seed + 5)
-    del data_dir, data_cfg
 
-    models_dir = run_dir / "models"
     metrics_dir = run_dir / "metrics"
-    models_dir.mkdir(parents=True, exist_ok=True)
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = _decoder_checkpoint_path(models_dir, method)
-
-    system_path = Path(system_path)
-    if checkpoint_path.exists():
-        system, twin = load_online_dual(str(checkpoint_path.resolve()), device)
-    elif system_path.exists():
-        system, twin = load_online_dual(str(system_path.resolve()), device)
-    else:
-        twin = load_dynamic_tokenizer(str(Path(tokenizer_path).resolve()), device)
-        policy = load_dynamic_policy(str(Path(policy_path).resolve()), device)
-        system = OnlineDualToken(twin, policy).to(device).eval()
-        system_path.parent.mkdir(parents=True, exist_ok=True)
-        _save_system(system, twin, system_path)
-    _save_system(system, twin, checkpoint_path)
+    system, twin = load_online_dual(str(source_path), device)
     metrics = _environment_decoder_rl_update(
         system, twin, cfg, device, seed, run_dir / "cache" / "distance_fields",
     )
     system.to(device).eval()
-    _save_system(system, twin, checkpoint_path)
-    _save_system(system, twin, models_dir / "online_dual_online.pt")
+    _save_system(system, twin, output_path)
     result = {
-        "method": method,
         "architecture": "deterministic_spatial_online_dual",
         **metrics,
     }
-    (metrics_dir / f"decoder_rl_{method}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return checkpoint_path, result
+    (metrics_dir / "decoder_rl.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return output_path, result

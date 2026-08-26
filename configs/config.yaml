@@ -1,4 +1,8 @@
 run_name: pogema_rhcr
+# Resume source stage. Use null for a fresh tokenizer run; otherwise choose
+# tokenizer, train-policy, decoder-rl, or policy-rl. The pipeline resolves the
+# latest standard checkpoint under models/<source> in this run directory.
+source: null
 seed: 7
 device: auto
 output_root: runs
@@ -90,6 +94,7 @@ decoder_rl:
   trainable: actor_critic
   rollout_workers: 16
   rollout_device: cpu
+  rollout_envs_per_worker: 4
   max_token_len: 10
   stop_threshold: 0.5
   distillation_weight: 0.1
@@ -102,7 +107,7 @@ decoder_rl:
   value_weight: 0.5
   entropy_weight: 0.01
   max_grad_norm: 1.0
-  # Defaults to rollout_workers: one independently sampled job per worker.
+  # Scenarios are grouped into four environments per rollout worker.
   # Scenarios do not repeat within an epoch; agent counts are sampled per job.
   rollout_jobs_per_epoch: 8
   rollout_steps: 128
@@ -117,7 +122,6 @@ decoder_rl:
   dynamic_block_penalty: 0.25
 
 policy_rl:
-  source_checkpoint: runs/pogema_rhcr_20260823_195100/models/online_dual_action_il_online.pt
   latent_std_min: 0.001
   latent_std_init: 0.005
   latent_std_max: 0.02
@@ -126,6 +130,7 @@ policy_rl:
   rollout_jobs_per_iteration: 32
   rollout_workers: 4
   rollout_device: cuda
+  rollout_envs_per_worker: 4
   rollout_steps: 128
   rollout_agent_counts: [32, 64, 96]
   scenario_pool: 32
@@ -169,4 +174,5 @@ evaluation:
   goal_visible_override: false
   goal_visible_bias: 5.0
   animation: true
-  system_path: models/online_dual_online.pt
+  system_path: ""
+  policy_rl: false

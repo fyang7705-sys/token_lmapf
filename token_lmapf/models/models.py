@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .constants import ACTION_TO_DELTA, NUM_ACTIONS
+from ..core.constants import ACTION_TO_DELTA, NUM_ACTIONS
 
 
 @dataclass(frozen=True)

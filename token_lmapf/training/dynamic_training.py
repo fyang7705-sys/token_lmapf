@@ -11,15 +11,15 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Sampler, Subset
 from tqdm.auto import tqdm
 
-from .datasets import SegmentDataset
-from .dynamic_models import (
+from ..data.datasets import SegmentDataset
+from ..models.dynamic_models import (
     DynamicDualVQVAE,
     DynamicTokenizerConfig,
     RecurrentDualTokenPolicy,
     policy_from_tokenizer,
 )
-from .constants import ACTION_TO_DELTA
-from .geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
+from ..core.constants import ACTION_TO_DELTA
+from ..core.geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
 from .training import seed_everything
 
 
@@ -250,7 +250,7 @@ def evaluate_dynamic_tokenizer_checkpoint(
     checkpoint_path: Path, data_dir: Path, run_dir: Path, method: str,
     data_cfg: dict, cfg: dict, device: torch.device,
 ):
-    from .dynamic_models import load_dynamic_tokenizer
+    from ..models.dynamic_models import load_dynamic_tokenizer
     model = load_dynamic_tokenizer(str(checkpoint_path), device)
     segments = SegmentDataset(data_dir / f"segments_{method}_test.jsonl", int(data_cfg["max_segment_len"]))
     dataset = RecurrentContextDataset(
@@ -1102,7 +1102,7 @@ def train_dynamic_policy(
 
     if not checkpoint.exists():
         torch.save(model.checkpoint(), checkpoint)
-    from .dynamic_models import load_dynamic_policy
+    from ..models.dynamic_models import load_dynamic_policy
     model = load_dynamic_policy(str(checkpoint), device)
     test = _persistent_policy_metrics(
         model, tokenizer, datasets["test"], persistent_batch_size, device,

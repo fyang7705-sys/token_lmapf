@@ -13,8 +13,8 @@ from torch import nn
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm.auto import tqdm
 
-from .datasets import SegmentDataset, TokenPolicyDataset
-from .models import ConditionalVQVAE, PolicyConfig, TokenPolicy, TokenizerConfig, initialize_motion_policy, load_tokenizer
+from ..data.datasets import SegmentDataset, TokenPolicyDataset
+from ..models.models import ConditionalVQVAE, PolicyConfig, TokenPolicy, TokenizerConfig, initialize_motion_policy, load_tokenizer
 
 
 def seed_everything(seed: int) -> None:
@@ -195,7 +195,7 @@ def _move(batch: dict[str, Any], device: torch.device, names: tuple[str, ...]) -
 
 def _endpoint(actions: list[int]) -> tuple[int, int]:
     """Endpoint relative to a segment start, used for decoder diagnostics."""
-    from .constants import ACTION_TO_DELTA
+    from ..core.constants import ACTION_TO_DELTA
     x = y = 0
     for action in actions:
         dx, dy = ACTION_TO_DELTA[int(action)]

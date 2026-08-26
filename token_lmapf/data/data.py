@@ -7,8 +7,8 @@ from typing import Iterable
 
 import numpy as np
 
-from .constants import ACTION_TO_DELTA, WAIT, action_from_positions
-from .geometry import distance_patch, extract_patch, geometry_label, is_free, mark_target_patch
+from ..core.constants import ACTION_TO_DELTA, WAIT, action_from_positions
+from ..core.geometry import distance_patch, extract_patch, geometry_label, is_free, mark_target_patch
 
 SEMANTIC_NAMES = (
     "wait",

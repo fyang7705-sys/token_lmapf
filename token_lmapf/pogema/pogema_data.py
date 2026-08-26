@@ -14,8 +14,8 @@ import yaml
 
 from tool.convert_jsonl_to_npz import convert_data_dir, convert_persistent_policy_data_dir
 
-from .constants import action_from_positions
-from .data import DataConfig, iter_jsonl, read_jsonl, segment_episode, segment_event_prefixes, write_jsonl
+from ..core.constants import action_from_positions
+from ..data.data import DataConfig, iter_jsonl, read_jsonl, segment_episode, segment_event_prefixes, write_jsonl
 
 
 def parse_map(text: str) -> np.ndarray:

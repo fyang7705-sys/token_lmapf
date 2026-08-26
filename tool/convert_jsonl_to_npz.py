@@ -38,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from token_lmapf.geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
+from token_lmapf.core.geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
 
 FORMAT_VERSION = 2
 PERSISTENT_POLICY_FORMAT_VERSION = 1
