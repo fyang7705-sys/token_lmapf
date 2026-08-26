@@ -15,7 +15,7 @@ from tqdm.auto import tqdm
 
 from ...core.constants import WAIT, action_from_positions, apply_action
 from ...models.dynamic_models import (
-    load_online_dual,
+    load_policy_rl_checkpoint,
 )
 from ..share.ppo import PPOTrainerBase
 from ..share.multi_env import (
@@ -52,9 +52,7 @@ def _decoder_checkpoint_path(models_dir: Path, method: str) -> Path:
 def _save_system(system, twin, path: Path) -> None:
     """Persist the system checkpoint plus the frozen twin's weights.
 
-    load_online_dual rebuilds the twin from the embedded config alone; its
-    weights would be random unless the checkpoint
-    carries them explicitly.
+    The unified checkpoint always embeds the frozen tokenizer twin.
     """
     ckpt = system.checkpoint()
     ckpt["twin_state_dict"] = twin.state_dict()
@@ -266,7 +264,8 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     seeds = [int(seed) for seed in payload["seeds"]]
     device = torch.device(str(payload.get("device", "cpu")))
     _configure_rollout_worker(seeds[0])
-    system, twin = load_online_dual(str(payload["checkpoint"]), device)
+    system, twin = load_policy_rl_checkpoint(str(payload["checkpoint"]), device)
+    assert twin is not None
     system.eval(); twin.eval()
     action_generators = [
         torch.Generator(device=device).manual_seed(seed)
@@ -561,7 +560,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                 )
 
         trajectory["frames"].append(frames.cpu().to(torch.float16))
-        trajectory["latents"].append(active_latents.cpu())
+        trajectory["latents"].append(active_latents.detach().cpu().clone())
         trajectory["actions"].append(actions_t.cpu())
         trajectory["rewards"].append(reward.cpu())
         trajectory["old_log_probs"].append(old_log_probs.cpu())
@@ -661,15 +660,6 @@ def _environment_decoder_rl_update(
     distance_cache_root: Path,
 ) -> dict[str, float]:
     decoder_cfg = cfg.get("decoder_rl", {}) or {}
-    if not bool(decoder_cfg.get("enabled", False)):
-        return {
-            "decoder_loss": 0.0, "decoder_progress_reward": 0.0,
-            "decoder_invalid_static_rate": 0.0, "decoder_epochs": 0.0,
-            "decoder_reward_score": 0.0, "decoder_goal_completion_rate": 0.0,
-            "decoder_dynamic_block_rate": 0.0,
-            "decoder_tick_progress_reward": 0.0,
-            "decoder_latent_consistency_mse": 0.0, "decoder_segments": 0,
-        }
     actor_parameters, critic_parameters = _decoder_rl_parameter_groups(
         system, str(decoder_cfg.get("trainable", "actor_critic")),
     )
@@ -749,9 +739,8 @@ def _environment_decoder_rl_update(
     if not 0.0 < ppo_clip_ratio < 1.0:
         raise ValueError("decoder_rl.ppo_clip_ratio must be between 0 and 1")
     value_weight = float(decoder_cfg.get("value_weight", 0.5))
-    max_grad_norm = float(decoder_cfg.get("max_grad_norm", 1.0))
-    actor_max_grad_norm = float(decoder_cfg.get("actor_max_grad_norm", max_grad_norm))
-    critic_max_grad_norm = float(decoder_cfg.get("critic_max_grad_norm", max_grad_norm))
+    actor_max_grad_norm = float(decoder_cfg["actor_max_grad_norm"])
+    critic_max_grad_norm = float(decoder_cfg["critic_max_grad_norm"])
     rollout_device = str(decoder_cfg.get("rollout_device", "cpu"))
     validation_jobs_count = int(decoder_cfg.get(
         "validation_jobs", min(jobs_per_epoch, 8),
@@ -1118,7 +1107,8 @@ def run_decoder_rl_stage(
 
     metrics_dir = run_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)
-    system, twin = load_online_dual(str(source_path), device)
+    system, twin = load_policy_rl_checkpoint(str(source_path), device)
+    assert twin is not None
     metrics = _environment_decoder_rl_update(
         system, twin, cfg, device, seed, run_dir / "cache" / "distance_fields",
     )

@@ -21,12 +21,12 @@ dev = ["pytest>=7.4"]
 pogema = ["pogema==1.3.1", "pogema-toolbox==0.1.1"]
 
 [project.scripts]
-token-lmapf = "token_lmapf.cli:main"
-token-lmapf-pogema = "token_lmapf.pogema_benchmark:main"
-token-lmapf-pogema-data = "token_lmapf.pogema_data:main"
-token-lmapf-diagnose = "token_lmapf.diagnostics:main"
-token-lmapf-visualize = "token_lmapf.pogema_visualize:main"
-token-lmapf-policy-scale = "token_lmapf.policy_scale:main"
+token-lmapf = "token_lmapf.__main__:main"
+token-lmapf-pogema = "token_lmapf.pogema.pogema_benchmark:main"
+token-lmapf-pogema-data = "token_lmapf.pogema.pogema_data:main"
+token-lmapf-diagnose = "token_lmapf.app.diagnostics:main"
+token-lmapf-visualize = "token_lmapf.pogema.pogema_visualize:main"
+token-lmapf-policy-scale = "token_lmapf.app.policy_scale:main"
 
 [tool.setuptools.packages.find]
 include = ["token_lmapf*"]

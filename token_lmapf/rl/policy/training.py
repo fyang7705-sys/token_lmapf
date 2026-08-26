@@ -20,7 +20,6 @@ from ...models.dynamic_models import (
     PolicyRLConfig,
     PolicyRLToken,
     load_policy_rl_checkpoint,
-    migrate_policy_rl_source,
 )
 from ..share.runtime import (
     _cached_distance_field,
@@ -1070,7 +1069,6 @@ def _policy_rollout_payloads(
 def train_policy_rl(
     config: dict,
     run_dir: Path,
-    source_stage: str,
     source_path: Path,
     output_path: Path,
     device: torch.device,
@@ -1123,19 +1121,17 @@ def train_policy_rl(
     )
     with tempfile.TemporaryDirectory(prefix="token_lmapf_policy_rl_") as temporary, pool_context as pool:
         temporary = Path(temporary)
-        init_path = temporary / "init.pt"
         latest_path = temporary / "latest.pt"
         best_path = temporary / "best.pt"
-        if source_stage == "policy-rl":
-            model, twin = load_policy_rl_checkpoint(str(source_path), device)
-            reference, _ = load_policy_rl_checkpoint(
-                str(source_path), device, load_twin=False,
-            )
-        else:
-            migrate_policy_rl_source(str(source_path), str(init_path), std_config, device)
-            model, twin = load_policy_rl_checkpoint(str(init_path), device)
-            reference, _ = load_policy_rl_checkpoint(
-                str(init_path), device, load_twin=False,
+        model, twin = load_policy_rl_checkpoint(str(source_path), device)
+        reference, _ = load_policy_rl_checkpoint(
+            str(source_path), device, load_twin=False,
+        )
+        assert twin is not None
+        if model.policy_rl_config != std_config:
+            raise ValueError(
+                "policy_rl configuration differs from the source checkpoint; "
+                "train-policy and policy-rl must use one PolicyRLToken contract"
             )
         trainer = PolicyRLPPOTrainer(model, reference, policy_cfg, device)
         _save_policy_rl(model, twin, latest_path)

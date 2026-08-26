@@ -169,8 +169,12 @@ cython_debug/
 
 expert_trajectory/outputs/
 tests/
+!tests/test_policy_rl.py
 runs/
 .aris/
 *.pt
 *.pth
 *.onnx
+.tmp/
+profile_output/
+data/

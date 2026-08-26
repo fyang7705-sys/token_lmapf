@@ -512,142 +512,6 @@ def policy_from_tokenizer(
     return policy
 
 
-class OnlineDualToken(nn.Module):
-    """Online hierarchy with distinct policy and decoder visual encoders.
-
-    ``GRU_H`` (copied from the supervised policy) predicts a continuous latent
-    and token termination; ``GRU_L`` conditions tick-level decoding. Both GRUs
-    run the whole episode and reset only at episode start.
-    """
-
-    def __init__(self, tokenizer: DynamicDualVQVAE, policy: RecurrentDualTokenPolicy):
-        super().__init__()
-        self.tokenizer_config = tokenizer.config
-        self.policy_config = policy.config
-        h = tokenizer.config.hidden_dim
-        # High branch: visual features stay compatible with the supervised
-        # policy that trained GRU_H and the latent head.
-        self.policy_backbone = _copy_module(policy.shared_context.backbone)
-        self.gru_h = _copy_module(policy.shared_context.gru)
-        self.policy_planner = _copy_module(policy.planner)
-        self.latent_head = _copy_module(policy.latent_head)
-        # Low branch: visual features remain compatible with the tokenizer
-        # decoder that executes a latent as primitive actions.
-        self.decoder_backbone = _copy_module(tokenizer.shared_context.backbone)
-        self.gru_l = nn.GRUCell(h, h)
-        self.gru_l.load_state_dict(tokenizer.shared_context.gru.state_dict())
-        # Decoder stack copied from the tokenizer.
-        self.latent_decoder = _copy_module(tokenizer.latent_decoder)
-        self.decoder_value_head = nn.Sequential(
-            nn.Linear(h + tokenizer.config.latent_dim, h),
-            nn.Tanh(),
-            nn.Linear(h, 1),
-        )
-        # MAPPO centralized critic. The actor remains decentralized; this
-        # head additionally receives a permutation-invariant summary of all
-        # agents at the same environment tick. Keep decoder_value_head above
-        # for loading pre-MAPPO checkpoints, but decoder RL no longer trains it.
-        central_dim = 2 * h + tokenizer.config.latent_dim + 1
-        self.centralized_value_head = nn.Sequential(
-            nn.Linear(h + tokenizer.config.latent_dim + central_dim, h),
-            nn.Tanh(),
-            nn.Linear(h, 1),
-        )
-        self.policy_termination_head = _copy_module(policy.stop_head)
-
-    # -- execution ---------------------------------------------------------
-
-    def advance_context(
-        self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
-        h: torch.Tensor | None = None, l: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Advance cheap per-tick state without running the policy planner."""
-        visual_input = torch.cat((patch, dynamic, distance), 1)
-        policy_spatial = self.policy_backbone(visual_input)
-        decoder_spatial = self.decoder_backbone(visual_input)
-        policy_pooled = policy_spatial.mean(dim=(2, 3))
-        decoder_pooled = decoder_spatial.mean(dim=(2, 3))
-        if h is None:
-            h = torch.zeros_like(policy_pooled)
-        if l is None:
-            l = torch.zeros_like(decoder_pooled)
-        h = self.gru_h(policy_pooled, h)
-        l = self.gru_l(decoder_pooled, l)
-        termination_logit = self.policy_termination_head(h).squeeze(-1)
-        return termination_logit, h, l, policy_spatial, decoder_spatial
-
-    def issue_latent(
-        self, h: torch.Tensor, spatial: torch.Tensor,
-        rows: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run spatial planning only for rows issuing a deterministic token."""
-        if rows is not None:
-            h = h.index_select(0, rows)
-            spatial = spatial.index_select(0, rows)
-        feature = self.policy_planner(h, spatial)
-        return self.latent_head(feature)
-
-    def advance(
-        self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
-        h: torch.Tensor | None = None, l: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compatibility wrapper; new deployment code uses ``advance_context``."""
-        termination, h, l, policy_spatial, decoder_spatial = self.advance_context(
-            patch, dynamic, distance, h, l,
-        )
-        latent = self.issue_latent(h, policy_spatial)
-        return latent, termination, h, l, decoder_spatial
-
-    def decode(
-        self, spatial: torch.Tensor, latent: torch.Tensor, low_state: torch.Tensor,
-    ) -> torch.Tensor:
-        """One decoder step under the already-advanced low state.
-
-        Returns tick-level action logits. Token termination is predicted from
-        the policy-side GRU_H state by ``policy_termination_head``.
-        """
-        return self.latent_decoder(spatial, low_state, latent)
-
-    def decoder_value(self, latent: torch.Tensor, low_state: torch.Tensor) -> torch.Tensor:
-        return self.decoder_value_head(torch.cat((low_state, latent), dim=-1)).squeeze(-1)
-
-    def centralized_decoder_context(
-        self, latent: torch.Tensor, low_state: torch.Tensor,
-    ) -> torch.Tensor:
-        """Broadcast a permutation-invariant joint state to every agent."""
-        if latent.ndim != 2 or low_state.ndim != 2 or latent.shape[0] != low_state.shape[0]:
-            raise ValueError("centralized critic expects aligned [agents, features] tensors")
-        count = int(latent.shape[0])
-        if count <= 0:
-            raise ValueError("centralized critic requires at least one agent")
-        low_mean = low_state.mean(0)
-        low_max = low_state.max(0).values
-        latent_mean = latent.mean(0)
-        density = low_state.new_tensor([math.log1p(count) / math.log(257.0)])
-        context = torch.cat((low_mean, low_max, latent_mean, density), dim=-1)
-        return context[None].expand(count, -1)
-
-    def centralized_decoder_value(
-        self,
-        latent: torch.Tensor,
-        low_state: torch.Tensor,
-        centralized_context: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if centralized_context is None:
-            centralized_context = self.centralized_decoder_context(latent, low_state)
-        return self.centralized_value_head(torch.cat(
-            (low_state, latent, centralized_context), dim=-1,
-        )).squeeze(-1)
-
-    # -- training ----------------------------------------------------------
-
-    def checkpoint(self) -> dict:
-        return {
-            "architecture": "deterministic_spatial_online_dual", "tokenizer_config": asdict(self.tokenizer_config),
-            "policy_config": asdict(self.policy_config), "state_dict": self.state_dict(),
-        }
-
-
 @dataclass(frozen=True)
 class PolicyRLConfig:
     latent_std_min: float = 0.001
@@ -665,25 +529,38 @@ class PolicyRLConfig:
 
 
 class PolicyRLToken(nn.Module):
-    """One-shot policy-RL successor of an action-IL online-dual model."""
+    """Unified train-policy, decoder-RL, policy-RL, and deployment model."""
 
     def __init__(
-        self, source: OnlineDualToken, config: PolicyRLConfig, with_critic: bool = True,
+        self, tokenizer: DynamicDualVQVAE, config: PolicyRLConfig, with_critic: bool = True,
     ):
         super().__init__()
-        self.tokenizer_config = source.tokenizer_config
-        self.policy_config = source.policy_config
+        self.tokenizer_config = tokenizer.config
+        self.policy_config = DynamicPolicyConfig(
+            latent_dim=tokenizer.config.latent_dim,
+            hidden_dim=tokenizer.config.hidden_dim,
+            planner_heads=tokenizer.config.planner_heads,
+            planner_layers=tokenizer.config.planner_layers,
+            planner_feedforward_dim=tokenizer.config.planner_feedforward_dim,
+            planner_dropout=tokenizer.config.planner_dropout,
+            latent_dropout=tokenizer.config.intent_dropout,
+        )
         self.policy_rl_config = config
-        hidden = int(source.tokenizer_config.hidden_dim)
-        latent = int(source.tokenizer_config.latent_dim)
+        hidden = int(tokenizer.config.hidden_dim)
+        latent = int(tokenizer.config.latent_dim)
 
-        self.policy_backbone = copy.deepcopy(source.policy_backbone)
-        self.gru_h = copy.deepcopy(source.gru_h)
-        self.policy_planner = copy.deepcopy(source.policy_planner)
-        self.latent_head = copy.deepcopy(source.latent_head)
-        self.decoder_backbone = copy.deepcopy(source.decoder_backbone)
-        self.gru_l = copy.deepcopy(source.gru_l)
-        self.latent_decoder = copy.deepcopy(source.latent_decoder)
+        self.policy_backbone = copy.deepcopy(tokenizer.shared_context.backbone)
+        self.gru_h = copy.deepcopy(tokenizer.shared_context.gru)
+        self.policy_planner = copy.deepcopy(tokenizer.intent_encoder.spatial_planner)
+        self.latent_head = copy.deepcopy(tokenizer.intent_encoder.latent_head)
+        self.decoder_backbone = copy.deepcopy(tokenizer.shared_context.backbone)
+        self.gru_l = copy.deepcopy(tokenizer.shared_context.gru)
+        self.latent_decoder = copy.deepcopy(tokenizer.latent_decoder)
+        central_dim = 2 * hidden + latent + 1
+        self.centralized_value_head = nn.Sequential(
+            nn.Linear(hidden + latent + central_dim, hidden), nn.Tanh(),
+            nn.Linear(hidden, 1),
+        )
 
         self.latent_std_head = nn.Linear(hidden, latent)
         nn.init.zeros_(self.latent_std_head.weight)
@@ -695,11 +572,7 @@ class PolicyRLToken(nn.Module):
 
         self.policy_termination_head = nn.Linear(hidden + latent + 1, 1)
         nn.init.zeros_(self.policy_termination_head.weight)
-        with torch.no_grad():
-            self.policy_termination_head.weight[:, :hidden].copy_(
-                source.policy_termination_head.weight
-            )
-            self.policy_termination_head.bias.copy_(source.policy_termination_head.bias)
+        nn.init.zeros_(self.policy_termination_head.bias)
 
         if with_critic:
             tuple_dim = hidden + latent + 1 + 2 + 2 + 3
@@ -725,6 +598,21 @@ class PolicyRLToken(nn.Module):
         h = self.gru_h(policy_pooled, torch.zeros_like(policy_pooled) if h is None else h)
         l = self.gru_l(decoder_pooled, torch.zeros_like(decoder_pooled) if l is None else l)
         return h, l, policy_spatial, decoder_spatial
+
+    def unroll_policy(
+        self, frames: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the exact policy backbone and GRU_H over complete sequences."""
+        batch, ticks = frames.shape[:2]
+        flat_spatial = self.policy_backbone(frames.reshape(-1, *frames.shape[2:]))
+        spatial = flat_spatial.view(batch, ticks, *flat_spatial.shape[1:])
+        pooled = spatial.mean(dim=(3, 4))
+        state = torch.zeros(batch, pooled.shape[-1], device=frames.device, dtype=pooled.dtype)
+        states = []
+        for tick in range(ticks):
+            state = self.gru_h(pooled[:, tick], state)
+            states.append(state)
+        return torch.stack(states, 1), spatial
 
     def issue_latent(
         self, h: torch.Tensor, spatial: torch.Tensor,
@@ -768,6 +656,30 @@ class PolicyRLToken(nn.Module):
     ) -> torch.Tensor:
         return self.latent_decoder(spatial, low_state, latent)
 
+    def centralized_decoder_context(
+        self, latent: torch.Tensor, low_state: torch.Tensor,
+    ) -> torch.Tensor:
+        if latent.ndim != 2 or low_state.ndim != 2 or latent.shape[0] != low_state.shape[0]:
+            raise ValueError("centralized critic expects aligned [agents, features] tensors")
+        count = int(latent.shape[0])
+        if count <= 0:
+            raise ValueError("centralized critic requires at least one agent")
+        context = torch.cat((
+            low_state.mean(0), low_state.max(0).values, latent.mean(0),
+            low_state.new_tensor([math.log1p(count) / math.log(257.0)]),
+        ), dim=-1)
+        return context[None].expand(count, -1)
+
+    def centralized_decoder_value(
+        self, latent: torch.Tensor, low_state: torch.Tensor,
+        centralized_context: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if centralized_context is None:
+            centralized_context = self.centralized_decoder_context(latent, low_state)
+        return self.centralized_value_head(torch.cat(
+            (low_state, latent, centralized_context), dim=-1,
+        )).squeeze(-1)
+
     def policy_value(
         self,
         focal_hidden: torch.Tensor,
@@ -789,6 +701,7 @@ class PolicyRLToken(nn.Module):
 
     def checkpoint(self) -> dict:
         return {
+            "architecture": "deterministic_spatial_online_dual",
             "tokenizer_config": asdict(self.tokenizer_config),
             "policy_config": asdict(self.policy_config),
             "policy_rl_config": asdict(self.policy_rl_config),
@@ -801,58 +714,6 @@ def _copy_module(module: nn.Module) -> nn.Module:
     return copy.deepcopy(module)
 
 
-def load_online_dual(
-    path: str, device: torch.device | str = "cpu",
-) -> tuple[OnlineDualToken, DynamicDualVQVAE]:
-    """Load an online-dual checkpoint plus its frozen tokenizer twin.
-
-    The tokenizer (intent encoder plus its lightweight decoder machinery)
-    is rebuilt from the embedded config so oracle encoding can reuse it.
-    Checkpoints written after the twin-weight fix carry the twin's own
-    state_dict ("twin_state_dict"); older checkpoints fall back to a
-    tokenizer_event.pt beside the checkpoint (the SFT source-run tokenizer
-    the twin was copied from). Without either, the twin stays randomly
-    initialized — the branch codes it produces are garbage, so the caller
-    gets an explicit warning instead of silent garbage.
-    """
-    checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "deterministic_spatial_online_dual":
-        raise ValueError(
-            "expected a deterministic_spatial_online_dual checkpoint; incompatible online "
-            "architectures are incompatible, retrain from the tokenizer"
-        )
-    if not any(key.startswith("policy_termination_head.") for key in checkpoint["state_dict"]):
-        raise ValueError("online_dual checkpoint predates policy-side termination; rerun SFT")
-    if not any(key.startswith("latent_head.projection.") for key in checkpoint["state_dict"]):
-        raise ValueError("online_dual checkpoint has no deterministic latent head; rerun train-policy")
-    tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
-    policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
-    system = OnlineDualToken(tokenizer, policy)
-    system.load_state_dict(checkpoint["state_dict"], strict=True)
-    _restore_twin_weights(tokenizer, checkpoint, path)
-    return system.to(device).eval(), tokenizer.to(device).eval()
-
-
-def migrate_policy_rl_source(
-    old_path: str,
-    new_path: str,
-    config: PolicyRLConfig,
-    device: torch.device | str = "cpu",
-) -> tuple[PolicyRLToken, DynamicDualVQVAE]:
-    """Convert exactly one action-IL checkpoint into the new policy-RL model."""
-    checkpoint = torch.load(old_path, map_location=device, weights_only=True)
-    tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
-    tokenizer.load_state_dict(checkpoint["twin_state_dict"], strict=True)
-    policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
-    source = OnlineDualToken(tokenizer, policy)
-    source.load_state_dict(checkpoint["state_dict"], strict=True)
-    model = PolicyRLToken(source, config).to(device).eval()
-    output = model.checkpoint()
-    output["twin_state_dict"] = tokenizer.state_dict()
-    torch.save(output, new_path)
-    return model, tokenizer.to(device).eval()
-
-
 def load_policy_rl_checkpoint(
     path: str,
     device: torch.device | str = "cpu",
@@ -860,13 +721,18 @@ def load_policy_rl_checkpoint(
     load_twin: bool = True,
 ) -> tuple[PolicyRLToken, DynamicDualVQVAE | None]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if (
+        checkpoint.get("architecture") != "deterministic_spatial_online_dual"
+        or "policy_rl_config" not in checkpoint
+    ):
+        raise ValueError(
+            f"expected unified PolicyRLToken checkpoint: {path}; rerun train-policy"
+        )
     tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
-    if load_twin:
-        tokenizer.load_state_dict(checkpoint["twin_state_dict"], strict=True)
-    policy = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["policy_config"]))
-    source = OnlineDualToken(tokenizer, policy)
+    tokenizer.load_state_dict(checkpoint["twin_state_dict"], strict=True)
+    policy_rl_config = PolicyRLConfig(**checkpoint["policy_rl_config"])
     model = PolicyRLToken(
-        source, PolicyRLConfig(**checkpoint["policy_rl_config"]),
+        tokenizer, policy_rl_config,
         with_critic=not deployment,
     )
     state_dict = checkpoint["state_dict"]
@@ -878,30 +744,6 @@ def load_policy_rl_checkpoint(
     model.load_state_dict(state_dict, strict=True)
     twin = tokenizer.to(device).eval() if load_twin else None
     return model.to(device).eval(), twin
-
-
-def _restore_twin_weights(
-    tokenizer: DynamicDualVQVAE, checkpoint: dict, path: str, device: torch.device | str = "cpu",
-) -> None:
-    """Restore the frozen twin's weights (see load_online_dual).
-
-    Priority: embedded ``twin_state_dict`` (checkpoints written after the
-    fix) → ``tokenizer_event.pt`` next to the checkpoint (the SFT
-    source-run tokenizer; same backfill as load_dynamic_tokenizer for
-    pre-online-learning checkpoints that lack the low GRU) → explicit
-    warning that the twin stays random.
-    """
-    weights = checkpoint.get("twin_state_dict")
-    if weights is None:
-        import os
-        external = os.path.join(os.path.dirname(str(path)), "tokenizer_event.pt")
-        if not os.path.exists(external):
-            raise ValueError(f"no twin_state_dict in {path} and no tokenizer_event.pt beside it")
-        external_checkpoint = torch.load(external, map_location=device, weights_only=True)
-        if external_checkpoint.get("architecture") != "deterministic_spatial_tokenizer":
-            raise ValueError(f"expected a freshly trained deterministic tokenizer: {external}")
-        weights = external_checkpoint["state_dict"]
-    tokenizer.load_state_dict(weights, strict=True)
 
 
 def load_dynamic_tokenizer(path: str, device: torch.device | str = "cpu") -> DynamicDualVQVAE:

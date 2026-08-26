@@ -230,15 +230,22 @@ def _make_evaluation_token_controller(
     oracle = evaluation.get("oracle", {}) or {}
     system_path = evaluation.get("system_path", "")
     if system_path:
-        system_path = str(
-            (run_dir / system_path) if not Path(system_path).is_absolute() else Path(system_path)
-        )
+        configured_path = Path(system_path)
+        if configured_path.is_absolute():
+            raise ValueError(
+                "evaluation.system_path must be relative to --run-dir, not an absolute path"
+            )
+        resolved_path = run_dir / configured_path
+        if not resolved_path.is_file():
+            raise FileNotFoundError(
+                f"evaluation.system_path does not exist under --run-dir: {resolved_path}"
+            )
+        system_path = str(resolved_path.resolve())
     return TokenLMAPFInference(TokenLMAPFConfig(
         name="TokenLMAPF",
         tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
         policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
         system_path=system_path,
-        policy_rl=bool(evaluation.get("policy_rl", False)),
         patch_radius=int(config["data"]["patch_radius"]),
         inference_threads=int(evaluation.get("inference_threads", 1)),
         device=device_name,
@@ -317,7 +324,6 @@ def _run_online_evaluation_task(task: dict) -> dict:
             str(run_dir), task["device"], controller_name,
             code_source, oracle_duration, shuffle_mode,
             bool(evaluation.get("soft_collision", False)),
-            bool(evaluation.get("policy_rl", False)),
         )
         controller = _EVALUATION_TOKEN_CONTROLLER_CACHE.get(cache_key)
         if controller is None:
@@ -434,7 +440,7 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     # CPU workers avoid creating competing CUDA contexts by default. A caller
     # can explicitly set ``evaluation.worker_device: cuda`` for a sufficiently
     # large multi-process GPU setup.
-    task_device = str(evaluation.get("worker_device", evaluation.get("inference_device", device)))
+    task_device = str(evaluation["worker_device"])
     tasks = [
         {
             "task_index": task_index,

@@ -46,8 +46,19 @@ def latest_stage_checkpoint(run_dir: Path, stage: str) -> Path:
     return checkpoints[-1]
 
 
-def source_checkpoint(run_dir: Path, config: dict) -> tuple[str | None, Path | None]:
-    stage = config.get("source")
+def latest_stage_checkpoint_if_exists(run_dir: Path, stage: str) -> Path | None:
+    """Return the latest checkpoint without creating a stage directory."""
+    if stage not in STAGES:
+        raise ValueError(f"unknown source stage {stage!r}; choose from {STAGES}")
+    directory = run_dir / "models" / stage
+    prefix = "tokenizer_*.pt" if stage == "tokenizer" else "model_*.pt"
+    checkpoints = sorted(directory.glob(prefix)) if directory.exists() else []
+    return checkpoints[-1] if checkpoints else None
+
+
+def source_checkpoint(run_dir: Path, stage_config: dict) -> tuple[str | None, Path | None]:
+    """Resolve the source declared by one training-stage configuration."""
+    stage = stage_config.get("source")
     if stage is None:
         return None, None
     stage = str(stage)

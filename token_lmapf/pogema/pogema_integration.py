@@ -12,7 +12,7 @@ from ..data.data import _boundary
 from ..core.coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
 from ..models.dynamic_models import (
     PolicyRLToken, load_dynamic_policy, load_dynamic_tokenizer,
-    load_online_dual, load_policy_rl_checkpoint,
+    load_policy_rl_checkpoint,
 )
 from ..core.geometry import distance_field, distance_patch_from_field, mark_target_patch
 from ..core.reservation import Conflict, ReservationTable
@@ -35,7 +35,6 @@ if Extra is not None:
         # The system owns both GRUs, the shared CNN and the decoder; token
         # endings come from the policy-side termination head.
         system_path: str = ""
-        policy_rl: bool = False
         patch_radius: int = 5
         inference_threads: int = 1
         device: str = "auto"
@@ -140,17 +139,9 @@ class TokenLMAPFInference:
             # and makes online timing reproducible.
             torch.set_num_threads(int(cfg.inference_threads))
         if cfg.system_path:
-            # Online-dual system: the twin tokenizer is a frozen encoder-only
-            # copy kept for oracle code queries; the system owns both GRUs,
-            # the shared CNN and the decoder. There is no separate policy.
-            if cfg.policy_rl:
-                self.system, self.tokenizer = load_policy_rl_checkpoint(
-                    str(Path(cfg.system_path).resolve()), self.device, deployment=True,
-                )
-            else:
-                self.system, self.tokenizer = load_online_dual(
-                    str(Path(cfg.system_path).resolve()), self.device,
-                )
+            self.system, self.tokenizer = load_policy_rl_checkpoint(
+                str(Path(cfg.system_path).resolve()), self.device, deployment=True,
+            )
             self.policy = None
         else:
             self.system = None
@@ -588,46 +579,32 @@ class TokenLMAPFInference:
         goals = torch.from_numpy(goals).to(self.device)
         start = time.perf_counter()
         if self.system is not None:
-            # Online-dual: one shared-CNN forward, both GRUs advance. The
-            # policy GRU state predicts the next latent and token
-            # termination; the decoder GRU state conditions the next atom.
-            if isinstance(self.system, PolicyRLToken):
-                state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
-                    patches, dynamics, distances,
-                    self.recurrent_hidden, self.low_recurrent_hidden,
+            state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
+                patches, dynamics, distances,
+                self.recurrent_hidden, self.low_recurrent_hidden,
+            )
+            latent_dim = self.system.tokenizer_config.latent_dim
+            active_latent = torch.zeros(len(self.states), latent_dim, device=self.device)
+            age = torch.zeros(len(self.states), device=self.device)
+            active_rows = []
+            for agent, execution in enumerate(self.states):
+                active = execution.active
+                if active is None or active.source != "policy":
+                    continue
+                active_rows.append(agent)
+                active_latent[agent] = torch.as_tensor(
+                    active.code, device=self.device, dtype=state.dtype,
                 )
-                latent_dim = self.system.tokenizer_config.latent_dim
-                active_latent = torch.zeros(
-                    len(self.states), latent_dim, device=self.device,
-                )
-                age = torch.zeros(len(self.states), device=self.device)
-                active_rows = []
-                for agent, execution in enumerate(self.states):
-                    active = execution.active
-                    if active is None or active.source != "policy":
-                        continue
-                    active_rows.append(agent)
-                    active_latent[agent] = torch.as_tensor(
-                        active.code, device=self.device, dtype=state.dtype,
-                    )
-                    age[agent] = float(active.cursor) / float(
-                        self.system.policy_rl_config.token_cap
-                    )
-                policy_termination = torch.full(
-                    (len(self.states),), -torch.inf, device=self.device,
-                )
-                if active_rows:
-                    rows = torch.tensor(active_rows, device=self.device, dtype=torch.long)
-                    policy_termination.index_copy_(0, rows, self.system.termination_logits(
-                        state.index_select(0, rows),
-                        active_latent.index_select(0, rows),
-                        age.index_select(0, rows),
-                    ))
-            else:
-                policy_termination, state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
-                    patches, dynamics, distances,
-                    self.recurrent_hidden, self.low_recurrent_hidden,
-                )
+                age[agent] = float(active.cursor) / float(self.system.policy_rl_config.token_cap)
+            policy_termination = torch.full(
+                (len(self.states),), -torch.inf, device=self.device,
+            )
+            if active_rows:
+                rows = torch.tensor(active_rows, device=self.device, dtype=torch.long)
+                policy_termination.index_copy_(0, rows, self.system.termination_logits(
+                    state.index_select(0, rows), active_latent.index_select(0, rows),
+                    age.index_select(0, rows),
+                ))
             self.policy_inference_runtime += time.perf_counter() - start
             self.recurrent_hidden = state.detach()
             self.low_recurrent_hidden = low_state.detach()

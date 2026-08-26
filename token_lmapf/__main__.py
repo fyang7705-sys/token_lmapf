@@ -13,7 +13,9 @@ import yaml
 
 from .pogema.evaluation import run_online_evaluation
 from .models.dynamic_models import load_dynamic_tokenizer
-from .app.run_layout import run_directory, source_checkpoint, stage_checkpoint_path
+from .app.run_layout import (
+    run_directory, source_checkpoint, stage_checkpoint_path,
+)
 from .training.training import resolve_device
 
 
@@ -72,22 +74,23 @@ def train_tokenizers(
 
 
 def train_policy(
-    config: dict, run_dir: Path, device: torch.device, source: Path,
+    config: dict, run_dir: Path, device: torch.device, source: Path, resume_from: Path | None = None,
 ) -> tuple[Path, dict]:
-    tokenizer = load_dynamic_tokenizer(str(source), device)
+    if resume_from is None:
+        tokenizer = load_dynamic_tokenizer(str(source), device)
+    else:
+        from .models.dynamic_models import load_policy_rl_checkpoint
+        _, tokenizer = load_policy_rl_checkpoint(str(resume_from), device)
+        assert tokenizer is not None
     from .training.dynamic_training import train_dynamic_policy
     with tempfile.TemporaryDirectory(prefix="token_lmapf_train_policy_") as temporary:
         policy_checkpoint, result = train_dynamic_policy(
             tokenizer, Path(config.get("data_dir", "data")), Path(temporary), TOKENIZER_METHOD,
-            config["data"], config["policy"], device, int(config["seed"]), source_method="event",
+            config["data"], config["policy"], config["policy_rl"], device,
+            int(config["seed"]), source_method="event", init_from=resume_from,
         )
-        from .models.dynamic_models import OnlineDualToken, load_dynamic_policy
-        from .rl.decoder.training import _save_system
-
-        policy = load_dynamic_policy(str(policy_checkpoint), device)
-        system = OnlineDualToken(tokenizer, policy).to(device).eval()
         output = stage_checkpoint_path(run_dir, "train-policy")
-        _save_system(system, tokenizer, output)
+        shutil.copy2(policy_checkpoint, output)
     return output, result
 
 
@@ -131,12 +134,9 @@ def main(argv: list[str] | None = None) -> None:
         "generate, train-tokenizer, train-policy, decoder-rl, policy-rl, evaluate",
     )
     parser.add_argument("--run-dir", type=Path, default=None)
-    parser.add_argument("--config", type=Path, default=Path("configs/quick.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/config.yaml"))
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
-    snapshot(args.config, config, run_dir)
-    device = resolve_device(config.get("device", "auto"))
 
     valid_commands = {"generate", "train-tokenizer", "train-policy", "decoder-rl", "policy-rl", "evaluate"}
     commands: list[str] = []
@@ -148,11 +148,39 @@ def main(argv: list[str] | None = None) -> None:
                     parser.error(f"unknown command {part!r}; choose from {sorted(valid_commands)}")
                 commands.append(part)
 
-    current_stage, current_checkpoint = source_checkpoint(run_dir, config)
+    produced_stages: set[str] = set()
+    required_upstream = {
+        "train-policy": {"tokenizer"},
+        "decoder-rl": {"train-policy"},
+        "policy-rl": {"train-policy", "decoder-rl"},
+    }
+    command_stage = {
+        "train-tokenizer": "tokenizer",
+        "train-policy": "train-policy",
+        "decoder-rl": "decoder-rl",
+        "policy-rl": "policy-rl",
+    }
+    for command in commands:
+        if command in required_upstream and not (required_upstream[command] & produced_stages):
+            if args.run_dir is None:
+                parser.error(
+                    f"{command} requires --run-dir when invoked without its upstream stage in the same command"
+                )
+        if command in command_stage:
+            produced_stages.add(command_stage[command])
+
+    run_dir = args.run_dir if args.run_dir is not None else run_directory(config)
+    snapshot(args.config, config, run_dir)
+    device = resolve_device(config.get("device", "auto"))
+
+    current_stage: str | None = None
+    current_checkpoint: Path | None = None
     for command in commands:
         if command == "generate":
             print(json.dumps({"stage": "generate", "data": generate(config, run_dir)}, indent=2))
         if command == "train-tokenizer":
+            if current_checkpoint is None:
+                current_stage, current_checkpoint = source_checkpoint(run_dir, config["tokenizer"])
             if current_stage not in {None, "tokenizer"}:
                 raise ValueError("train-tokenizer source must be null or tokenizer")
             checkpoint, result = train_tokenizers(
@@ -161,16 +189,25 @@ def main(argv: list[str] | None = None) -> None:
             current_stage, current_checkpoint = "tokenizer", checkpoint
             print(json.dumps({"stage": "tokenizer", "checkpoint": str(checkpoint), **_compact_training_summary(result)}, indent=2))
         if command == "train-policy":
-            if current_stage != "tokenizer" or current_checkpoint is None:
-                raise ValueError("train-policy source must be tokenizer")
+            resume_from = None
+            if current_checkpoint is None:
+                current_stage, current_checkpoint = source_checkpoint(run_dir, config["policy"])
+                resume_from = current_checkpoint if current_stage == "train-policy" else None
+            if current_stage not in {"tokenizer", "train-policy"} or current_checkpoint is None:
+                raise ValueError("train-policy source must be tokenizer or train-policy")
+            train_policy_kwargs = (
+                {"resume_from": resume_from} if resume_from is not None else {}
+            )
             checkpoint, result = train_policy(
-                config, run_dir, device, current_checkpoint,
+                config, run_dir, device, current_checkpoint, **train_policy_kwargs,
             )
             current_stage, current_checkpoint = "train-policy", checkpoint
             print(json.dumps({"stage": "train-policy", "checkpoint": str(checkpoint), **_compact_training_summary(result)}, indent=2))
         if command == "decoder-rl":
             from .rl.decoder import run_decoder_rl_stage
 
+            if current_checkpoint is None:
+                current_stage, current_checkpoint = source_checkpoint(run_dir, config["decoder_rl"])
             if current_stage not in {"train-policy", "decoder-rl"} or current_checkpoint is None:
                 raise ValueError("decoder-rl source must be train-policy or decoder-rl")
             output = stage_checkpoint_path(run_dir, "decoder-rl")
@@ -182,11 +219,13 @@ def main(argv: list[str] | None = None) -> None:
         if command == "policy-rl":
             from .rl.policy import train_policy_rl
 
+            if current_checkpoint is None:
+                current_stage, current_checkpoint = source_checkpoint(run_dir, config["policy_rl"])
             if current_stage not in {"train-policy", "decoder-rl", "policy-rl"} or current_checkpoint is None:
                 raise ValueError("policy-rl source must be train-policy, decoder-rl, or policy-rl")
             output = stage_checkpoint_path(run_dir, "policy-rl")
             checkpoint, result = train_policy_rl(
-                config, run_dir, current_stage, current_checkpoint,
+                config, run_dir, current_checkpoint,
                 output, device, int(config["seed"]),
             )
             current_stage, current_checkpoint = "policy-rl", checkpoint
@@ -198,10 +237,14 @@ def main(argv: list[str] | None = None) -> None:
                 ],
             }, indent=2))
         if command == "evaluate":
-            if current_stage not in {"train-policy", "decoder-rl", "policy-rl"} or current_checkpoint is None:
-                raise ValueError("evaluate source must be train-policy, decoder-rl, or policy-rl")
-            config["evaluation"]["system_path"] = str(current_checkpoint.relative_to(run_dir))
-            config["evaluation"]["policy_rl"] = current_stage == "policy-rl"
+            if current_checkpoint is not None:
+                if current_stage not in {"train-policy", "decoder-rl", "policy-rl"}:
+                    raise ValueError("evaluate source must be train-policy, decoder-rl, or policy-rl")
+                config["evaluation"]["system_path"] = str(current_checkpoint.relative_to(run_dir))
+            elif not str(config["evaluation"].get("system_path", "")).strip():
+                raise ValueError(
+                    "standalone evaluate requires evaluation.system_path in the configuration"
+                )
             online = run_online_evaluation(run_dir, config, device)
             print(json.dumps({"stage": "evaluate", "online": online}, indent=2))
 

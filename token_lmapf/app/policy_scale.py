@@ -10,8 +10,8 @@ from pathlib import Path
 import torch
 import yaml
 
-from .models.models import load_tokenizer
-from .training.training import resolve_device, train_policy
+from ..models.models import load_tokenizer
+from ..training.training import resolve_device, train_policy
 
 
 def main(argv: list[str] | None = None) -> None:

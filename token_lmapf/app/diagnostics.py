@@ -8,11 +8,11 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from .core.constants import ACTION_TO_DELTA, WAIT
-from .data.datasets import SegmentDataset
-from .models.dynamic_models import load_dynamic_policy, load_dynamic_tokenizer
-from .training.dynamic_training import RecurrentContextDataset
-from .training.training import resolve_device
+from ..core.constants import ACTION_TO_DELTA, WAIT
+from ..data.datasets import SegmentDataset
+from ..models.dynamic_models import load_dynamic_policy, load_dynamic_tokenizer
+from ..training.dynamic_training import RecurrentContextDataset
+from ..training.training import resolve_device
 
 
 def _path_metrics(patch: torch.Tensor, actions: list[int], goal: tuple[int, int]) -> tuple[bool, bool, bool]:
