@@ -1,9 +1,7 @@
 # Merge this entry under `algorithms:` in a pogema-benchmark experiment YAML.
 Token-LMAPF:
   name: TokenLMAPF
-  tokenizer_path: runs/validation_seed7/models/tokenizer_event.pt
-  policy_path: runs/validation_seed7/models/policy_event.pt
+  system_path: runs/warehouse_183ca5ffde/models/train-policy/model_20260827_121159.pt
   patch_radius: 5
-  plan_interval: 5
   inference_threads: 4
   device: cuda

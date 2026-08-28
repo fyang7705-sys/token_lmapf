@@ -40,10 +40,10 @@ def stage_checkpoint_path(run_dir: Path, stage: str) -> Path:
 
 def latest_stage_checkpoint(run_dir: Path, stage: str) -> Path:
     prefix = "tokenizer_*.pt" if stage == "tokenizer" else "model_*.pt"
-    checkpoints = sorted(stage_directory(run_dir, stage).glob(prefix))
+    checkpoints = list(stage_directory(run_dir, stage).glob(prefix))
     if not checkpoints:
         raise FileNotFoundError(f"no checkpoint in stage {stage!r}")
-    return checkpoints[-1]
+    return max(checkpoints, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
 def latest_stage_checkpoint_if_exists(run_dir: Path, stage: str) -> Path | None:
@@ -52,8 +52,11 @@ def latest_stage_checkpoint_if_exists(run_dir: Path, stage: str) -> Path | None:
         raise ValueError(f"unknown source stage {stage!r}; choose from {STAGES}")
     directory = run_dir / "models" / stage
     prefix = "tokenizer_*.pt" if stage == "tokenizer" else "model_*.pt"
-    checkpoints = sorted(directory.glob(prefix)) if directory.exists() else []
-    return checkpoints[-1] if checkpoints else None
+    checkpoints = list(directory.glob(prefix)) if directory.exists() else []
+    return (
+        max(checkpoints, key=lambda path: (path.stat().st_mtime_ns, path.name))
+        if checkpoints else None
+    )
 
 
 def source_checkpoint(run_dir: Path, stage_config: dict) -> tuple[str | None, Path | None]:

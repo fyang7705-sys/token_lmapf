@@ -90,7 +90,7 @@ def distance_patch(grid: np.ndarray, start: tuple[int, int], goal: tuple[int, in
 def distance_patch_from_field(field: np.ndarray, start: tuple[int, int], radius: int, clip: int = 20) -> np.ndarray:
     """Project a precomputed global distance field into MAPF-GPT-style local deltas."""
     current = int(field[start])
-    limit = np.iinfo(np.int32).max
+    limit = int(np.iinfo(np.int32).max)
     # Only an 11x11 patch is consumed by the policy. Constructing a full-map
     # float guidance array for every decision dominated online allocation time.
     local = extract_patch(field, start, radius, pad=limit)
@@ -103,7 +103,8 @@ def distance_patch_from_field(field: np.ndarray, start: tuple[int, int], radius:
 
 def distance_field(grid: np.ndarray, goal: tuple[int, int]) -> np.ndarray:
     """Shortest-path distance to a fixed goal for O(1) macro progress checks."""
-    distances = np.full(grid.shape, np.iinfo(np.int32).max, dtype=np.int32)
+    limit = int(np.iinfo(np.int32).max)
+    distances = np.full(grid.shape, limit, dtype=np.int32)
     if not is_free(grid, goal):
         return distances
     distances[goal] = 0
@@ -111,7 +112,7 @@ def distance_field(grid: np.ndarray, goal: tuple[int, int]) -> np.ndarray:
     while queue:
         current = queue.popleft()
         for nxt in neighbors(grid, current):
-            if distances[nxt] != np.iinfo(np.int32).max:
+            if int(distances[nxt]) != limit:
                 continue
             distances[nxt] = distances[current] + 1
             queue.append(nxt)

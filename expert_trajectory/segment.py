@@ -115,7 +115,7 @@ def split_agent_trajectory(
     cfg: SegmentConfig = SegmentConfig(),
     include_patches: bool = True,
 ) -> List[Dict]:
-    """Split one agent trajectory into VQ-VAE-ready variable-length action segments.
+    """Split one agent trajectory into ConditionalAutoencoder-ready variable-length action segments.
 
     Each output sample contains the conditioning static patch at the segment start
     and the target action segment.  Dynamic agents/reservations are deliberately

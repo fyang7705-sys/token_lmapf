@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Iterable
@@ -15,7 +15,14 @@ import yaml
 from ..data.npz_conversion import convert_data_dir, convert_persistent_policy_data_dir
 
 from ..core.constants import action_from_positions
+from ..core.parallel import create_process_pool
 from ..data.data import DataConfig, iter_jsonl, read_jsonl, segment_episode, segment_event_prefixes, write_jsonl
+
+
+# One RHCR wrapper per worker. Reconstructing the native PogemaAgent for every
+# submitted episode can leave stale C++ state behind in long-lived workers.
+_WORKER_EXPERT = None
+_WORKER_EXPERT_KEY = None
 
 
 def parse_map(text: str) -> np.ndarray:
@@ -85,8 +92,7 @@ def pogema_paths(config: dict, experiment_name: str | None = None) -> tuple[Path
     return benchmark_root, selected["path"]
 
 
-def build_expert(config: dict):
-    """Build the benchmark RHCR implementation registered by algorithms/eval.py."""
+def _load_expert_types(config: dict):
     algorithm_config = config.get("algorithm")
     if not isinstance(algorithm_config, dict) or "name" not in algorithm_config:
         raise ValueError("algorithm.name must select the expert trajectory generator")
@@ -103,6 +109,12 @@ def build_expert(config: dict):
     from rhcr_cpp.rhcr import RHCRConfig, RHCRInference
 
     rhcr_options = dict(algorithm_config.get("rhcr", {}))
+    return expert_name, RHCRConfig, RHCRInference, rhcr_options
+
+
+def build_expert(config: dict):
+    """Build the benchmark RHCR implementation registered by algorithms/eval.py."""
+    expert_name, RHCRConfig, RHCRInference, rhcr_options = _load_expert_types(config)
     return expert_name, RHCRInference(RHCRConfig(name="RHCR", **rhcr_options))
 
 
@@ -264,8 +276,16 @@ def _collect_worker(payload: dict) -> tuple[str, int, dict]:
     from pogema_toolbox.create_env import Environment
     from pogema_toolbox.registry import ToolboxRegistry
 
+    global _WORKER_EXPERT, _WORKER_EXPERT_KEY
     _register_maps_once(ToolboxRegistry, payload["maps"])
-    _, expert = build_expert({"algorithm": payload["algorithm"]})
+    algorithm = payload["algorithm"]
+    key = repr(sorted(algorithm.items())) if isinstance(algorithm, dict) else repr(algorithm)
+    if _WORKER_EXPERT is None or _WORKER_EXPERT_KEY != key:
+        _, _WORKER_EXPERT = build_expert({"algorithm": algorithm})
+        _WORKER_EXPERT_KEY = key
+    expert = _WORKER_EXPERT
+    if hasattr(expert, "reset_states"):
+        expert.reset_states()
     episode = collect_episode(
         create_env_base,
         Environment,
@@ -309,7 +329,7 @@ def _segment_records(
                 progress.update(1)
         return
     window = max(1, workers * 2)
-    with ProcessPoolExecutor(max_workers=workers) as executor:
+    with create_process_pool(workers) as executor:
         batch: list[dict] = []
         for episode in iter_jsonl(episodes_path):
             batch.append(episode)
@@ -356,9 +376,9 @@ def generate_pogema_dataset(
     }
     base_cfg = DataConfig(seed=int(config["seed"]), **data_raw)
     workers, show_progress = collection_options(config)
-    # Build once in the parent process so cppimport completes before Windows
-    # worker processes import RHCR concurrently.
-    expert_name, _ = build_expert(config)
+    # Import once so cppimport completes before Windows workers start, without
+    # leaving a native controller instance alive in the parent process.
+    expert_name, _, _, _ = _load_expert_types(config)
     counts = {
         "train": base_cfg.train_episodes,
         "val": base_cfg.val_episodes,
@@ -448,7 +468,9 @@ def generate_pogema_dataset(
                     if progress is not None:
                         progress.update(1)
             else:
-                with ProcessPoolExecutor(max_workers=workers) as executor:
+                # RHCR is a native C++ extension; fork can corrupt its state
+                # and crash the parent while the pool is being torn down.
+                with create_process_pool(workers) as executor:
                     futures = {executor.submit(_collect_worker, job): job for job in jobs}
                     for future in as_completed(futures):
                         job = futures[future]

@@ -1,4 +1,4 @@
 """Tokenizer and policy neural-network definitions."""
 
-from .dynamic_models import *
-from .models import *
+from .policy_models import *
+from .tokenizer_models import *

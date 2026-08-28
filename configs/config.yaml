@@ -81,13 +81,11 @@ policy:
   stop_selection_weight: 0.1
   early_stopping_patience: 2
   early_stopping_min_delta: 0.001
-  hidden_dim: 96
 
 decoder_rl:
   source: train-policy
   learning_rate: 0.00001
   critic_learning_rate: 0.00001
-  trainable: actor_critic
   rollout_workers: 16
   rollout_device: cpu
   rollout_envs_per_worker: 4
@@ -175,4 +173,4 @@ evaluation:
   soft_collision: false
   animation: true
   # Relative to --run-dir. Set after generating a unified train-policy/RL checkpoint.
-  system_path: ""
+  system_path: "models/train-policy/model_20260827_121159.pt"

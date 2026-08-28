@@ -6,6 +6,39 @@ from collections import defaultdict
 from pathlib import Path
 
 
+def compact_training_summary(result: dict) -> dict:
+    """Select the commonly reported metrics from tokenizer/policy training."""
+    test = result.get("test", {}) if isinstance(result, dict) else {}
+    return {
+        key: test[key]
+        for key in (
+            "selection_loss", "latent_mse", "latent_cosine", "latent_norm",
+            "action_accuracy", "exact_segment_accuracy",
+            "first_action_accuracy", "endpoint_accuracy",
+            "stop_bce", "stop_f1", "stop_balanced_accuracy",
+            "predicted_mean_duration", "expert_mean_duration",
+        )
+        if key in test
+    }
+
+
+def compact_decoder_rl_summary(result: dict) -> dict:
+    """Select the decoder-RL metrics shown in the command-line summary."""
+    keys = (
+        "decoder_loss",
+        "decoder_reward_score", "decoder_goal_completion_rate",
+        "decoder_progress_reward", "decoder_invalid_static_rate",
+        "decoder_dynamic_block_rate", "decoder_epochs",
+        "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
+        "decoder_segments", "decoder_ppo_approx_kl",
+        "decoder_ppo_clip_fraction", "decoder_ppo_updates",
+        "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",
+        "decoder_mappo_entropy",
+        "policy_tokens", "policy_mean_duration",
+    )
+    return {key: result[key] for key in keys if key in result}
+
+
 def _mean(rows: list[dict], key: str) -> float:
     return sum(float(row[key]) for row in rows) / len(rows) if rows else 0.0
 

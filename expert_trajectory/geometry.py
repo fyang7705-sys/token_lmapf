@@ -93,7 +93,7 @@ def is_local_articulation(grid: np.ndarray, pos: XY, radius: int = 2) -> bool:
 def geometry_label(static_map, pos: XY) -> str:
     """Rule-based local geometry label used only for segmentation/analysis.
 
-    VQ-VAE training should still consume the raw static patch, not this label.
+    ConditionalAutoencoder training should still consume the raw static patch, not this label.
     """
     grid = as_obstacle_array(static_map)
     if not is_free(grid, pos):

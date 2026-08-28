@@ -10,10 +10,7 @@ import torch
 from ..core.constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT, apply_action
 from ..data.data import _boundary
 from ..core.coordination import ActiveToken, AgentExecutionState, CandidateToken, PlanningTransaction
-from ..models.dynamic_models import (
-    PolicyRLToken, load_dynamic_policy, load_dynamic_tokenizer,
-    load_policy_rl_checkpoint,
-)
+from ..models.policy_models import load_policy_rl_checkpoint
 from ..core.geometry import distance_field, distance_patch_from_field, mark_target_patch
 from ..core.reservation import Conflict, ReservationTable
 
@@ -28,13 +25,9 @@ except ImportError:  # Allows the core package to run without optional benchmark
 if Extra is not None:
     class TokenLMAPFConfig(AlgoBase, extra=Extra.forbid):
         name: Literal["TokenLMAPF"] = "TokenLMAPF"
-        tokenizer_path: str
-        policy_path: str
-        # Online-dual system (docs/onlineML.md §8): when set, loads the
-        # dual-GRU checkpoint instead of the legacy tokenizer+policy pair.
-        # The system owns both GRUs, the shared CNN and the decoder; token
-        # endings come from the policy-side termination head.
-        system_path: str = ""
+        # Unified checkpoint containing the policy, decoder, critics, and
+        # frozen tokenizer twin used for oracle-code evaluation.
+        system_path: str
         patch_radius: int = 5
         inference_threads: int = 1
         device: str = "auto"
@@ -138,18 +131,9 @@ class TokenLMAPFInference:
             # costs more than these kernels; one thread is measurably faster
             # and makes online timing reproducible.
             torch.set_num_threads(int(cfg.inference_threads))
-        if cfg.system_path:
-            self.system, self.tokenizer = load_policy_rl_checkpoint(
-                str(Path(cfg.system_path).resolve()), self.device, deployment=True,
-            )
-            self.policy = None
-        else:
-            self.system = None
-            self.tokenizer = load_dynamic_tokenizer(str(Path(cfg.tokenizer_path).resolve()), self.device)
-            self.policy = load_dynamic_policy(str(Path(cfg.policy_path).resolve()), self.device)
-            # One physical CNN-GRU is authoritative online. The decoder reads
-            # the policy state and the same spatial backbone.
-            self.tokenizer.shared_context = self.policy.shared_context
+        self.system, self.tokenizer = load_policy_rl_checkpoint(
+            str(Path(cfg.system_path).resolve()), self.device, deployment=True,
+        )
         # Persist static-map guidance across episode resets. The controller is
         # reused by native POGEMA evaluation, while the byte key prevents
         # fields from one map ever being applied to another.
@@ -572,71 +556,52 @@ class TokenLMAPFInference:
     @torch.inference_mode()
     def _advance_dynamic_context(self, observations: list[dict]) -> None:
         """Advance every agent's GRU once per environment tick in one batch."""
-        patches, dynamics, distances, goals = self._batch_observation_arrays(observations)
+        patches, dynamics, distances, _ = self._batch_observation_arrays(observations)
         patches = torch.from_numpy(patches[:, None]).to(self.device)
         dynamics = torch.from_numpy(dynamics[:, None]).to(self.device)
         distances = torch.from_numpy(distances[:, None]).to(self.device)
-        goals = torch.from_numpy(goals).to(self.device)
         start = time.perf_counter()
-        if self.system is not None:
-            state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
-                patches, dynamics, distances,
-                self.recurrent_hidden, self.low_recurrent_hidden,
+        state, low_state, policy_spatial, decoder_spatial = self.system.advance_context(
+            patches, dynamics, distances,
+            self.recurrent_hidden, self.low_recurrent_hidden,
+        )
+        latent_dim = self.system.tokenizer_config.latent_dim
+        active_latent = torch.zeros(len(self.states), latent_dim, device=self.device)
+        age = torch.zeros(len(self.states), device=self.device)
+        active_rows = []
+        for agent, execution in enumerate(self.states):
+            active = execution.active
+            if active is None or active.source != "policy":
+                continue
+            active_rows.append(agent)
+            active_latent[agent] = torch.as_tensor(
+                active.code, device=self.device, dtype=state.dtype,
             )
-            latent_dim = self.system.tokenizer_config.latent_dim
-            active_latent = torch.zeros(len(self.states), latent_dim, device=self.device)
-            age = torch.zeros(len(self.states), device=self.device)
-            active_rows = []
-            for agent, execution in enumerate(self.states):
-                active = execution.active
-                if active is None or active.source != "policy":
-                    continue
-                active_rows.append(agent)
-                active_latent[agent] = torch.as_tensor(
-                    active.code, device=self.device, dtype=state.dtype,
-                )
-                age[agent] = float(active.cursor) / float(self.system.policy_rl_config.token_cap)
-            policy_termination = torch.full(
-                (len(self.states),), -torch.inf, device=self.device,
+            age[agent] = float(active.cursor) / float(self.system.policy_rl_config.token_cap)
+        policy_termination = torch.full(
+            (len(self.states),), -torch.inf, device=self.device,
+        )
+        if active_rows:
+            rows = torch.tensor(active_rows, device=self.device, dtype=torch.long)
+            policy_termination.index_copy_(0, rows, self.system.termination_logits(
+                state.index_select(0, rows), active_latent.index_select(0, rows),
+                age.index_select(0, rows),
+            ))
+        self.policy_inference_runtime += time.perf_counter() - start
+        self.recurrent_hidden = state.detach()
+        self.low_recurrent_hidden = low_state.detach()
+        self._dynamic_frame = {
+            "state": state, "low_state": low_state,
+            "policy_spatial": policy_spatial, "spatial": decoder_spatial,
+            "policy_termination": policy_termination,
+        }
+        if getattr(self.cfg, "code_source", "policy") == "oracle":
+            oracle_context, oracle_spatial = self.tokenizer.shared_context(
+                patches, dynamics, distances, self.oracle_recurrent_hidden,
             )
-            if active_rows:
-                rows = torch.tensor(active_rows, device=self.device, dtype=torch.long)
-                policy_termination.index_copy_(0, rows, self.system.termination_logits(
-                    state.index_select(0, rows), active_latent.index_select(0, rows),
-                    age.index_select(0, rows),
-                ))
-            self.policy_inference_runtime += time.perf_counter() - start
-            self.recurrent_hidden = state.detach()
-            self.low_recurrent_hidden = low_state.detach()
-            self._dynamic_frame = {
-                "patches": patches, "dynamics": dynamics, "distances": distances,
-                "state": state, "low_state": low_state,
-                "policy_spatial": policy_spatial, "spatial": decoder_spatial,
-                "policy_termination": policy_termination,
-            }
-            if getattr(self.cfg, "code_source", "policy") == "oracle":
-                oracle_context, oracle_spatial = self.tokenizer.shared_context(
-                    patches, dynamics, distances, self.oracle_recurrent_hidden,
-                )
-                self.oracle_recurrent_hidden = oracle_context.detach()
-                self._dynamic_frame["oracle_context"] = oracle_context
-                self._dynamic_frame["oracle_spatial"] = oracle_spatial
-        else:
-            latent, state, stop = self.policy(
-                patches, goals, dynamics, distances, hidden=self.recurrent_hidden, return_state=True
-            )
-            self.policy_inference_runtime += time.perf_counter() - start
-            self.recurrent_hidden = state.detach()
-            self._dynamic_frame = {
-                "patches": patches, "dynamics": dynamics, "distances": distances,
-                "latent": latent,
-                "state": state, "stop": stop,
-            }
-            if getattr(self.cfg, "code_source", "policy") == "oracle":
-                self._dynamic_frame["oracle_context"] = state
-                self._dynamic_frame["oracle_spatial"] = self.tokenizer.shared_context.backbone(
-                    torch.cat((patches, dynamics, distances), 1)
-                )
+            self.oracle_recurrent_hidden = oracle_context.detach()
+            self._dynamic_frame["oracle_context"] = oracle_context
+            self._dynamic_frame["oracle_spatial"] = oracle_spatial
         self.policy_batches += 1
 
     @torch.inference_mode()
@@ -645,14 +610,10 @@ class TokenLMAPFInference:
             raise RuntimeError("dynamic recurrent frame was not advanced")
         frame = self._dynamic_frame
         rows = torch.tensor(agents, device=self.device, dtype=torch.long)
-        if self.system is not None:
-            policy_latents = self.system.issue_latent(
-                frame["state"], frame["policy_spatial"], rows,
-            )
-        else:
-            policy_latents = frame["latent"].index_select(0, rows)
+        policy_latents = self.system.issue_latent(
+            frame["state"], frame["policy_spatial"], rows,
+        )
         latents = policy_latents
-        states = frame["state"].index_select(0, rows)
         shuffle_reference = None
         if self.cfg.code_source == "policy":
             pass
@@ -690,22 +651,12 @@ class TokenLMAPFInference:
         elif self.cfg.code_source not in {"policy", "shuffled", "random"}:
             raise ValueError(f"unsupported code_source={self.cfg.code_source!r}")
         start = time.perf_counter()
-        if self.system is not None:
-            decoded = self.system.decode(
-                frame["spatial"].index_select(0, rows),
-                latents,
-                frame["low_state"].index_select(0, rows),
-            )
-            termination = frame["policy_termination"].index_select(0, rows)
-        else:
-            decoded = self.tokenizer.decode_step(
-                frame["patches"].index_select(0, rows),
-                frame["distances"].index_select(0, rows),
-                latents,
-                dynamic=frame["dynamics"].index_select(0, rows),
-                recurrent_context=states,
-            )
-            termination = None
+        decoded = self.system.decode(
+            frame["spatial"].index_select(0, rows),
+            latents,
+            frame["low_state"].index_select(0, rows),
+        )
+        termination = frame["policy_termination"].index_select(0, rows)
         self.decoder_runtime += time.perf_counter() - start
         if shuffle_reference is not None:
             # Three-level comparison: the perturbation must change the
@@ -713,20 +664,11 @@ class TokenLMAPFInference:
             # (level 2); throughput/reverts (level 3) come from the episode
             # metrics. If logits change but throughput does not, the PIBT
             # executor or the environment fallback is masking the code.
-            if self.system is not None:
-                orig_logits = self.system.decode(
-                    frame["spatial"].index_select(0, rows),
-                    shuffle_reference,
-                    frame["low_state"].index_select(0, rows),
-                )
-            else:
-                orig_logits = self.tokenizer.decode_step(
-                    frame["patches"].index_select(0, rows),
-                    frame["distances"].index_select(0, rows),
-                    shuffle_reference,
-                    dynamic=frame["dynamics"].index_select(0, rows),
-                    recurrent_context=states,
-                )
+            orig_logits = self.system.decode(
+                frame["spatial"].index_select(0, rows),
+                shuffle_reference,
+                frame["low_state"].index_select(0, rows),
+            )
             self.shuffle_logit_deltas.append(float((decoded - orig_logits).abs().mean()))
             self.shuffle_action_changes.append(
                 float((decoded.argmax(-1) != orig_logits.argmax(-1)).float().mean())
@@ -734,12 +676,7 @@ class TokenLMAPFInference:
         action_logits = self._decoder_action_logits(decoded, observations, agents)
         first_actions = action_logits.argmax(-1)
         action_entropy = torch.distributions.Categorical(logits=action_logits).entropy()
-        if termination is None:
-            termination_probability = torch.sigmoid(
-                frame["stop"].index_select(0, rows)
-            )
-        else:
-            termination_probability = torch.sigmoid(termination)
+        termination_probability = torch.sigmoid(termination)
         for row, agent in enumerate(agents):
             self.last_policy_metadata[int(agent)] = {
                 "latent": latents[row].detach().cpu().numpy().astype(np.float32),
@@ -947,23 +884,13 @@ class TokenLMAPFInference:
             [self.states[agent].active.code for agent in running]
         ).to(self.device)
         start = time.perf_counter()
-        if self.system is not None:
-            # Online-dual: one decode step under the current frame's spatial
-            # features and the decoder-GRU state. Policy termination is a
-            # pre-action renewal gate handled before this method is called.
-            logits = self.system.decode(
-                frame["spatial"].index_select(0, rows),
-                latents,
-                frame["low_state"].index_select(0, rows),
-            )
-        else:
-            logits = self.tokenizer.decode_step(
-                frame["patches"].index_select(0, rows),
-                frame["distances"].index_select(0, rows),
-                latents,
-                dynamic=frame["dynamics"].index_select(0, rows),
-                recurrent_context=frame["state"].index_select(0, rows),
-            )
+        # Decode one atom under the current spatial features and decoder-GRU
+        # state. Policy termination is handled by the pre-action renewal gate.
+        logits = self.system.decode(
+            frame["spatial"].index_select(0, rows),
+            latents,
+            frame["low_state"].index_select(0, rows),
+        )
         self.decoder_runtime += time.perf_counter() - start
         for row, (agent, action) in enumerate(zip(
             running, self._decoder_action_logits(logits, observations, running).argmax(-1).tolist()
@@ -1021,10 +948,7 @@ class TokenLMAPFInference:
 
     def _pibt_active(self, agent: int, action: int, observations: list[dict]) -> ActiveToken | None:
         source = "wait" if action == WAIT else "pibt"
-        latent_dim = (
-            self.policy.config.latent_dim if self.policy is not None
-            else self.system.policy_config.latent_dim
-        )
+        latent_dim = self.system.tokenizer_config.latent_dim
         candidate = CandidateToken(
             torch.zeros(latent_dim), (action,), source
         )
@@ -1214,15 +1138,8 @@ class TokenLMAPFInference:
                     recurrent_resets.append(agent)
                 self._finalize_active_token(agent, status="interrupted")
                 self.async_fallbacks += 1
-                if isinstance(self.system, PolicyRLToken):
-                    idle.append(agent)
-                elif soft_collision:
-                    # The previous intended action was reverted by POGEMA.
-                    # Re-issue the policy token from the new real state now;
-                    # there is no PIBT recovery step in this mode.
-                    idle.append(agent)
-                else:
-                    fallback.add(agent)
+                # Re-issue from the synchronized real state immediately.
+                idle.append(agent)
                 continue
             state.goal = observed_goal
             active = state.active
@@ -1230,15 +1147,12 @@ class TokenLMAPFInference:
                 if active.source == "policy" and not active.terminate_after:
                     # A policy token with all committed atoms executed is not
                     # finished: stepwise decoding appends one atom per tick
-                    # until the stop head fires (legacy mode, checked below)
-                    # or the policy termination head fired on the last atom
-                    # (online-dual mode, ``terminate_after`` set). Tokens
-                    # without the flag stay active — this is the normal
-                    # per-tick state.
+                    # until the policy termination head fires. Tokens without
+                    # the flag stay active — this is the normal per-tick state.
                     pass
                 else:
-                    # The policy termination head fired on the last atom
-                    # (dual mode) or the token is a one-step PIBT/wait fill:
+                    # The policy termination head fired on the last atom or
+                    # the token is a one-step PIBT/wait fill:
                     # executing the final atom ends the token and makes the
                     # agent idle for a fresh decision.
                     if active.source == "policy":
@@ -1275,18 +1189,16 @@ class TokenLMAPFInference:
         # agent idle for an immediate re-issue — there is no fixed issue
         # boundary. Oracle 2A tokens (oracle_remaining set) bypass learned
         # termination entirely.
-        termination_key = "policy_termination" if self.system is not None else "stop"
         for agent, state in enumerate(self.states):
             active = state.active
             policy_rl_cap = (
-                isinstance(self.system, PolicyRLToken)
-                and active is not None
+                active is not None
                 and active.cursor >= self.system.policy_rl_config.token_cap
             )
             if (active is not None and active.source == "policy"
                     and state.oracle_remaining is None
                     and (policy_rl_cap or float(torch.sigmoid(
-                        self._dynamic_frame[termination_key][agent]
+                        self._dynamic_frame["policy_termination"][agent]
                     )) > self.cfg.stop_threshold)):
                 self._finalize_active_token(agent, active, status="completed")
                 self.stop_reissues += 1

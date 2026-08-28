@@ -15,6 +15,8 @@ import typing_extensions
 import yaml
 from tqdm.auto import tqdm
 
+from ..core.parallel import create_process_pool
+
 
 # Process-local only. Workers never share controller state with one another;
 # a cached token controller is reset before every independent evaluation task.
@@ -226,26 +228,20 @@ def _make_evaluation_token_controller(
     from .pogema_integration import TokenLMAPFConfig, TokenLMAPFInference
 
     evaluation = config["evaluation"]
-    method = "event"
     oracle = evaluation.get("oracle", {}) or {}
-    system_path = evaluation.get("system_path", "")
-    if system_path:
-        configured_path = Path(system_path)
-        if configured_path.is_absolute():
-            raise ValueError(
-                "evaluation.system_path must be relative to --run-dir, not an absolute path"
-            )
-        resolved_path = run_dir / configured_path
-        if not resolved_path.is_file():
-            raise FileNotFoundError(
-                f"evaluation.system_path does not exist under --run-dir: {resolved_path}"
-            )
-        system_path = str(resolved_path.resolve())
+    configured_path = Path(str(evaluation["system_path"]))
+    if configured_path.is_absolute():
+        raise ValueError(
+            "evaluation.system_path must be relative to --run-dir, not an absolute path"
+        )
+    resolved_path = run_dir / configured_path
+    if not resolved_path.is_file():
+        raise FileNotFoundError(
+            f"evaluation.system_path does not exist under --run-dir: {resolved_path}"
+        )
     return TokenLMAPFInference(TokenLMAPFConfig(
         name="TokenLMAPF",
-        tokenizer_path=str(run_dir / "models" / f"tokenizer_{method}.pt"),
-        policy_path=str(run_dir / "models" / f"policy_{method}.pt"),
-        system_path=system_path,
+        system_path=str(resolved_path.resolve()),
         patch_radius=int(config["data"]["patch_radius"]),
         inference_threads=int(evaluation.get("inference_threads", 1)),
         device=device_name,
@@ -374,7 +370,12 @@ def _run_online_evaluation_task(task: dict) -> dict:
     return {"task_index": task["task_index"], "row": row, "animation": animation_path}
 
 
-def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> dict:
+def run_online_evaluation(
+    run_dir: Path,
+    config: dict,
+    device: torch.device,
+    pool: ProcessPoolExecutor | None = None,
+) -> dict:
     """Evaluate RHCR and Token-LMAPF in the native POGEMA benchmark environment."""
     method = "event"
     evaluation = config["evaluation"]
@@ -457,10 +458,20 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
     worker_count = max(1, min(int(evaluation.get("workers", 4)), len(tasks))) if tasks else 1
     completed: list[dict] = []
     progress = tqdm(total=len(tasks), desc=f"Native POGEMA evaluation x{worker_count}", unit="controller-scenario")
-    with ProcessPoolExecutor(max_workers=worker_count) as pool:
-        futures = {pool.submit(_run_online_evaluation_task, task): task for task in tasks}
-        for future in as_completed(futures):
-            task = futures[future]
+    owns_pool = pool is None
+    if pool is None:
+        pool = create_process_pool(worker_count)
+    try:
+        task_iterator = iter(tasks)
+        futures = {}
+        for _ in range(worker_count):
+            task = next(task_iterator, None)
+            if task is None:
+                break
+            futures[pool.submit(_run_online_evaluation_task, task)] = task
+        while futures:
+            future = next(as_completed(futures))
+            task = futures.pop(future)
             try:
                 completed.append(future.result())
             except Exception as exc:
@@ -471,6 +482,12 @@ def run_online_evaluation(run_dir: Path, config: dict, device: torch.device) -> 
                     f"experiment={job[0]}, scenario={job[2]}, agents={job[4]}"
                 ) from exc
             progress.update(1)
+            next_task = next(task_iterator, None)
+            if next_task is not None:
+                futures[pool.submit(_run_online_evaluation_task, next_task)] = next_task
+    finally:
+        if owns_pool:
+            pool.shutdown(wait=True)
     completed.sort(key=lambda result: result["task_index"])
     rows.extend(result["row"] for result in completed)
     animations.extend(result["animation"] for result in completed if result["animation"] is not None)

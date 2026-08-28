@@ -52,7 +52,6 @@ def write_manifest(args: argparse.Namespace, maps_path: Path, output: Path) -> P
         dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
     except (OSError, subprocess.CalledProcessError):
         revision, dirty = "unknown", True
-    methods = ["event_prefix"]
     installed = {}
     for distribution in ("torch", "numpy", "pogema", "pogema-toolbox"):
         try:
@@ -68,13 +67,7 @@ def write_manifest(args: argparse.Namespace, maps_path: Path, output: Path) -> P
         "inputs": {
             "experiment": str(args.experiment),
             "maps": str(maps_path),
-            "models": {
-                method: {
-                    "tokenizer": str(args.models_run / "models" / f"tokenizer_{method}.pt"),
-                    "policy": str(args.models_run / "models" / f"policy_{method}.pt"),
-                }
-                for method in methods
-            },
+            "system": str(args.system_path),
         },
     }
     path = output / "manifest.json"
@@ -208,21 +201,12 @@ def write_comparison(rows: list[dict], benchmark_root: Path, experiment: Path, b
     return combined
 
 
-def _load_test_metrics(models_run: Path, method: str) -> dict:
-    metrics_dir = models_run / "metrics"
-    recheck = metrics_dir / f"tokenizer_{method}_recheck.json"
-    original = metrics_dir / f"tokenizer_{method}.json"
-    path = recheck if recheck.exists() else original
-    return json.loads(path.read_text(encoding="utf-8")).get("test", {}) if path.exists() else {}
-
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run Token-LMAPF on pogema-benchmark scenarios")
     parser.add_argument("--config", type=Path, default=Path("configs/pogema_vq_prefix_min3_seed7.yaml"))
     parser.add_argument("--experiment", dest="experiment_name", default=None, help="configured experiment name (required when config contains several)")
     parser.add_argument("--maps", type=Path, default=None)
-    parser.add_argument("--models-run", type=Path, default=Path("runs/pogema_vq_prefix_min3_mild35_seed7"))
+    parser.add_argument("--system-path", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("runs/pogema_vq_prefix_mild35_benchmark"))
     parser.add_argument("--agents", default="8")
     parser.add_argument("--limit-maps", type=int, default=3)
@@ -271,8 +255,7 @@ def main(argv: list[str] | None = None) -> None:
                 env = wrap_global_guidance(create_env_base(env_config))
                 controller = TokenLMAPFInference(TokenLMAPFConfig(
                     name="TokenLMAPF",
-                    tokenizer_path=str(args.models_run / "models" / f"tokenizer_{method}.pt"),
-                    policy_path=str(args.models_run / "models" / f"policy_{method}.pt"),
+                    system_path=str(args.system_path.resolve()),
                     patch_radius=5,
                     device=args.device,
                 ))

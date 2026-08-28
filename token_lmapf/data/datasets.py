@@ -6,9 +6,10 @@ from typing import Iterable, Iterator
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from ..core.constants import ACTION_TO_DELTA
+from ..core.geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
 
 
 class _SamplingRecords(Iterable[dict]):
@@ -253,101 +254,239 @@ class SegmentDataset(Dataset):
         }
 
 
-class TokenPolicyDataset(Dataset):
-    """Natural Event supervision augmented with strictly causal token history.
+class RecurrentContextDataset(torch.utils.data.Dataset):
+    """Construct causal per-tick observations from the expert episode."""
 
-    Only compact event metadata is scanned at construction. Dense patches stay
-    in SegmentDataset's indexed JSONL store and are decoded on demand.
-    """
+    def __init__(self, segments: SegmentDataset, burn_in: int, recurrence: int):
+        self.segments, self.burn_in, self.recurrence = segments, burn_in, recurrence
+        self._fields = {}
 
-    def __init__(
-        self,
-        segments: SegmentDataset,
-        labels: torch.Tensor,
-        history_length: int = 4,
-        motion_history_ticks: int = 0,
-    ):
-        if len(segments) != len(labels):
-            raise ValueError("segment and label counts differ")
-        self.segments = segments
-        self.labels = labels.long().cpu()
-        self.history_length = int(history_length)
-        self.motion_history_ticks = int(motion_history_ticks)
-        if self.history_length < 0:
-            raise ValueError("history_length must be non-negative")
-        self.history_indices, self.metadata = self._build_history_index()
-
-    def _build_history_index(self) -> tuple[np.ndarray, np.ndarray]:
-        groups: dict[tuple[str, int], list[tuple[int, int, int, tuple[int, int]]]] = {}
-        metadata = np.zeros((len(self.segments), 6), dtype=np.float32)
-        for index in range(len(self.segments)):
-            record = self.segments.record(index)
-            length = min(int(record.get("length", len(record["actions"]))), self.segments.max_len)
-            goal = tuple(int(value) for value in record["target"])
-            groups.setdefault((str(record["episode_id"]), int(record["agent_id"])), []).append(
-                (int(record["t_start"]), length, index, goal)
-            )
-            dx, dy = (int(value) for value in record["goal_delta"])
-            end_dx, end_dy = dx, dy
-            for action in record["actions"][:length]:
-                step_x, step_y = ACTION_TO_DELTA[int(action)]
-                end_dx -= step_x
-                end_dy -= step_y
-            progress = (abs(dx) + abs(dy) - abs(end_dx) - abs(end_dy)) / max(1, self.segments.max_len)
-            # planned length, executed length, goal progress, completed,
-            # interrupted, fallback-or-pushed. Expert Event records complete.
-            metadata[index] = (length / self.segments.max_len, length / self.segments.max_len, progress, 1.0, 0.0, 0.0)
-
-        history = np.full((len(self.segments), self.history_length), -1, dtype=np.int64)
-        for events in groups.values():
-            events.sort(key=lambda item: item[0])
-            valid: list[int] = []
-            previous_end: int | None = None
-            previous_goal: tuple[int, int] | None = None
-            for start, length, index, goal in events:
-                continuous = previous_end == start and previous_goal == goal
-                if not continuous:
-                    valid.clear()
-                if self.history_length:
-                    selected = valid[-self.history_length :]
-                    history[index, self.history_length - len(selected) :] = selected
-                valid.append(index)
-                previous_end, previous_goal = start + length, goal
-        return history, metadata
-
-    def __len__(self) -> int:
+    def __len__(self):
         return len(self.segments)
 
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor | str | int]:
+    def __getitem__(self, index):
+        import numpy as np
         item = self.segments[index]
-        item["token"] = self.labels[index]
-        item["motion"] = self.segments.motion_channel(index, self.motion_history_ticks)
-        channels = 4 if self.motion_history_ticks > 0 else 3
-        if self.history_length:
-            indices = self.history_indices[index]
-            mask = indices < 0
-            patch_shape = item["patch"].shape[-2:]
-            history_patches = torch.zeros((self.history_length, channels, *patch_shape), dtype=torch.float32)
-            history_codes = torch.zeros(self.history_length, dtype=torch.long)
-            history_metadata = torch.zeros((self.history_length, 6), dtype=torch.float32)
-            for slot, history_index in enumerate(indices.tolist()):
-                if history_index < 0:
+        rows, cols = item["patch"].shape[-2:]
+        radius = rows // 2
+        episode = str(self.segments.episode_ids[index])
+        trajectories = self.segments._position_trajectories()[episode]
+        grid = self.segments._global_maps()[episode]
+        focal, now = int(self.segments.agent_ids[index]), int(self.segments.t_starts[index])
+        target = tuple(int(v) for v in self.segments.target[index])
+        key = (episode, target)
+        if key not in self._fields:
+            self._fields[key] = distance_field(grid, target)
+
+        def build_frame(tick: int) -> torch.Tensor:
+            ego_trace = trajectories[focal]
+            position = tuple(int(v) for v in ego_trace[min(tick, len(ego_trace) - 1)])
+            patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
+            dynamic = np.zeros((rows, cols), dtype=np.float32)
+            for agent, trajectory in enumerate(trajectories):
+                if agent == focal:
                     continue
-                source = self.segments[int(history_index)]
-                parts = [source["patch"], source["dynamic"]]
-                if self.motion_history_ticks > 0:
-                    parts.append(self.segments.motion_channel(int(history_index), self.motion_history_ticks))
-                parts.append(source["distance"])
-                history_patches[slot] = torch.cat(parts, dim=0)
-                history_codes[slot] = self.labels[int(history_index)]
-                history_metadata[slot] = torch.from_numpy(self.metadata[int(history_index)])
-            item["history_patches"] = history_patches
-            item["history_codes"] = history_codes
-            item["history_metadata"] = history_metadata
-            item["history_mask"] = torch.from_numpy(mask)
-        else:
-            item["history_patches"] = torch.zeros((0, channels, *item["patch"].shape[-2:]), dtype=torch.float32)
-            item["history_codes"] = torch.zeros(0, dtype=torch.long)
-            item["history_metadata"] = torch.zeros((0, 6), dtype=torch.float32)
-            item["history_mask"] = torch.zeros(0, dtype=torch.bool)
+                other = tuple(int(v) for v in trajectory[min(tick, len(trajectory) - 1)])
+                x, y = other[0] - position[0] + radius, other[1] - position[1] + radius
+                if 0 <= x < rows and 0 <= y < cols:
+                    dynamic[x, y] = 1.0
+            guidance = distance_patch_from_field(self._fields[key], position, radius)
+            return torch.from_numpy(np.stack((patch, dynamic, guidance)).astype(np.float32))
+
+        decision_frames = self.segments.decision_frames()
+        frames = []
+        stop_labels = []
+        for source_time in range(now - self.burn_in - self.recurrence + 1, now + 1):
+            tick = max(0, source_time)
+            frames.append(build_frame(tick))
+            # The stop label is the decision-frame flag: 1 iff the focal agent
+            # starts a segment at this tick. Every tick carries a label (the
+            # pre-segment ticks belong to the previous segment -> 0).
+            stop_labels.append(float((episode, focal, tick) in decision_frames))
+        item["context_sequence"] = torch.stack(frames)
+        item["stop_labels"] = torch.tensor(stop_labels, dtype=torch.float32)
+        item["burn_in"] = torch.tensor(self.burn_in, dtype=torch.long)
+        # Stepwise decode frames: the per-tick observed frames now..now+max_len-1
+        # (one per decode step, real expert observations like the online path).
+        item["decode_frames"] = torch.stack([build_frame(now + step) for step in range(self.segments.max_len)])
         return item
+
+class PersistentPolicyDataset(torch.utils.data.Dataset):
+    """One full expert episode sequence per agent with persistent hidden state."""
+
+    def __init__(self, segments: SegmentDataset):
+        self.segments = segments
+        self.max_len = int(segments.max_len)
+        self._fields: dict[tuple[str, tuple[int, int]], np.ndarray] = {}
+        split = segments.path.stem.rsplit("_", 1)[-1]
+        persistent_path = segments.path.parent / f"{split}.npy"
+        self._persistent_path: Path | None = None
+        self._persistent_arrays: np.ndarray | None = None
+        if persistent_path.exists():
+            self._persistent_path = persistent_path
+            self._persistent_arrays = np.load(persistent_path, mmap_mode="r")
+            if self._persistent_arrays.dtype.names != (
+                "frames", "valid_ticks", "segment_actions", "segment_lengths", "segment_starts"
+            ):
+                raise ValueError(f"invalid persistent policy file: {persistent_path}")
+            self.samples: list[dict[str, torch.Tensor]] = []
+            self.expert_latents: torch.Tensor | None = None
+            return
+        by_agent: dict[tuple[str, int], list[int]] = {}
+        for index, (episode, agent) in enumerate(zip(segments.episode_ids, segments.agent_ids)):
+            by_agent.setdefault((str(episode), int(agent)), []).append(index)
+        maps = segments._global_maps()
+        positions_by_episode = segments._position_trajectories()
+        targets_by_episode = segments._target_trajectories()
+        self.samples: list[dict[str, torch.Tensor]] = []
+        for (episode, focal), indices in sorted(by_agent.items()):
+            grid = maps[episode]
+            trajectories = positions_by_episode[episode]
+            target_trajectories = targets_by_episode[episode]
+            steps = len(trajectories[focal]) - 1
+            rows, cols = segments.patch[indices[0]].shape[-2:]
+            radius = rows // 2
+            frames = np.zeros((steps, 3, rows, cols), dtype=np.float32)
+            for tick in range(steps):
+                position = tuple(int(v) for v in trajectories[focal][tick])
+                target = tuple(int(v) for v in target_trajectories[focal][tick])
+                patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
+                dynamic = np.zeros((rows, cols), dtype=np.float32)
+                for agent, trajectory in enumerate(trajectories):
+                    if agent == focal:
+                        continue
+                    other = tuple(int(v) for v in trajectory[tick])
+                    x, y = other[0] - position[0] + radius, other[1] - position[1] + radius
+                    if 0 <= x < rows and 0 <= y < cols:
+                        dynamic[x, y] = 1.0
+                field_key = (episode, target)
+                if field_key not in self._fields:
+                    self._fields[field_key] = distance_field(grid, target)
+                guidance = distance_patch_from_field(self._fields[field_key], position, radius)
+                frames[tick] = np.stack((patch, dynamic, guidance)).astype(np.float32)
+            actions = torch.zeros(steps, self.max_len, dtype=torch.long)
+            lengths = torch.zeros(steps, dtype=torch.long)
+            starts = torch.zeros(steps, dtype=torch.bool)
+            for index in indices:
+                start = int(segments.t_starts[index])
+                length = int(segments.lengths[index])
+                if not 0 <= start < steps:
+                    raise ValueError("segment start falls outside expert episode")
+                if start + length > steps:
+                    raise ValueError("segment crosses expert episode horizon")
+                actions[start, :length] = torch.from_numpy(segments.actions[index, :length].astype(np.int64))
+                lengths[start] = length
+                starts[start] = True
+            stop_labels = starts.float()
+            stop_valid = torch.ones(steps, dtype=torch.bool)
+            stop_valid[0] = False  # no active token exists before the first action
+            self.samples.append({
+                "frames": torch.from_numpy(frames),
+                "segment_actions": actions,
+                "segment_lengths": lengths,
+                "segment_starts": starts,
+                "stop_labels": stop_labels,
+                "stop_valid": stop_valid,
+            })
+        self.expert_latents: torch.Tensor | None = None
+
+    def raw_item(self, index: int) -> dict[str, torch.Tensor]:
+        if self._persistent_arrays is not None:
+            arrays = self._persistent_arrays[index]
+            valid = np.asarray(arrays["valid_ticks"], dtype=np.bool_)
+            return {
+                "frames": torch.from_numpy(np.array(arrays["frames"], copy=True)),
+                "segment_actions": torch.from_numpy(
+                    np.array(arrays["segment_actions"], dtype=np.int64, copy=True)
+                ),
+                "segment_lengths": torch.from_numpy(
+                    np.array(arrays["segment_lengths"], dtype=np.int64, copy=True)
+                ),
+                "segment_starts": torch.from_numpy(
+                    np.array(arrays["segment_starts"], dtype=np.bool_, copy=True)
+                ),
+                "stop_labels": torch.from_numpy(
+                    np.array(arrays["segment_starts"], dtype=np.float32, copy=True)
+                ),
+                "stop_valid": torch.from_numpy(valid & (np.arange(valid.shape[0]) > 0)),
+            }
+        return self.samples[index]
+
+    def set_expert_latents(self, expert_latents: torch.Tensor) -> None:
+        first = self.raw_item(0)
+        expected = (len(self), first["frames"].shape[0])
+        if expert_latents.shape[:2] != expected:
+            raise ValueError("persistent policy expert latents have incompatible shape")
+        self.expert_latents = expert_latents.cpu()
+
+    def __len__(self) -> int:
+        return (
+            int(self._persistent_arrays.shape[0])
+            if self._persistent_arrays is not None else len(self.samples)
+        )
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        item = dict(self.raw_item(index))
+        # Worker copies deliberately do not receive the large latent target
+        # tensor. The main process gathers it by index after prefetching.
+        if self.expert_latents is not None:
+            item["expert_latent"] = self.expert_latents[index]
+        item["index"] = torch.tensor(index, dtype=torch.long)
+        return item
+
+    def __getstate__(self):
+        """Make spawned workers reopen the read-only mmap independently."""
+        state = self.__dict__.copy()
+        state["expert_latents"] = None
+        if self._persistent_path is not None:
+            state["_persistent_arrays"] = None
+            state["segments"] = None
+            state["_fields"] = {}
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        if self._persistent_path is not None:
+            self._persistent_arrays = np.load(self._persistent_path, mmap_mode="r")
+
+    def training_indices(self, seed: int) -> np.ndarray:
+        """Return an epoch-seeded permutation of persistent samples."""
+        rng = np.random.default_rng(int(seed))
+        return rng.permutation(len(self)).astype(np.int64, copy=False)
+
+
+class PersistentRandomSampler(Sampler[int]):
+    """Epoch-seeded random sampler for persistent NPY data."""
+
+    def __init__(self, dataset: PersistentPolicyDataset, seed: int):
+        self.dataset = dataset
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        return iter(self.dataset.training_indices(self.seed + self.epoch).tolist())
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+
+def persistent_policy_collate(samples: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    """CPU worker-side stacking for full persistent policy sequences."""
+    if not samples:
+        raise ValueError("persistent policy collate received an empty batch")
+    return {
+        name: torch.stack([sample[name] for sample in samples])
+        for name in samples[0]
+    }
+
+
+def _persistent_stop_pos_weight(dataset: PersistentPolicyDataset) -> float:
+    positives = total = 0
+    for index in range(len(dataset)):
+        sample = dataset.raw_item(index)
+        positives += int(sample["stop_labels"][sample["stop_valid"]].sum())
+        total += int(sample["stop_valid"].sum())
+    return float(total - positives) / max(float(positives), 1.0)

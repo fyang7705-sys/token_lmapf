@@ -192,7 +192,7 @@ def write_json(path: Path, records: Iterable[Dict]):
 
 def main(argv=None):
     time_stamp = datetime.fromtimestamp(time.time(), tz=timezone.utc).isoformat()
-    parser = argparse.ArgumentParser(description="Collect expert trajectories and split VQ-VAE action segments for Token_LMAPF.")
+    parser = argparse.ArgumentParser(description="Collect expert trajectories and split ConditionalAutoencoder action segments for Token_LMAPF.")
     parser.add_argument("--experiment", type=Path, default=ALGORITHMS_DIR / "experiments" / MAP_NAME / f"{MAP_NAME}-lmapf.yaml")
     parser.add_argument("--out-dir", type=Path, default=THIS_DIR / "outputs" / f"{MAP_NAME}-{time_stamp}")
     parser.add_argument("--expert", default="RHCR", choices=["RHCR", "LaCAM"])

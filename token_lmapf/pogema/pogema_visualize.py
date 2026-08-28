@@ -17,7 +17,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Render Token-LMAPF trajectories with POGEMA AnimationMonitor")
     parser.add_argument("--config", type=Path, default=Path("configs/pogema_vq_prefix_min3_seed7.yaml"))
     parser.add_argument("--experiment", dest="experiment_name", default=None, help="configured experiment name (required when config contains several)")
-    parser.add_argument("--models-run", type=Path, default=Path("runs/pogema_vq_prefix_min3_mild35_seed7"))
+    parser.add_argument("--system-path", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("runs/pogema_vq_prefix_mild35_visualization"))
     parser.add_argument("--map-offset", type=int, default=36)
     parser.add_argument("--agents", type=int, default=8)
@@ -59,8 +59,7 @@ def main(argv: list[str] | None = None) -> None:
         env = wrap_global_guidance(create_env_base(env_config))
         controller = TokenLMAPFInference(TokenLMAPFConfig(
             name="TokenLMAPF",
-            tokenizer_path=str(args.models_run / "models" / f"tokenizer_{method}.pt"),
-            policy_path=str(args.models_run / "models" / f"policy_{method}.pt"),
+            system_path=str(args.system_path.resolve()),
             patch_radius=5,
             device=args.device,
         ))

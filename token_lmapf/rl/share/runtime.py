@@ -10,7 +10,7 @@ from ...core.constants import ACTION_TO_DELTA, WAIT, apply_action
 from ...core.coordination import ActiveToken, PlanningTransaction
 from ...core.geometry import distance_field
 from ...core.reservation import ReservationTable
-from ...training.training import seed_everything
+from ...training.runtime import seed_everything
 
 def _configure_rollout_worker(seed: int) -> None:
     torch.set_num_threads(1)

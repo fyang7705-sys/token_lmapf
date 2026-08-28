@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import copy
 import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ..core.constants import ACTION_TO_DELTA, NUM_ACTIONS, WAIT
+from ..core.constants import NUM_ACTIONS
 
 
 @dataclass(frozen=True)
-class DynamicTokenizerConfig:
+class ConditionalAutoencoderConfig:
     """Deterministic continuous-latent recurrent tokenizer."""
 
     architecture: str = "deterministic_spatial_tokenizer"
@@ -154,7 +153,7 @@ class ACTIntentEncoder(nn.Module):
     continuous latent directly; no stochastic or vector-quantized head remains.
     """
 
-    def __init__(self, config: DynamicTokenizerConfig):
+    def __init__(self, config: ConditionalAutoencoderConfig):
         super().__init__()
         self.latent_dim = int(config.latent_dim)
         h = int(config.hidden_dim)
@@ -249,36 +248,10 @@ class LatentActionDecoder(nn.Module):
         return self.action_head(feature)
 
 
-def coordination_labels(actions: torch.Tensor, lengths: torch.Tensor, goal_delta: torch.Tensor) -> torch.Tensor:
-    """Derive weak dynamic modes: proceed, yield, detour, retreat, mixed."""
+class ConditionalAutoencoder(nn.Module):
+    """Recurrent conditional autoencoder used as the tokenizer."""
 
-    batch, steps = actions.shape
-    active = torch.arange(steps, device=actions.device)[None] < lengths[:, None]
-    waits = ((actions == WAIT) & active).sum(1)
-    deltas = torch.tensor(
-        [ACTION_TO_DELTA[i] for i in range(NUM_ACTIONS)], device=actions.device, dtype=goal_delta.dtype
-    )
-    moves = deltas[actions.clamp(0, NUM_ACTIONS - 1)] * active[..., None]
-    progress = (moves * goal_delta[:, None]).sum(-1)
-    forward = (progress > 0).sum(1)
-    backward = (progress < 0).sum(1)
-    side = ((progress == 0) & (actions != WAIT) & active).sum(1)
-    labels = torch.zeros(batch, dtype=torch.long, device=actions.device)
-    labels = torch.where(waits * 2 >= lengths.clamp_min(1), 1, labels)
-    labels = torch.where((side > 0) & (backward == 0) & (waits * 2 < lengths.clamp_min(1)), 2, labels)
-    labels = torch.where(backward > forward, 3, labels)
-    mixed = (waits > 0) & ((side > 0) | (backward > 0))
-    return torch.where(mixed, 4, labels)
-
-
-class DynamicDualVQVAE(nn.Module):
-    """Dynamic deterministic recurrent intent tokenizer.
-
-    The name is kept as the public checkpoint/API entry for the dynamic
-    tokenizer path, but the implementation uses one deterministic latent only.
-    """
-
-    def __init__(self, config: DynamicTokenizerConfig):
+    def __init__(self, config: ConditionalAutoencoderConfig):
         super().__init__()
         self.config = config
         h = config.hidden_dim
@@ -444,328 +417,10 @@ class DynamicDualVQVAE(nn.Module):
         return {"architecture": self.config.architecture, "config": asdict(self.config), "state_dict": self.state_dict()}
 
 
-@dataclass(frozen=True)
-class DynamicPolicyConfig:
-    architecture: str = "deterministic_spatial_policy"
-    latent_dim: int = 32
-    hidden_dim: int = 96
-    planner_heads: int = 4
-    planner_layers: int = 2
-    planner_feedforward_dim: int = 384
-    planner_dropout: float = 0.1
-    latent_dropout: float = 0.1
-
-
-class RecurrentDualTokenPolicy(nn.Module):
-    def __init__(self, config: DynamicPolicyConfig):
-        super().__init__()
-        self.config = config
-        self.shared_context = SharedRecurrentContext(config.hidden_dim)
-        self.planner = SpatialIntentPlanner(
-            config.hidden_dim, config.planner_heads, config.planner_layers,
-            config.planner_feedforward_dim, config.planner_dropout,
-        )
-        self.latent_head = LatentHead(
-            config.hidden_dim, config.latent_dim, config.latent_dropout,
-        )
-        # The stop head decides when the running token naturally ends
-        # (label = decision-frame flag), replacing the legacy interrupt head.
-        self.stop_head = nn.Linear(config.hidden_dim, 1)
-        nn.init.constant_(self.stop_head.bias, 0.0)
-
-    def forward(self, patch, goal_delta, dynamic, distance, hidden=None, return_state=False, context_sequence=None, burn_in=0, **_):
-        del goal_delta  # goal information arrives through the patch/distance channels
-        if context_sequence is not None:
-            state = self.shared_context.unroll(context_sequence, hidden, burn_in)
-            frame = context_sequence[:, -1]
-            spatial = self.shared_context.backbone(frame)
-        else:
-            state, spatial = self.shared_context(patch, dynamic, distance, hidden)
-        feature = self.planner(state, spatial)
-        latent = self.latent_head(feature)
-        if return_state:
-            return latent, state, self.stop_head(state).squeeze(-1)
-        return latent
-
-    def checkpoint(self) -> dict:
-        return {"architecture": self.config.architecture, "config": asdict(self.config), "state_dict": self.state_dict()}
-
-
-def policy_from_tokenizer(
-    tokenizer: DynamicDualVQVAE,
-    dropout: float = 0.1,
-) -> RecurrentDualTokenPolicy:
-    del dropout  # structural dropout is inherited from the tokenizer planner
-    config = DynamicPolicyConfig(
-        latent_dim=tokenizer.config.latent_dim,
-        hidden_dim=tokenizer.config.hidden_dim,
-        planner_heads=tokenizer.config.planner_heads,
-        planner_layers=tokenizer.config.planner_layers,
-        planner_feedforward_dim=tokenizer.config.planner_feedforward_dim,
-        planner_dropout=tokenizer.config.planner_dropout,
-        latent_dropout=tokenizer.config.intent_dropout,
-    )
-    policy = RecurrentDualTokenPolicy(config)
-    policy.shared_context.load_state_dict(tokenizer.shared_context.state_dict())
-    policy.planner.load_state_dict(tokenizer.intent_encoder.spatial_planner.state_dict())
-    policy.latent_head.load_state_dict(tokenizer.intent_encoder.latent_head.state_dict())
-    return policy
-
-
-@dataclass(frozen=True)
-class PolicyRLConfig:
-    latent_std_min: float = 0.001
-    latent_std_init: float = 0.005
-    latent_std_max: float = 0.02
-    token_cap: int = 10
-
-    def __post_init__(self) -> None:
-        if not 0.0 < self.latent_std_min < self.latent_std_init < self.latent_std_max:
-            raise ValueError(
-                "policy_rl latent stds must satisfy 0 < min < init < max"
-            )
-        if self.token_cap <= 0:
-            raise ValueError("policy_rl token_cap must be positive")
-
-
-class PolicyRLToken(nn.Module):
-    """Unified train-policy, decoder-RL, policy-RL, and deployment model."""
-
-    def __init__(
-        self, tokenizer: DynamicDualVQVAE, config: PolicyRLConfig, with_critic: bool = True,
-    ):
-        super().__init__()
-        self.tokenizer_config = tokenizer.config
-        self.policy_config = DynamicPolicyConfig(
-            latent_dim=tokenizer.config.latent_dim,
-            hidden_dim=tokenizer.config.hidden_dim,
-            planner_heads=tokenizer.config.planner_heads,
-            planner_layers=tokenizer.config.planner_layers,
-            planner_feedforward_dim=tokenizer.config.planner_feedforward_dim,
-            planner_dropout=tokenizer.config.planner_dropout,
-            latent_dropout=tokenizer.config.intent_dropout,
-        )
-        self.policy_rl_config = config
-        hidden = int(tokenizer.config.hidden_dim)
-        latent = int(tokenizer.config.latent_dim)
-
-        self.policy_backbone = copy.deepcopy(tokenizer.shared_context.backbone)
-        self.gru_h = copy.deepcopy(tokenizer.shared_context.gru)
-        self.policy_planner = copy.deepcopy(tokenizer.intent_encoder.spatial_planner)
-        self.latent_head = copy.deepcopy(tokenizer.intent_encoder.latent_head)
-        self.decoder_backbone = copy.deepcopy(tokenizer.shared_context.backbone)
-        self.gru_l = copy.deepcopy(tokenizer.shared_context.gru)
-        self.latent_decoder = copy.deepcopy(tokenizer.latent_decoder)
-        central_dim = 2 * hidden + latent + 1
-        self.centralized_value_head = nn.Sequential(
-            nn.Linear(hidden + latent + central_dim, hidden), nn.Tanh(),
-            nn.Linear(hidden, 1),
-        )
-
-        self.latent_std_head = nn.Linear(hidden, latent)
-        nn.init.zeros_(self.latent_std_head.weight)
-        ratio = (
-            (config.latent_std_init - config.latent_std_min)
-            / (config.latent_std_max - config.latent_std_min)
-        )
-        nn.init.constant_(self.latent_std_head.bias, math.log(ratio / (1.0 - ratio)))
-
-        self.policy_termination_head = nn.Linear(hidden + latent + 1, 1)
-        nn.init.zeros_(self.policy_termination_head.weight)
-        nn.init.zeros_(self.policy_termination_head.bias)
-
-        if with_critic:
-            tuple_dim = hidden + latent + 1 + 2 + 2 + 3
-            self.policy_critic_tuple = nn.Sequential(
-                nn.Linear(tuple_dim, 128), nn.ReLU(),
-                nn.Linear(128, 96), nn.ReLU(),
-            )
-            self.policy_value_head = nn.Sequential(
-                nn.Linear(hidden + 96 + 96 + 2, 128), nn.ReLU(),
-                nn.Linear(128, 64), nn.ReLU(),
-                nn.Linear(64, 1),
-            )
-
-    def advance_context(
-        self, patch: torch.Tensor, dynamic: torch.Tensor, distance: torch.Tensor,
-        h: torch.Tensor | None = None, l: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        visual_input = torch.cat((patch, dynamic, distance), 1)
-        policy_spatial = self.policy_backbone(visual_input)
-        decoder_spatial = self.decoder_backbone(visual_input)
-        policy_pooled = policy_spatial.mean(dim=(2, 3))
-        decoder_pooled = decoder_spatial.mean(dim=(2, 3))
-        h = self.gru_h(policy_pooled, torch.zeros_like(policy_pooled) if h is None else h)
-        l = self.gru_l(decoder_pooled, torch.zeros_like(decoder_pooled) if l is None else l)
-        return h, l, policy_spatial, decoder_spatial
-
-    def unroll_policy(
-        self, frames: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the exact policy backbone and GRU_H over complete sequences."""
-        batch, ticks = frames.shape[:2]
-        flat_spatial = self.policy_backbone(frames.reshape(-1, *frames.shape[2:]))
-        spatial = flat_spatial.view(batch, ticks, *flat_spatial.shape[1:])
-        pooled = spatial.mean(dim=(3, 4))
-        state = torch.zeros(batch, pooled.shape[-1], device=frames.device, dtype=pooled.dtype)
-        states = []
-        for tick in range(ticks):
-            state = self.gru_h(pooled[:, tick], state)
-            states.append(state)
-        return torch.stack(states, 1), spatial
-
-    def issue_latent(
-        self, h: torch.Tensor, spatial: torch.Tensor,
-        rows: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if rows is not None:
-            h = h.index_select(0, rows)
-            spatial = spatial.index_select(0, rows)
-        return self.latent_head(self.policy_planner(h, spatial))
-
-    def issue_latent_stats(
-        self, h: torch.Tensor, spatial: torch.Tensor,
-        rows: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if rows is not None:
-            h = h.index_select(0, rows)
-            spatial = spatial.index_select(0, rows)
-        mean = self.issue_latent(h, spatial)
-        cfg = self.policy_rl_config
-        std = cfg.latent_std_min + (
-            cfg.latent_std_max - cfg.latent_std_min
-        ) * torch.sigmoid(self.latent_std_head(h))
-        return mean, std
-
-    def termination_logits(
-        self, h: torch.Tensor, active_latent: torch.Tensor, normalized_age: torch.Tensor,
-    ) -> torch.Tensor:
-        hidden = int(self.tokenizer_config.hidden_dim)
-        base = F.linear(
-            h, self.policy_termination_head.weight[:, :hidden],
-            self.policy_termination_head.bias,
-        )
-        lifecycle = torch.cat((active_latent, normalized_age.unsqueeze(-1)), dim=-1)
-        extra = F.linear(
-            lifecycle, self.policy_termination_head.weight[:, hidden:], None,
-        )
-        return (base + extra).squeeze(-1)
-
-    def decode(
-        self, spatial: torch.Tensor, latent: torch.Tensor, low_state: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.latent_decoder(spatial, low_state, latent)
-
-    def centralized_decoder_context(
-        self, latent: torch.Tensor, low_state: torch.Tensor,
-    ) -> torch.Tensor:
-        if latent.ndim != 2 or low_state.ndim != 2 or latent.shape[0] != low_state.shape[0]:
-            raise ValueError("centralized critic expects aligned [agents, features] tensors")
-        count = int(latent.shape[0])
-        if count <= 0:
-            raise ValueError("centralized critic requires at least one agent")
-        context = torch.cat((
-            low_state.mean(0), low_state.max(0).values, latent.mean(0),
-            low_state.new_tensor([math.log1p(count) / math.log(257.0)]),
-        ), dim=-1)
-        return context[None].expand(count, -1)
-
-    def centralized_decoder_value(
-        self, latent: torch.Tensor, low_state: torch.Tensor,
-        centralized_context: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if centralized_context is None:
-            centralized_context = self.centralized_decoder_context(latent, low_state)
-        return self.centralized_value_head(torch.cat(
-            (low_state, latent, centralized_context), dim=-1,
-        )).squeeze(-1)
-
-    def policy_value(
-        self,
-        focal_hidden: torch.Tensor,
-        agent_tuples: torch.Tensor,
-        mask: torch.Tensor,
-        remaining_time: torch.Tensor,
-    ) -> torch.Tensor:
-        encoded = self.policy_critic_tuple(agent_tuples)
-        valid = mask.unsqueeze(-1).to(encoded.dtype)
-        pooled_mean = (encoded * valid).sum(-2) / valid.sum(-2).clamp_min(1.0)
-        pooled_max = encoded.masked_fill(~mask.unsqueeze(-1), -torch.inf).max(-2).values
-        agent_count = mask.sum(-1).to(encoded.dtype)
-        density = torch.log(agent_count.clamp_min(1.0)).unsqueeze(-1)
-        value_input = torch.cat(
-            (focal_hidden, pooled_mean, pooled_max, density, remaining_time.unsqueeze(-1)),
-            dim=-1,
-        )
-        return self.policy_value_head(value_input).squeeze(-1)
-
-    def checkpoint(self) -> dict:
-        return {
-            "architecture": "deterministic_spatial_online_dual",
-            "tokenizer_config": asdict(self.tokenizer_config),
-            "policy_config": asdict(self.policy_config),
-            "policy_rl_config": asdict(self.policy_rl_config),
-            "state_dict": self.state_dict(),
-        }
-
-
-def _copy_module(module: nn.Module) -> nn.Module:
-    """Deep copy preserving parameters and buffers (shares nothing)."""
-    return copy.deepcopy(module)
-
-
-def load_policy_rl_checkpoint(
-    path: str,
-    device: torch.device | str = "cpu",
-    deployment: bool = False,
-    load_twin: bool = True,
-) -> tuple[PolicyRLToken, DynamicDualVQVAE | None]:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if (
-        checkpoint.get("architecture") != "deterministic_spatial_online_dual"
-        or "policy_rl_config" not in checkpoint
-    ):
-        raise ValueError(
-            f"expected unified PolicyRLToken checkpoint: {path}; rerun train-policy"
-        )
-    tokenizer = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["tokenizer_config"]))
-    tokenizer.load_state_dict(checkpoint["twin_state_dict"], strict=True)
-    policy_rl_config = PolicyRLConfig(**checkpoint["policy_rl_config"])
-    model = PolicyRLToken(
-        tokenizer, policy_rl_config,
-        with_critic=not deployment,
-    )
-    state_dict = checkpoint["state_dict"]
-    if deployment:
-        state_dict = {
-            name: value for name, value in state_dict.items()
-            if not name.startswith(("policy_critic_tuple.", "policy_value_head."))
-        }
-    model.load_state_dict(state_dict, strict=True)
-    twin = tokenizer.to(device).eval() if load_twin else None
-    return model.to(device).eval(), twin
-
-
-def load_dynamic_tokenizer(path: str, device: torch.device | str = "cpu") -> DynamicDualVQVAE:
+def load_tokenizer(path: str, device: torch.device | str = "cpu") -> ConditionalAutoencoder:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     if checkpoint.get("architecture") != "deterministic_spatial_tokenizer":
-        raise ValueError(
-            "expected a deterministic_spatial_tokenizer checkpoint; incompatible tokenizer "
-            "decoders are incompatible and must be retrained"
-        )
-    model = DynamicDualVQVAE(DynamicTokenizerConfig(**checkpoint["config"]))
+        raise ValueError("expected a deterministic_spatial_tokenizer checkpoint")
+    model = ConditionalAutoencoder(ConditionalAutoencoderConfig(**checkpoint["config"]))
     model.load_state_dict(checkpoint["state_dict"], strict=True)
-    return model.to(device).eval()
-def load_dynamic_policy(path: str, device: torch.device | str = "cpu") -> RecurrentDualTokenPolicy:
-    checkpoint = torch.load(path, map_location=device, weights_only=True)
-    if checkpoint.get("architecture") != "deterministic_spatial_policy":
-        raise ValueError(
-            "expected a deterministic_spatial_policy checkpoint; incompatible "
-            "policies have no issuance planner, rerun train-policy"
-        )
-    state_dict = checkpoint.get("state_dict", {})
-    if not any(key.startswith("latent_head.projection.") for key in state_dict):
-        raise ValueError("policy checkpoint has no deterministic latent head; rerun train-policy")
-    model = RecurrentDualTokenPolicy(DynamicPolicyConfig(**checkpoint["config"]))
-    model.load_state_dict(state_dict)
     return model.to(device).eval()

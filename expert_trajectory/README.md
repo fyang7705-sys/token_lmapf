@@ -1,6 +1,6 @@
 ﻿# Token+LMAPF 专家轨迹与片段数据准备
 
-本模块为 VQ-VAE 风格的动作分词器（action tokenizer）准备第一份离线数据集：
+本模块为 ConditionalAutoencoder 风格的动作分词器（action tokenizer）准备第一份离线数据集：
 
 ```text
 (局部静态地图补丁 local_static_patch, 变长动作片段 variable_length_action_segment) -> z
@@ -9,7 +9,7 @@
 包含两个阶段：
 
 1. `collect_expert_trajectories.py` 运行 POGEMA benchmark 专家（如 RHCR），记录每个智能体的位置/动作/目标。
-2. `segment.py` 依据事件边界，把每个智能体的原子动作序列切分成适合后续 VQ-VAE 训练的变长动作片段。
+2. `segment.py` 依据事件边界，把每个智能体的原子动作序列切分成适合后续 ConditionalAutoencoder 训练的变长动作片段。
 
 分词器的条件输入**有意只使用静态局部地图补丁**。动态智能体、预留（reservation）和目标都不作为分词器输入，这些属于后续的 Token Policy / Safe Executor 部分。
 
@@ -48,7 +48,7 @@ CLI 会写出以下文件：
 }
 ```
 
-这些数据可以直接转换成适合 VQ-VAE 的填充张量（padded tensors）：
+这些数据可以直接转换成适合 ConditionalAutoencoder 的填充张量（padded tensors）：
 
 - 条件（condition）：`local_static_patch`
 - 目标序列（target sequence）：`actions` 加上 EOS
