@@ -20,25 +20,23 @@ def _pipeline_worker_count(config: dict, commands: list[str]) -> int:
     requested = []
     if "decoder-rl" in commands:
         decoder = config["decoder_rl"]
-        envs = max(1, int(decoder["rollout_envs_per_worker"]))
         jobs = max(
             int(decoder.get("rollout_jobs_per_epoch", decoder.get("rollout_workers", 4))),
             int(decoder.get("validation_jobs", 1)),
         )
         requested.append(min(
             int(decoder.get("rollout_workers", 4)),
-            (jobs + envs - 1) // envs,
+            jobs,
         ))
     if "policy-rl" in commands:
         policy = config["policy_rl"]
-        envs = max(1, int(policy["rollout_envs_per_worker"]))
         jobs = max(
             int(policy["rollout_jobs_per_iteration"]),
             int(policy["validation_jobs"]),
         )
         requested.append(min(
             int(policy.get("rollout_workers", 4)),
-            (jobs + envs - 1) // envs,
+            jobs,
         ))
     if "evaluate" in commands:
         requested.append(int(config["evaluation"].get("workers", 4)))

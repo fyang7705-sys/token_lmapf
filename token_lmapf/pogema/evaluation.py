@@ -16,6 +16,7 @@ import yaml
 from tqdm.auto import tqdm
 
 from ..core.parallel import create_process_pool
+from ..rl.share.runtime import configured_collision_handling
 
 
 # Process-local only. Workers never share controller state with one another;
@@ -251,7 +252,7 @@ def _make_evaluation_token_controller(
         goal_visible_bias=float(evaluation.get("goal_visible_bias", 5.0)),
         token_commit_cap=evaluation.get("token_commit_cap"),
         fill_congestion_weight=float(evaluation.get("fill_congestion_weight", 0.0)),
-        soft_collision=bool(evaluation.get("soft_collision", False)),
+        collision_handling=configured_collision_handling(config),
         reset_recurrent_on_task=bool(evaluation.get("reset_recurrent_on_task", False)),
         code_source=code_source,
         random_latent_seed=int(evaluation.get("random_latent_seed", config["seed"])),
@@ -319,7 +320,7 @@ def _run_online_evaluation_task(task: dict) -> dict:
         cache_key = (
             str(run_dir), task["device"], controller_name,
             code_source, oracle_duration, shuffle_mode,
-            bool(evaluation.get("soft_collision", False)),
+            configured_collision_handling(config),
         )
         controller = _EVALUATION_TOKEN_CONTROLLER_CACHE.get(cache_key)
         if controller is None:

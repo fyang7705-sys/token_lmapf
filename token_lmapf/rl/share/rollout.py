@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -30,12 +29,8 @@ class RolloutRuntime:
         self.config = config
         self.stage_config = stage_config
         self.worker = worker
-        self.envs_per_worker = max(1, int(stage_config["rollout_envs_per_worker"]))
-        required_workers = max(1, math.ceil(int(max_jobs) / self.envs_per_worker))
-        self.worker_count = min(
-            max(1, int(stage_config.get("rollout_workers", required_workers))),
-            required_workers,
-        )
+        requested_workers = max(1, int(stage_config.get("rollout_workers", 1)))
+        self.worker_count = min(requested_workers, max(1, int(max_jobs)))
         self.external_pool = pool
         self.temp_prefix = temp_prefix
         self.pool: ProcessPoolExecutor | None = None
@@ -82,7 +77,7 @@ class RolloutRuntime:
         radius = int(self.config["data"].get("patch_radius", 5))
         payloads = []
         offset = 0
-        for group in group_jobs(jobs, self.envs_per_worker):
+        for group in group_jobs(jobs, self.worker_count):
             payloads.append({
                 "cfg": self.config,
                 "checkpoint": str(checkpoint),

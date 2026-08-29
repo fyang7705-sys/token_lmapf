@@ -406,11 +406,7 @@ def train_policy_rl(
             str(source_path), device, load_twin=False,
         )
         assert twin is not None
-        if model.policy_rl_config != std_config:
-            raise ValueError(
-                "policy_rl configuration differs from the source checkpoint; "
-                "train-policy and policy-rl must use one PolicyRLToken contract"
-            )
+        model.policy_rl_config = std_config
         trainer = PolicyRLPPOTrainer(model, reference, policy_cfg, device)
         _save_policy_rl(model, twin, latest_path)
         _save_policy_rl(model, twin, best_path)

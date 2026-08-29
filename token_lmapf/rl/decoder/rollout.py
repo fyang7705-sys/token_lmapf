@@ -13,6 +13,7 @@ from ..share.runtime import (
     _configure_rollout_worker,
     _decoder_rl_agent_frames_vectorized,
     _decoder_rl_reservation_pibt_actions,
+    configured_collision_handling,
     load_rollout_distance_fields,
 )
 
@@ -176,11 +177,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     invalid_penalty = float(decoder_cfg.get("invalid_static_penalty", 1.0))
     dynamic_block_penalty = float(decoder_cfg.get("dynamic_block_penalty", 0.25))
     latent_consistency_weight = float(decoder_cfg.get("latent_consistency_weight", 0.1))
-    collision_handling = str(decoder_cfg.get("collision_handling", "soft_collision"))
-    if collision_handling not in {"soft_collision", "reservation_pibt"}:
-        raise ValueError(
-            "decoder_rl.collision_handling must be 'soft_collision' or 'reservation_pibt'"
-        )
+    collision_handling = configured_collision_handling(cfg)
     radius = int(cfg["data"].get("patch_radius", 5))
     max_steps = int(decoder_cfg.get("rollout_steps", cfg["evaluation"]["steps"]))
 

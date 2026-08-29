@@ -58,7 +58,7 @@ if Extra is not None:
         # tick). 0.0 keeps the legacy static ranking. Mirrors Follower's
         # dynamic cost: routes around dense cells without a re-planner.
         fill_congestion_weight: float = 0.0
-        soft_collision: bool = False
+        collision_handling: Literal["soft_collision", "reservation_pibt"] = "reservation_pibt"
         reset_recurrent_on_task: bool = False
         # Phase-2 oracle evaluation. ``code_source``:
         #   "policy"   — deterministic latent predicted by the policy
@@ -1102,7 +1102,11 @@ class TokenLMAPFInference:
     @torch.inference_mode()
     def _act_async_top1_pibt(self, observations, rewards=None) -> list[int]:
         """Persistent top-1 tokens with configurable dynamic collision handling."""
-        soft_collision = bool(getattr(self.cfg, "soft_collision", False))
+        collision_handling = str(getattr(self.cfg, "collision_handling", "reservation_pibt"))
+        if collision_handling not in {"soft_collision", "reservation_pibt"}:
+            raise ValueError(
+                "collision_handling must be 'soft_collision' or 'reservation_pibt'"
+            )
         self.reservations = ReservationTable()
         self.last_policy_agents = []
         self.last_policy_metadata = {}
@@ -1270,7 +1274,7 @@ class TokenLMAPFInference:
             agent for agent, state in enumerate(self.states)
             if state.active is None
         )
-        if soft_collision:
+        if collision_handling == "soft_collision":
             actions: list[int] = []
             token_agents = getattr(self, "_token_agents", None)
             for agent, state in enumerate(self.states):

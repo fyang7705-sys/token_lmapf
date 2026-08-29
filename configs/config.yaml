@@ -1,5 +1,8 @@
 run_name: pogema_rhcr
 seed: 7
+
+execution: reservation_pibt
+
 device: auto
 output_root: runs
 data_dir: data
@@ -50,23 +53,27 @@ tokenizer:
   planner_layers: 2
   planner_feedforward_dim: 384
   planner_dropout: 0.1
-  reconstruction_weight: 1.0
-  token_margin_weight: 0.5
-  token_margin: 0.25
+
   burn_in: 4
   recurrence: 8
   batch_size: 192
   num_workers: 8
+
+  reconstruction_weight: 1.0
+  token_margin_weight: 0.5
+  token_margin: 0.25
+
   epochs: 20
   learning_rate: 0.0005
   max_grad_norm: 5.0
-  early_stopping_patience: 2
-  early_stopping_min_delta: 0.001
   validation_samples: 20000
   validation_seed: 91344
+  early_stopping_patience: 2
+  early_stopping_min_delta: 0.001
 
 policy:
-  source: tokenizer
+  source: train-policy
+  device: cuda
   batch_size: 192
   num_workers: 8
   prefetch_factor: 2
@@ -74,66 +81,69 @@ policy:
   learning_rate: 0.0005
   backbone_lr_scale: 0.1
   max_grad_norm: 5.0
+
   stop_weight: 0.5
   stop_threshold: 0.5
   stop_pos_weight: auto
   context_anchor_weight: 0.01
   stop_selection_weight: 0.1
-  early_stopping_patience: 2
+
+  early_stopping_patience: 5
   early_stopping_min_delta: 0.001
 
 decoder_rl:
-  source: train-policy
+  source: decoder-rl
   learning_rate: 0.00001
   critic_learning_rate: 0.00001
-  rollout_workers: 16
-  rollout_device: cpu
-  rollout_envs_per_worker: 4
-  rollout_jobs_per_epoch: 8
+  rollout_workers: 4
+  rollout_device: cuda
+  rollout_jobs_per_epoch: 32
   rollout_steps: 128
   rollout_agent_counts: [32, 64, 96]
-  scenario_pool: 20
+  scenario_pool: 64
   validation_jobs: 8
   validation_scenario_pool: 18
   validation_agent_counts: [32, 64, 96]
   progress: true
+
   max_token_len: 10
   stop_threshold: 0.5
-  collision_handling: reservation_pibt
+
   goal_completion_weight: 1.0
   progress_weight: 0.05
   tick_progress_weight: 0.01
   invalid_static_penalty: 1.0
-  dynamic_block_penalty: 0.25
-  latent_consistency_weight: 0.1
+  dynamic_block_penalty: 1.0
+  latent_consistency_weight: 0.5
   gamma: 0.97
   gae_lambda: 0.95
-  ppo_epochs: 4
+
+  ppo_epochs: 8
   ppo_minibatch_size: 4096
   ppo_clip_ratio: 0.2
   value_weight: 0.5
   entropy_weight: 0.01
   actor_max_grad_norm: 1.0
   critic_max_grad_norm: 1.0
+
   min_epochs: 10
-  max_epochs: 100
-  patience: 5
+  max_epochs: 1000
+  patience: 10
   min_delta: 0.0001
 
 policy_rl:
-  source: decoder-rl
-  latent_std_min: 0.001
-  latent_std_init: 0.005
-  latent_std_max: 0.02
+  source: policy-rl
+  latent_std_min: 0.002
+  latent_std_init: 0.01
+  latent_std_max: 0.03
 
-  iterations: 50
+  iterations: 1000
   rollout_jobs_per_iteration: 32
-  rollout_workers: 4
+  rollout_workers: 8
   rollout_device: cuda
-  rollout_envs_per_worker: 4
   rollout_steps: 128
   rollout_agent_counts: [32, 64, 96]
-  scenario_pool: 32
+  scenario_pool: 64
 
   token_cap: 10
   stop_threshold: 0.5
@@ -145,19 +155,19 @@ policy_rl:
   ppo_epochs: 3
   ppo_minibatch_size: 4096
   ppo_clip_ratio: 0.2
-  actor_learning_rate: 0.000001
-  std_learning_rate: 0.000003
+  actor_learning_rate: 0.00001
+  std_learning_rate: 0.00001
   critic_learning_rate: 0.0001
   max_grad_norm: 1.0
 
   std_anchor_weight: 0.01
-  reference_kl_initial_beta: 0.01
+  reference_kl_initial_beta: 0.0
   reference_joint_kl_target: 0.05
 
   validation_jobs: 8
   validation_scenario_pool: 8
-  patience: 5
-  min_delta: 0.01
+  patience: 200
+  min_delta: 0.001
 
 evaluation:
   workers: 8
@@ -169,8 +179,6 @@ evaluation:
   stop_threshold: 0.5
   goal_visible_override: false
   goal_visible_bias: 5.0
-  # false -> reservation + local PIBT; true -> direct actions + env soft-collision.
-  soft_collision: false
   animation: true
   # Relative to --run-dir. Set after generating a unified train-policy/RL checkpoint.
-  system_path: "models/train-policy/model_20260827_121159.pt"
+  system_path: "models/policy-rl/model_20260828_202825.pt"

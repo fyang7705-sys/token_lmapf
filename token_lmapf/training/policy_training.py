@@ -11,7 +11,8 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from ..data.datasets import PersistentPolicyDataset, PersistentRandomSampler, SegmentDataset, persistent_policy_collate
+from ..data.datasets import PersistentPolicyDataset, PersistentRandomSampler, SegmentDataset, _persistent_stop_pos_weight,persistent_policy_collate
+
 from ..models.policy_models import (
     PolicyRLConfig,
     PolicyRLToken,

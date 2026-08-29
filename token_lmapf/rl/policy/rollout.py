@@ -17,6 +17,7 @@ from ..share.runtime import (
     _configure_rollout_worker,
     _decoder_rl_agent_frames_vectorized,
     _decoder_rl_reservation_pibt_actions,
+    configured_collision_handling,
     load_rollout_distance_fields,
 )
 
@@ -126,6 +127,7 @@ class _OpenToken:
     old_value: float
     start_potential: float
     tick_rewards: list[float]
+    target: tuple[int, int]
 
 
 def gaussian_log_prob(
@@ -559,7 +561,7 @@ def _collect_policy_rl_rollout(payload: dict) -> list[dict]:
                                     else BoundaryReason.NATURAL_STOP
                                 )
                             end_phi = boundary_potential(
-                                distance_at(agent, positions[agent], goals[agent]),
+                                distance_at(agent, positions[agent], previous.target),
                                 *multi_env.items[int(agent_env_index[agent])].grid.shape,
                             )
                             transitions.append(_close_token(
@@ -574,7 +576,7 @@ def _collect_policy_rl_rollout(payload: dict) -> list[dict]:
                             agent, tick, local_h_cpu[row], local_spatial_cpu[row], state,
                             mean_cpu[row], std_cpu[row], latent_cpu[row],
                             float(old_log_probs_cpu[row]),
-                            value, start_phi, [],
+                            value, start_phi, [], goals[agent],
                         )
                 active_latents.index_copy_(0, boundary_rows, latent)
                 active_ages.index_fill_(0, boundary_rows, 0)
@@ -588,18 +590,23 @@ def _collect_policy_rl_rollout(payload: dict) -> list[dict]:
         proposed_actions = [int(action) for action in proposed.tolist()]
         environment_actions = []
         safety_reasons: list[BoundaryReason | None] = []
-        for env_index, item in enumerate(multi_env.items):
-            sl = item.agent_slice
-            applied, _ = _decoder_rl_reservation_pibt_actions(
-                item.grid, distance_fields[env_index],
-                positions_by_env[env_index], goals_by_env[env_index],
-                proposed_actions[sl], task_start_ticks[sl], tick,
-            )
-            environment_actions.extend(applied)
-            safety_reasons.extend(_proposal_boundary_reasons(
-                item.grid, positions_by_env[env_index],
-                proposed_actions[sl], applied, task_start_ticks[sl], tick,
-            ))
+        collision_handling = configured_collision_handling(cfg)
+        if collision_handling == "soft_collision":
+            environment_actions = proposed_actions
+            safety_reasons = [None] * num_agents
+        else:
+            for env_index, item in enumerate(multi_env.items):
+                sl = item.agent_slice
+                applied, _ = _decoder_rl_reservation_pibt_actions(
+                    item.grid, distance_fields[env_index],
+                    positions_by_env[env_index], goals_by_env[env_index],
+                    proposed_actions[sl], task_start_ticks[sl], tick,
+                )
+                environment_actions.extend(applied)
+                safety_reasons.extend(_proposal_boundary_reasons(
+                    item.grid, positions_by_env[env_index],
+                    proposed_actions[sl], applied, task_start_ticks[sl], tick,
+                ))
         rewards_by_env, _, _ = multi_env.step(environment_actions)
         executed_steps = tick + 1
         _, next_goals_by_env = multi_env.positions_and_goals()

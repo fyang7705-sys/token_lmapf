@@ -12,6 +12,19 @@ from ...core.geometry import distance_field
 from ...core.reservation import ReservationTable
 from ...training.runtime import seed_everything
 
+
+def configured_collision_handling(config: dict) -> str:
+    """Return the single low-level execution mode shared by RL and evaluation."""
+    value = config.get("execution", "reservation_pibt")
+    if isinstance(value, dict):
+        value = value.get("collision_handling", "reservation_pibt")
+    value = str(value)
+    if value not in {"soft_collision", "reservation_pibt"}:
+        raise ValueError(
+            "execution must be 'soft_collision' or 'reservation_pibt'"
+        )
+    return value
+
 def _configure_rollout_worker(seed: int) -> None:
     torch.set_num_threads(1)
     try:

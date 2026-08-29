@@ -7,11 +7,17 @@ import numpy as np
 import torch
 
 
-def group_jobs(jobs: list[tuple], envs_per_worker: int) -> list[list[tuple]]:
-    return [
-        jobs[start : start + int(envs_per_worker)]
-        for start in range(0, len(jobs), int(envs_per_worker))
-    ]
+def group_jobs(jobs: list[tuple], group_count: int) -> list[list[tuple]]:
+    """Partition jobs into at most ``group_count`` balanced worker groups."""
+    count = min(max(1, int(group_count)), len(jobs)) if jobs else 0
+    base, remainder = divmod(len(jobs), count) if count else (0, 0)
+    groups = []
+    start = 0
+    for index in range(count):
+        size = base + int(index < remainder)
+        groups.append(jobs[start : start + size])
+        start += size
+    return groups
 
 
 def sample_normal_by_env(
