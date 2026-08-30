@@ -27,9 +27,9 @@ def compact_decoder_rl_summary(result: dict) -> dict:
     keys = (
         "decoder_loss",
         "decoder_reward_score", "decoder_goal_completion_rate",
-        "decoder_progress_reward", "decoder_invalid_static_rate",
+        "decoder_progress", "decoder_invalid_static_rate",
         "decoder_dynamic_block_rate", "decoder_epochs",
-        "decoder_tick_progress_reward", "decoder_latent_consistency_mse",
+        "decoder_latent_sample_std", "decoder_latent_consistency_mse",
         "decoder_segments", "decoder_ppo_approx_kl",
         "decoder_ppo_clip_fraction", "decoder_ppo_updates",
         "decoder_mappo_actor_loss", "decoder_mappo_central_value_loss",

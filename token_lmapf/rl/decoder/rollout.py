@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ...core.constants import WAIT, action_from_positions, apply_action
+from ...core.constants import WAIT, apply_action
 from ...models.policy_models import load_policy_rl_checkpoint
 from ..share.multi_env import RolloutMultiEnv, sample_categorical_by_env
 from ..share.runtime import (
@@ -27,7 +27,7 @@ def _decoder_rl_execution_reward_terms(
     next_positions: list[tuple[int, int]],
     env_rewards,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Measure execution outcomes after env.step, under the pre-step goal."""
+    """Measure proposal validity and realized blocking after ``env.step``."""
     progress = np.zeros(len(positions), dtype=np.float32)
     invalid_static = np.zeros(len(positions), dtype=np.bool_)
     dynamic_blocked = np.zeros(len(positions), dtype=np.bool_)
@@ -112,13 +112,11 @@ def _decoder_rl_latent_reencoding_mse(
 
 def _decoder_rl_segment_reward(
     goal_completions: torch.Tensor,
-    progress_delta: torch.Tensor,
     invalid_static: torch.Tensor,
     dynamic_blocked: torch.Tensor,
     latent_consistency: torch.Tensor,
     *,
     goal_weight: float,
-    progress_weight: float,
     invalid_penalty: float,
     dynamic_block_penalty: float,
     latent_consistency_weight: float,
@@ -126,18 +124,10 @@ def _decoder_rl_segment_reward(
     """Return the terminal reward for independently completed token segments."""
     return (
         float(goal_weight) * goal_completions
-        + float(progress_weight) * progress_delta
         - float(invalid_penalty) * invalid_static
         - float(dynamic_block_penalty) * dynamic_blocked
         - float(latent_consistency_weight) * latent_consistency
     )
-
-
-def _decoder_rl_tick_progress_reward(
-    progress: torch.Tensor, tick_progress_weight: float,
-) -> torch.Tensor:
-    """Small dense shaping reward; ``progress`` is already clipped per tick."""
-    return float(tick_progress_weight) * progress
 
 
 def _decoder_rl_finish_progress_interval(
@@ -172,8 +162,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         )
     stop_threshold = float(decoder_cfg.get("stop_threshold", 0.5))
     goal_weight = float(decoder_cfg.get("goal_completion_weight", 1.0))
-    progress_weight = float(decoder_cfg.get("progress_weight", 1.0))
-    tick_progress_weight = float(decoder_cfg.get("tick_progress_weight", 0.01))
     invalid_penalty = float(decoder_cfg.get("invalid_static_penalty", 1.0))
     dynamic_block_penalty = float(decoder_cfg.get("dynamic_block_penalty", 0.25))
     latent_consistency_weight = float(decoder_cfg.get("latent_consistency_weight", 0.1))
@@ -207,7 +195,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
     segment_spatial = torch.zeros(
         num_agents, system.tokenizer_config.hidden_dim, 3, 3, device=device,
     )
-    segment_actions: list[list[int]] = [[] for _ in range(num_agents)]
+    segment_proposals: list[list[int]] = [[] for _ in range(num_agents)]
     segment_goals: list[tuple[int, int] | None] = [None] * num_agents
     segment_entry_distances: list[float | None] = [None] * num_agents
     segment_progress = [0.0] * num_agents
@@ -221,7 +209,8 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         "old_log_probs": [], "old_values": [], "low_inputs": [],
         "centralized_contexts": [],
     }
-    reward_total = tick_progress_total = 0.0
+    reward_total = 0.0
+    latent_sample_std_total = 0.0
     progress_total = invalid_total = blocked_total = goals_total = 0.0
     distance_limit = int(np.iinfo(np.int32).max)
     agent_env_index = np.empty(num_agents, dtype=np.int32)
@@ -239,20 +228,12 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
 
     def close_segments(rows: list[int], end_positions: list[tuple[int, int]]) -> None:
         nonlocal duration_sum, duration_count, segment_count
-        nonlocal segment_reward_total, latent_consistency_total, reward_total
+        nonlocal segment_reward_total, reward_total
         nonlocal progress_total, invalid_total, blocked_total, goals_total
         if not rows:
             return
         if not trajectory["rewards"]:
             raise RuntimeError("cannot close a decoder token before its first action")
-        chunks = [segment_actions[agent] for agent in rows]
-        latent_consistency = _decoder_rl_latent_reencoding_mse(
-            twin,
-            segment_contexts.index_select(0, torch.tensor(rows, device=device)),
-            segment_spatial.index_select(0, torch.tensor(rows, device=device)),
-            chunks,
-            active_policy_latents.index_select(0, torch.tensor(rows, device=device)),
-        )
         completed_progress = []
         for agent in rows:
             delta = float(segment_progress[agent])
@@ -268,8 +249,8 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         invalid_t = torch.tensor([segment_invalid[a] for a in rows], device=device)
         blocked_t = torch.tensor([segment_blocked[a] for a in rows], device=device)
         terminal_reward = _decoder_rl_segment_reward(
-            goals_t, progress_t, invalid_t, blocked_t, latent_consistency,
-            goal_weight=goal_weight, progress_weight=progress_weight,
+            goals_t, invalid_t, blocked_t, torch.zeros(len(rows), device=device),
+            goal_weight=goal_weight,
             invalid_penalty=invalid_penalty,
             dynamic_block_penalty=dynamic_block_penalty,
             latent_consistency_weight=latent_consistency_weight,
@@ -277,9 +258,9 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         reward_tick = trajectory["rewards"][-1]
         for local_row, agent in enumerate(rows):
             reward_tick[agent] += terminal_reward[local_row].cpu()
-            duration_sum += float(len(segment_actions[agent]))
+            duration_sum += float(len(segment_proposals[agent]))
             duration_count += 1
-            segment_actions[agent] = []
+            segment_proposals[agent] = []
             segment_goals[agent] = None
             segment_entry_distances[agent] = None
             segment_progress[agent] = 0.0
@@ -289,7 +270,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         count = len(rows)
         segment_count += count
         segment_reward_total += float(terminal_reward.sum())
-        latent_consistency_total += float(latent_consistency.sum())
         reward_total += float(terminal_reward.sum())
         progress_total += float(progress_t.sum())
         invalid_total += float(invalid_t.sum())
@@ -336,9 +316,17 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
                 close_segments(
                     [agent for agent in row_list if bool(initialized[agent])], positions,
                 )
-                issued_latents = system.issue_latent(
-                    h, policy_spatial, new_rows,
-                ).detach()
+                mean, std = system.issue_latent_stats(h, policy_spatial, new_rows)
+                noise = torch.stack([
+                    torch.randn(
+                        std.shape[1],
+                        generator=action_generators[int(agent_env_index[int(row)])],
+                        device=device,
+                    )
+                    for row in row_list
+                ])
+                issued_latents = (mean + std * noise).detach()
+                latent_sample_std_total += float((std * noise).std(dim=-1).sum())
                 active_latents.index_copy_(
                     0, new_rows, issued_latents,
                 )
@@ -429,11 +417,15 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         invalid = torch.cat(invalid_rows)
         blocked = torch.cat(blocked_rows)
         completed = torch.cat(completed_rows)
-        reward = _decoder_rl_tick_progress_reward(progress, tick_progress_weight)
         for agent in range(num_agents):
-            segment_actions[agent].append(
-                action_from_positions(positions[agent], next_positions[agent])
-            )
+            segment_proposals[agent].append(proposed_actions[agent])
+        consistency = _decoder_rl_latent_reencoding_mse(
+            twin, segment_contexts, segment_spatial, segment_proposals,
+            active_policy_latents,
+        )
+        reward = -float(latent_consistency_weight) * consistency
+        latent_consistency_total += float(consistency.sum())
+        for agent in range(num_agents):
             segment_invalid[agent] += float(invalid[agent])
             segment_blocked[agent] += float(blocked[agent])
             if bool(completed[agent]):
@@ -461,7 +453,6 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         trajectory["centralized_contexts"].append(centralized_context.cpu())
         tick_reward_sum = float(reward.sum())
         reward_total += tick_reward_sum
-        tick_progress_total += tick_reward_sum
         terminated = multi_env.flatten(terminated_by_env)
         truncated = multi_env.flatten(truncated_by_env)
         dones = torch.tensor(
@@ -480,7 +471,7 @@ def _decoder_rl_rollout_job(payload: dict) -> dict:
         "policy_duration_count": duration_count,
         "reward": reward_total,
         "segment_reward": segment_reward_total,
-        "tick_progress_reward": tick_progress_total,
+        "latent_sample_std": latent_sample_std_total,
         "progress": progress_total,
         "invalid": invalid_total,
         "blocked": blocked_total,

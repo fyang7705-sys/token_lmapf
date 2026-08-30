@@ -227,23 +227,25 @@ class LatentActionDecoder(nn.Module):
         )
 
     def spatial_attention(
-        self, spatial: torch.Tensor, latent: torch.Tensor,
+        self, spatial: torch.Tensor, low_state: torch.Tensor, latent: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         spatial_tokens = spatial.flatten(2).transpose(1, 2)
         if spatial_tokens.shape[1] != 9:
             raise ValueError(f"decoder requires exactly 9 visual tokens, got {spatial_tokens.shape[1]}")
+        state_token = self.low_projection(low_state).unsqueeze(1)
+        context_tokens = torch.cat((spatial_tokens, state_token), dim=1)
         query = self.query_projection(latent)
-        keys = self.key_projection(spatial_tokens)
-        values = self.value_projection(spatial_tokens)
+        keys = self.key_projection(context_tokens)
+        values = self.value_projection(context_tokens)
         weights = torch.softmax(
             torch.einsum("bh,bnh->bn", query, keys) / math.sqrt(keys.shape[-1]), dim=-1,
         )
         return torch.einsum("bn,bnh->bh", weights, values), weights
 
     def forward(self, spatial: torch.Tensor, low_state: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
-        visual, _ = self.spatial_attention(spatial, latent)
+        visual, _ = self.spatial_attention(spatial, low_state, latent)
         feature = self.feature_norm(
-            visual + self.low_projection(low_state) + self.latent_projection(latent)
+            visual + self.latent_projection(latent)
         )
         return self.action_head(feature)
 

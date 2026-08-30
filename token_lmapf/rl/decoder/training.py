@@ -83,7 +83,7 @@ def _ppo_clipped_policy_loss(
 def _empty_decoder_metrics() -> dict[str, float]:
     return {
         "loss": 0.0, "reward": 0.0, "segment_reward": 0.0,
-        "tick_progress_reward": 0.0, "progress": 0.0,
+        "progress": 0.0, "latent_sample_std": 0.0,
         "invalid": 0.0, "blocked": 0.0, "goals": 0.0,
         "steps": 0.0, "segments": 0, "latent_consistency_sum": 0.0,
         "approx_kl": 0.0, "clip_fraction": 0.0, "ppo_updates": 0,
@@ -107,7 +107,7 @@ def _prepare_decoder_ppo_batch(
         result["advantages"] = advantages
         result["returns"] = returns
         for key in (
-            "reward", "segment_reward", "tick_progress_reward", "progress",
+            "reward", "segment_reward", "progress", "latent_sample_std",
             "invalid", "blocked", "goals", "steps", "segments",
             "latent_consistency_sum", "policy_tokens", "policy_duration_sum",
             "policy_duration_count",
@@ -403,8 +403,8 @@ def _environment_decoder_rl_update(
                 "reward_score": reward_monitor,
                 "validation_reward_score": validation_reward_monitor,
                 "segment_reward": totals["segment_reward"] / segment_denominator,
-                "tick_progress_reward": totals["tick_progress_reward"] / segment_denominator,
-                "latent_consistency_mse": totals["latent_consistency_sum"] / segment_denominator,
+                "latent_consistency_mse": totals["latent_consistency_sum"] / max(totals["steps"], 1),
+                "latent_sample_std": totals["latent_sample_std"] / max(totals["policy_tokens"], 1),
                 "goal_completion": totals["goals"] / segment_denominator,
                 "progress": totals["progress"] / segment_denominator,
                 "invalid_static": totals["invalid"] / segment_denominator,
@@ -436,14 +436,12 @@ def _environment_decoder_rl_update(
         "decoder_loss": last["loss"],
         "decoder_reward_score": last["reward"] / max(last["segments"], 1),
         "decoder_goal_completion_rate": last["goals"] / max(last["segments"], 1),
-        "decoder_progress_reward": last["progress"] / max(last["segments"], 1),
-        "decoder_tick_progress_reward": (
-            last["tick_progress_reward"] / max(last["segments"], 1)
-        ),
+        "decoder_progress": last["progress"] / max(last["segments"], 1),
+        "decoder_latent_sample_std": last["latent_sample_std"] / max(last["policy_tokens"], 1),
         "decoder_invalid_static_rate": last["invalid"] / max(last["segments"], 1),
         "decoder_dynamic_block_rate": last["blocked"] / max(last["segments"], 1),
         "decoder_latent_consistency_mse": (
-            last["latent_consistency_sum"] / max(last["segments"], 1)
+            last["latent_consistency_sum"] / max(last["steps"], 1)
         ),
         "decoder_segments": int(last["segments"]),
         "decoder_epochs": float(epoch),

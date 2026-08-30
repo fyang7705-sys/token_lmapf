@@ -110,11 +110,9 @@ decoder_rl:
   stop_threshold: 0.5
 
   goal_completion_weight: 1.0
-  progress_weight: 0.05
-  tick_progress_weight: 0.01
   invalid_static_penalty: 1.0
   dynamic_block_penalty: 1.0
-  latent_consistency_weight: 0.5
+  latent_consistency_weight: 1.0
   gamma: 0.97
   gae_lambda: 0.95
 
@@ -132,10 +130,10 @@ decoder_rl:
   min_delta: 0.0001
 
 policy_rl:
-  source: policy-rl
-  latent_std_min: 0.002
-  latent_std_init: 0.01
-  latent_std_max: 0.03
+  source: train-policy
+  latent_std_min: 0.005
+  latent_std_init: 0.015
+  latent_std_max: 0.05
 
   iterations: 1000
   rollout_jobs_per_iteration: 32
@@ -156,17 +154,17 @@ policy_rl:
   ppo_minibatch_size: 4096
   ppo_clip_ratio: 0.2
   actor_learning_rate: 0.00001
-  std_learning_rate: 0.00001
+  std_learning_rate: 0.00005
   critic_learning_rate: 0.0001
   max_grad_norm: 1.0
 
-  std_anchor_weight: 0.01
+  std_anchor_weight: 0.002
   reference_kl_initial_beta: 0.0
   reference_joint_kl_target: 0.05
 
   validation_jobs: 8
   validation_scenario_pool: 8
-  patience: 200
+  patience: 20
   min_delta: 0.001
 
 evaluation:
@@ -181,4 +179,4 @@ evaluation:
   goal_visible_bias: 5.0
   animation: true
   # Relative to --run-dir. Set after generating a unified train-policy/RL checkpoint.
-  system_path: "models/policy-rl/model_20260828_202825.pt"
+  system_path: "models/decoder-rl/model_20260829_212639.pt"
