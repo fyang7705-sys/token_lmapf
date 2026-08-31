@@ -90,6 +90,15 @@ policy:
 
   early_stopping_patience: 5
   early_stopping_min_delta: 0.001
+  persistent_batch_size: 64
+  persistent_prefetch_factor: 2
+  stop_pos_weight: auto
+  # pos_weight=auto is currently 5.795; evaluate raw stop logits at
+  # p=5.795/(1+5.795)=0.6 instead of the uncalibrated 0.5 threshold.
+  stop_threshold: 0.6
+  stop_weight: 0.2
+  stop_selection_weight: 0.1
+  context_anchor_weight: 0.01
 
 decoder_rl:
   source: train-policy
