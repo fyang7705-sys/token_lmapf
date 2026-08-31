@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, Subset
 from tqdm.auto import tqdm
 
-from ..data.datasets import RecurrentContextDataset, SegmentDataset
+from ..data.datasets import MMapRecurrentContextDataset, SegmentDataset
 from ..models.tokenizer_models import (
     ConditionalAutoencoder,
     ConditionalAutoencoderConfig,
@@ -113,7 +113,7 @@ def train_tokenizer(
         for split in ("train", "val", "test")
     }
     datasets = {
-        split: RecurrentContextDataset(
+        split: MMapRecurrentContextDataset(
             data, int(cfg.get("burn_in", 4)), int(cfg.get("recurrence", 8)),
         )
         for split, data in raw_datasets.items()

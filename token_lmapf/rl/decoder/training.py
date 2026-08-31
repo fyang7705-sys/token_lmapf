@@ -82,10 +82,14 @@ def _ppo_clipped_policy_loss(
 
 def _empty_decoder_metrics() -> dict[str, float]:
     return {
-        "loss": 0.0, "reward": 0.0, "segment_reward": 0.0,
+        "loss": 0.0, "reward": 0.0,
         "progress": 0.0, "latent_sample_std": 0.0,
         "invalid": 0.0, "blocked": 0.0, "goals": 0.0,
-        "steps": 0.0, "segments": 0, "latent_consistency_sum": 0.0,
+        "steps": 0.0, "segments": 0,
+        "tick_consistency_mse_sum": 0.0,
+        "segment_consistency_mse_sum": 0.0,
+        "tick_consistency_reward": 0.0,
+        "segment_consistency_reward": 0.0,
         "approx_kl": 0.0, "clip_fraction": 0.0, "ppo_updates": 0,
         "actor_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
         "policy_tokens": 0, "policy_duration_sum": 0.0,
@@ -107,9 +111,11 @@ def _prepare_decoder_ppo_batch(
         result["advantages"] = advantages
         result["returns"] = returns
         for key in (
-            "reward", "segment_reward", "progress", "latent_sample_std",
+            "reward", "progress", "latent_sample_std",
             "invalid", "blocked", "goals", "steps", "segments",
-            "latent_consistency_sum", "policy_tokens", "policy_duration_sum",
+            "tick_consistency_mse_sum", "segment_consistency_mse_sum",
+            "tick_consistency_reward", "segment_consistency_reward",
+            "policy_tokens", "policy_duration_sum",
             "policy_duration_count",
         ):
             totals[key] += result[key]
@@ -354,7 +360,7 @@ def _environment_decoder_rl_update(
             ))
             last = totals
             segment_denominator = max(totals["segments"], 1)
-            reward_monitor = totals["reward"] / segment_denominator
+            reward_monitor = totals["reward"] / max(totals["steps"], 1)
             # Fixed validation rollout: evaluate the post-update system on
             # the same held-out jobs every epoch. Only this reward selects
             # the best checkpoint and drives early stopping.
@@ -369,12 +375,27 @@ def _environment_decoder_rl_update(
             validation_segments = max(
                 sum(int(result["segments"]) for result in validation_results), 1,
             )
+            validation_steps = max(
+                sum(int(result["steps"]) for result in validation_results), 1,
+            )
             validation_reward_monitor = (
                 sum(float(result["reward"]) for result in validation_results)
+                / validation_steps
+            )
+            validation_tick_consistency_mse = (
+                sum(float(result["tick_consistency_mse_sum"])
+                    for result in validation_results)
+                / validation_steps
+            )
+            validation_segment_consistency_mse = (
+                sum(float(result["segment_consistency_mse_sum"])
+                    for result in validation_results)
                 / validation_segments
             )
             validation_metrics = {
                 "validation_reward_score": validation_reward_monitor,
+                "validation_tick_consistency_mse": validation_tick_consistency_mse,
+                "validation_segment_consistency_mse": validation_segment_consistency_mse,
                 "validation_goal_completion": (
                     sum(float(result["goals"]) for result in validation_results)
                     / validation_segments
@@ -402,13 +423,26 @@ def _environment_decoder_rl_update(
                 "mappo_entropy": totals["entropy"],
                 "reward_score": reward_monitor,
                 "validation_reward_score": validation_reward_monitor,
-                "segment_reward": totals["segment_reward"] / segment_denominator,
-                "latent_consistency_mse": totals["latent_consistency_sum"] / max(totals["steps"], 1),
+                "validation_tick_consistency_mse": validation_tick_consistency_mse,
+                "validation_segment_consistency_mse": validation_segment_consistency_mse,
+                "tick_consistency_mse": (
+                    totals["tick_consistency_mse_sum"] / max(totals["steps"], 1)
+                ),
+                "segment_consistency_mse": (
+                    totals["segment_consistency_mse_sum"] / segment_denominator
+                ),
+                "tick_consistency_reward": (
+                    totals["tick_consistency_reward"] / max(totals["steps"], 1)
+                ),
+                "segment_consistency_reward": (
+                    totals["segment_consistency_reward"] / max(totals["steps"], 1)
+                ),
                 "latent_sample_std": totals["latent_sample_std"] / max(totals["policy_tokens"], 1),
                 "goal_completion": totals["goals"] / segment_denominator,
                 "progress": totals["progress"] / segment_denominator,
                 "invalid_static": totals["invalid"] / segment_denominator,
                 "dynamic_blocked": totals["blocked"] / segment_denominator,
+                "agent_ticks": totals["steps"],
                 "segments": totals["segments"],
                 "policy_tokens": totals["policy_tokens"],
             }))
@@ -434,14 +468,23 @@ def _environment_decoder_rl_update(
         last = best_metrics
     result = {
         "decoder_loss": last["loss"],
-        "decoder_reward_score": last["reward"] / max(last["segments"], 1),
+        "decoder_reward_score": last["reward"] / max(last["steps"], 1),
         "decoder_goal_completion_rate": last["goals"] / max(last["segments"], 1),
         "decoder_progress": last["progress"] / max(last["segments"], 1),
         "decoder_latent_sample_std": last["latent_sample_std"] / max(last["policy_tokens"], 1),
         "decoder_invalid_static_rate": last["invalid"] / max(last["segments"], 1),
         "decoder_dynamic_block_rate": last["blocked"] / max(last["segments"], 1),
-        "decoder_latent_consistency_mse": (
-            last["latent_consistency_sum"] / max(last["steps"], 1)
+        "decoder_tick_consistency_mse": (
+            last["tick_consistency_mse_sum"] / max(last["steps"], 1)
+        ),
+        "decoder_segment_consistency_mse": (
+            last["segment_consistency_mse_sum"] / max(last["segments"], 1)
+        ),
+        "decoder_tick_consistency_reward": (
+            last["tick_consistency_reward"] / max(last["steps"], 1)
+        ),
+        "decoder_segment_consistency_reward": (
+            last["segment_consistency_reward"] / max(last["steps"], 1)
         ),
         "decoder_segments": int(last["segments"]),
         "decoder_epochs": float(epoch),
@@ -457,6 +500,12 @@ def _environment_decoder_rl_update(
         ),
         "decoder_validation_reward_score": last.get(
             "validation_reward_score", best_reward,
+        ),
+        "decoder_validation_tick_consistency_mse": last.get(
+            "validation_tick_consistency_mse", 0.0,
+        ),
+        "decoder_validation_segment_consistency_mse": last.get(
+            "validation_segment_consistency_mse", 0.0,
         ),
         "decoder_validation_goal_completion": last.get(
             "validation_goal_completion", 0.0,

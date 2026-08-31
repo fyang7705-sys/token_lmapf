@@ -7,6 +7,7 @@ from typing import Iterable, Iterator
 import numpy as np
 import torch
 from torch.utils.data import Dataset, Sampler
+from tqdm.auto import tqdm
 
 from ..core.constants import ACTION_TO_DELTA
 from ..core.geometry import distance_field, distance_patch_from_field, extract_patch, mark_target_patch
@@ -309,6 +310,115 @@ class RecurrentContextDataset(torch.utils.data.Dataset):
         # Stepwise decode frames: the per-tick observed frames now..now+max_len-1
         # (one per decode step, real expert observations like the online path).
         item["decode_frames"] = torch.stack([build_frame(now + step) for step in range(self.segments.max_len)])
+        return item
+
+
+class MMapRecurrentContextDataset(torch.utils.data.Dataset):
+    """Recurrent context dataset backed by a shared mmap frame bank."""
+
+    def __init__(self, segments: SegmentDataset, burn_in: int, recurrence: int):
+        self.segments, self.burn_in, self.recurrence = segments, int(burn_in), int(recurrence)
+        self.cache_dir = segments.path.parent / (segments.path.name + ".context_cache")
+        self.cache_dir.mkdir(exist_ok=True)
+        self.frame_path = self.cache_dir / "frames.npy"
+        self.context_index_path = self.cache_dir / "context_indices.npy"
+        self.decode_index_path = self.cache_dir / "decode_indices.npy"
+        if not all(path.exists() for path in (
+            self.frame_path, self.context_index_path, self.decode_index_path,
+        )):
+            self._build_cache()
+        self.frames = np.load(self.frame_path, mmap_mode="r")
+        self.context_indices = np.load(self.context_index_path, mmap_mode="r")
+        self.decode_indices = np.load(self.decode_index_path, mmap_mode="r")
+
+    def __len__(self) -> int:
+        return len(self.segments)
+
+    def __getstate__(self):
+        return {
+            "segments": self.segments, "burn_in": self.burn_in,
+            "recurrence": self.recurrence,
+        }
+
+    def __setstate__(self, state):
+        self.__init__(state["segments"], state["burn_in"], state["recurrence"])
+
+    def _build_cache(self) -> None:
+        segments = self.segments
+        trajectories = segments._position_trajectories()
+        maps = segments._global_maps()
+        radius = int(segments.patch.shape[-1] // 2)
+        frame_ids: dict[tuple[str, int, int, tuple[int, int]], int] = {}
+        frame_bank: list[np.ndarray] = []
+        context_indices = np.empty((len(segments), self.burn_in + self.recurrence), dtype=np.int32)
+        decode_indices = np.empty((len(segments), segments.max_len), dtype=np.int32)
+
+        fields: dict[tuple[str, tuple[int, int]], np.ndarray] = {}
+        def build_frame(episode: str, agent: int, tick: int, target: tuple[int, int]) -> np.ndarray:
+            trace = trajectories[episode]
+            grid = maps[episode]
+            position = tuple(int(v) for v in trace[agent][min(tick, len(trace[agent]) - 1)])
+            patch = mark_target_patch(extract_patch(grid, position, radius), position, target, radius)
+            dynamic = np.zeros_like(patch, dtype=np.float32)
+            for other, other_trace in enumerate(trace):
+                if other == agent:
+                    continue
+                other_position = tuple(int(v) for v in other_trace[min(tick, len(other_trace) - 1)])
+                x = other_position[0] - position[0] + radius
+                y = other_position[1] - position[1] + radius
+                if 0 <= x < patch.shape[0] and 0 <= y < patch.shape[1]:
+                    dynamic[x, y] = 1.0
+            field_key = (episode, target)
+            if field_key not in fields:
+                fields[field_key] = distance_field(grid, target)
+            guidance = distance_patch_from_field(fields[field_key], position, radius)
+            return np.stack((patch, dynamic, guidance)).astype(np.float32)
+
+        def frame_index(episode: str, agent: int, tick: int, target: tuple[int, int]) -> int:
+            key = (episode, agent, tick, target)
+            index = frame_ids.get(key)
+            if index is None:
+                index = len(frame_bank)
+                frame_ids[key] = index
+                frame_bank.append(build_frame(episode, agent, tick, target))
+            return index
+
+        for index in tqdm(
+            range(len(segments)), total=len(segments),
+            desc=f"build context cache ({self.segments.path.stem})", leave=False,
+        ):
+            episode = str(segments.episode_ids[index])
+            agent = int(segments.agent_ids[index])
+            now = int(segments.t_starts[index])
+            target = tuple(int(v) for v in segments.target[index])
+            context_ticks = range(now - self.burn_in - self.recurrence + 1, now + 1)
+            decode_ticks = range(now, now + segments.max_len)
+            context_indices[index] = [
+                frame_index(episode, agent, max(0, tick), target)
+                for tick in context_ticks
+            ]
+            decode_indices[index] = [
+                frame_index(episode, agent, tick, target)
+                for tick in decode_ticks
+            ]
+        np.save(self.context_index_path, context_indices)
+        np.save(self.decode_index_path, decode_indices)
+        bank = np.lib.format.open_memmap(
+            self.frame_path, mode="w+", dtype=np.float32,
+            shape=(len(frame_bank), *frame_bank[0].shape),
+        )
+        bank[:] = np.stack(frame_bank)
+        del bank
+
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor | str | int]:
+        item = self.segments[index]
+        item["context_sequence"] = torch.from_numpy(
+            np.asarray(self.frames[self.context_indices[index]])
+        )
+        item["decode_frames"] = torch.from_numpy(
+            np.asarray(self.frames[self.decode_indices[index]])
+        )
+        item["burn_in"] = torch.tensor(self.burn_in, dtype=torch.long)
         return item
 
 class PersistentPolicyDataset(torch.utils.data.Dataset):

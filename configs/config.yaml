@@ -56,19 +56,19 @@ tokenizer:
 
   burn_in: 4
   recurrence: 8
-  batch_size: 192
+  batch_size: 256
   num_workers: 8
 
   reconstruction_weight: 1.0
   token_margin_weight: 0.5
   token_margin: 0.25
 
-  epochs: 20
+  epochs: 100
   learning_rate: 0.0005
   max_grad_norm: 5.0
   validation_samples: 20000
   validation_seed: 91344
-  early_stopping_patience: 2
+  early_stopping_patience: 5
   early_stopping_min_delta: 0.001
 
 policy:
@@ -92,7 +92,7 @@ policy:
   early_stopping_min_delta: 0.001
 
 decoder_rl:
-  source: decoder-rl
+  source: train-policy
   learning_rate: 0.00001
   critic_learning_rate: 0.00001
   rollout_workers: 4
@@ -112,7 +112,8 @@ decoder_rl:
   goal_completion_weight: 1.0
   invalid_static_penalty: 1.0
   dynamic_block_penalty: 1.0
-  latent_consistency_weight: 1.0
+  tick_consistency_weight: 0.3
+  segment_consistency_weight: 0.7
   gamma: 0.97
   gae_lambda: 0.95
 
@@ -126,13 +127,13 @@ decoder_rl:
 
   min_epochs: 10
   max_epochs: 1000
-  patience: 10
+  patience: 20
   min_delta: 0.0001
 
 policy_rl:
-  source: train-policy
+  source: decoder-rl
   latent_std_min: 0.005
-  latent_std_init: 0.015
+  latent_std_init: 0.03
   latent_std_max: 0.05
 
   iterations: 1000
@@ -179,4 +180,4 @@ evaluation:
   goal_visible_bias: 5.0
   animation: true
   # Relative to --run-dir. Set after generating a unified train-policy/RL checkpoint.
-  system_path: "models/decoder-rl/model_20260829_212639.pt"
+  system_path: "models/decoder-rl/model_20260831_115343.pt"
